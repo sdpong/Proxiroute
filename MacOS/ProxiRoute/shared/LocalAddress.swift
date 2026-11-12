@@ -29,6 +29,71 @@ enum LocalAddress {
         return false
     }
 
+    // Whether the host is one that only this machine - or the link it is on -
+    // can reach.
+    //
+    // The loopback, the link-local addresses and the addresses that are
+    // private and not routed (fc00::/7, which is where the resolver of this
+    // machine lives) are of that kind. A proxy that is somewhere else cannot
+    // deliver a packet to them: the answer would have to come back through
+    // the proxy, and there is no such path. The traffic to these addresses
+    // therefore never goes to a proxy - not because a setting says so, but
+    // because it could not work.
+    //
+    // The resolver of this machine is the case that bites: the dns of a
+    // program whose rule sends everything to a proxy would be sent there as
+    // well, and every name that program looks up would time out.
+    //
+    // The private addresses of the network (10/8, 172.16/12, 192.168/16) are
+    // not in here: a proxy on the same network can reach them, and whether
+    // the traffic of the local network goes out directly is a setting.
+    static func isLocalOnly(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+        if lower == "localhost" || lower.hasSuffix(".localhost") { return true }
+        if lower.hasSuffix(".local") { return true }
+        if let bytes = ipv4Bytes(lower) { return isLocalOnlyIPv4(bytes) }
+        if let bytes = ipv6Bytes(lower) { return isLocalOnlyIPv6(bytes) }
+        return false
+    }
+
+    // 0.0.0.0/8, 127.0.0.0/8 and 169.254.0.0/16 are of this machine and of
+    // the link. the private networks (10/8, 172.16/12, 192.168/16) are not:
+    // they are reachable from the network they are in.
+    static func isLocalOnlyIPv4(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 4 else { return false }
+        switch bytes[0] {
+        case 0: return true
+        case 127: return true
+        case 169: return bytes[1] == 254
+        default: return false
+        }
+    }
+
+    // ::1, ::, fc00::/7 and fe80::/10. the fc00::/7 is where the private
+    // addresses that are not routed are written down, and the resolver of
+    // this machine is one of them.
+    static func isLocalOnlyIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return false }
+        // an ipv4 address in an ipv6 one: ::ffff:192.168.0.1
+        if bytes[10] == 0xff && bytes[11] == 0xff {
+            return isLocalOnlyIPv4(Array(bytes[12..<16]))
+        }
+        // :: and ::1
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) {
+            return true
+        }
+        // the ipv4 compatible form: ::192.168.0.1
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            return isLocalOnlyIPv4(Array(bytes[12..<16]))
+        }
+        // fc00::/7, the addresses that are not routed on the internet
+        if (bytes[0] & 0xfe) == 0xfc { return true }
+        // fe80::/10, the addresses of the link itself
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true }
+        return false
+    }
+
     // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
     // 172.16.0.0/12 and 192.168.0.0/16
     static func isLocalIPv4(_ bytes: [UInt8]) -> Bool {

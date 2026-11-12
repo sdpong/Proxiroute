@@ -51,6 +51,33 @@ expect(!LocalAddress.isLocal("1.2.3"), "three numbers are not an address")
 expect(!LocalAddress.isLocal("1.2.3.4.5"), "five numbers are not an address")
 expect(!LocalAddress.isLocal("256.1.1.1"), "256 is not a part of an address")
 
+// The addresses that only this machine can reach. The traffic to them never
+// goes to a proxy: the proxy is somewhere else and the answer would have to
+// come back through it.
+for host in ["127.0.0.1", "127.1.2.3", "169.254.1.1", "0.0.0.0",
+             "::1", "::", "fd00::1", "fc00::1", "fd46:f2b5:48cc::1",
+             "fe80::1", "::ffff:127.0.0.1", "::ffff:169.254.1.1"] {
+    expect(LocalAddress.isLocalOnly(host), "\(host) is only reachable from here")
+}
+
+// the addresses of the network are reachable from the network, so they are
+// not in that list: whether they go out directly is a setting
+for host in ["192.168.254.254", "192.168.1.1", "10.0.0.1", "172.16.0.1",
+             "100.64.0.1", "::ffff:192.168.0.1"] {
+    expect(!LocalAddress.isLocalOnly(host), "\(host) is reachable from the network")
+}
+
+// the addresses that are out in the world
+for host in ["8.8.8.8", "1.1.1.1", "223.5.5.5", "2001:db8::1", "2606:4700::1111"] {
+    expect(!LocalAddress.isLocalOnly(host), "\(host) is out in the world")
+}
+
+// the names
+expect(LocalAddress.isLocalOnly("localhost"), "localhost is here")
+expect(LocalAddress.isLocalOnly("printer.local"), "a name of the local network is here")
+expect(!LocalAddress.isLocalOnly("example.com"), "a name on the internet is not here")
+expect(!LocalAddress.isLocalOnly(""), "nothing is not here")
+
 // the parts of an address
 expect(LocalAddress.ipv4Bytes("192.168.0.1") == [192, 168, 0, 1], "an ipv4 is four numbers")
 expect(LocalAddress.ipv4Bytes("192.168.0") == nil, "three numbers are not an address")

@@ -1813,6 +1813,30 @@ class AppProxyProvider: NETransparentProxyProvider {
         // is ProxiRoute's own.
         let ruleHasProcessFilter = matched?.matcher.hasProcessFilter ?? false
 
+        // The traffic to an address that only this machine can reach never
+        // goes to a proxy.
+        //
+        // The proxy is somewhere else, and the answer would have to come
+        // back through it: there is no such path, so the connection would
+        // wait for ever. The resolver of this machine is one of those
+        // addresses, and that is the case that bites: a program whose rule
+        // sends everything to a proxy sends its dns there as well, and every
+        // name it looks up times out.
+        //
+        // The dns of a program is not the traffic of that program: a query
+        // for a resolver of this network goes out directly as well, because
+        // a proxy on the internet cannot answer for the resolver of the
+        // router.
+        //
+        // This is not the setting of the local network: the addresses of the
+        // network (192.168 and the like) can be reached by a proxy that is on
+        // the same network, and whether they go out directly is a choice.
+        if LocalAddress.isLocalOnly(destination)
+            || (portNum == 53 && LocalAddress.isLocal(destination)) {
+            sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct")
+            return false
+        }
+
         // The traffic of the local network is not part of the global mode: a
         // proxy on the internet cannot answer for a server on this network.
         // The rules still decide - a rule that names a program says where that
@@ -2691,6 +2715,20 @@ class AppProxyProvider: NETransparentProxyProvider {
             }
             guard let data = data, !data.isEmpty else { return }
             client.touch()
+            // The names of a dns answer that went out directly are remembered
+            // here as well.
+            //
+            // The dns of the machine goes to the resolver of the network, and
+            // the resolver of the network is not something a proxy can answer
+            // for - so the dns goes out directly, and the extension is the
+            // only one that sees the answer.
+            //
+            // Without this the map of the names stays empty for every name
+            // that was looked up that way, and a rule that names a host misses
+            // every one of them: the traffic goes out with the address instead
+            // of the name, and it goes out directly, because the rule that
+            // would have sent it through the proxy did not match.
+            self.recordDNSAnswer(data, fromPort: key.port)
             self.noteUDPBytes(client, up: 0, down: Int64(data.count))
             client.flow.writeDatagrams([data], sentBy: [NWHostEndpoint(hostname: key.host, port: String(key.port))]) { [weak self] error in
                 if let error = error {
@@ -2757,6 +2795,43 @@ class AppProxyProvider: NETransparentProxyProvider {
                     self.logQUICStopped(process: client.displayName, destination: destHost, rule: client.ruleId)
                     self.teardownUDPClient(client)
                     return
+                }
+
+                // The traffic to an address that only this machine can reach
+                // never goes to a proxy.
+                //
+                // The proxy is somewhere else, and the answer would have to
+                // come back through it: there is no such path, so the program
+                // that asked would wait for an answer that never comes.
+                //
+                // The resolver of this machine is one of those addresses, and
+                // that is the case that bites: a program whose rule sends
+                // everything to a proxy sends its dns there as well - and the
+                // names it looks up never come back, so the program cannot
+                // reach anything at all.
+                //
+                // The dns of a program is not the traffic of that program. A
+                // rule that names a program and leaves the domain empty sends
+                // everything of that program to a proxy, and a resolver of
+                // this network is not something a proxy on the internet can
+                // answer for. So a query for a resolver of this network goes
+                // out directly as well. A resolver somewhere else - one that
+                // the person configured - is not local, and it goes by the
+                // rules like any other traffic: that is what keeps the dns of
+                // the program inside the proxy when that is what the person
+                // wants.
+                if LocalAddress.isLocalOnly(destHost)
+                    || (destPort == 53 && LocalAddress.isLocal(destHost)) {
+                    // the local traffic is written about once per destination
+                    if !client.loggedLocalDestinations.contains(destHost) {
+                        if client.loggedLocalDestinations.count < 64 {
+                            client.loggedLocalDestinations.insert(destHost)
+                        }
+                        self.logUDPConnection(process: client.displayName, destination: destHost,
+                                              port: destPort, proxy: "Direct")
+                    }
+                    self.relayDirectUDP(client: client, host: destHost, port: destPort, payload: datagrams[i])
+                    continue
                 }
 
                 // the destination is written about once, not once per datagram
