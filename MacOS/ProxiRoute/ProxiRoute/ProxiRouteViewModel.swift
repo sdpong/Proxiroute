@@ -25,6 +25,35 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private var tunnelWatchdog: DispatchWorkItem?
     private var tunnelFailureObserver: NSObjectProtocol?
     private var tunnelRepairTried = false
+    // The tunnel can be stopped by macOS at any time, and it does not always
+    // say why.
+    //
+    // The case that happens here most often is the DNS proxy entry: the entry
+    // names the extension, and when the system writes a configuration for an
+    // extension it stops every provider of that extension - the tunnel as
+    // well. Nothing brings the tunnel back then, and the window keeps saying
+    // that the traffic of the machine is taken over while it is not.
+    //
+    // So the state of the tunnel is looked at from time to time while the app
+    // believes that it is up, and the tunnel is started again when it is down
+    // and nobody asked for it to be down.
+    private var tunnelKeeperTimer: Timer?
+    // How many times the tunnel was started again after macOS stopped it. It
+    // goes back to zero when the tunnel is seen to be up.
+    private var tunnelRepairAttempts = 0
+    // Whether a repair is on its way. Two repairs at the same time would fight
+    // each other over the same session.
+    private var tunnelRepairInFlight = false
+    // Whether the app asked for the tunnel to be stopped. The keeper leaves the
+    // tunnel alone while this is on.
+    private var tunnelStopRequested = false
+    // How often the state of the tunnel is looked at, in seconds.
+    private let tunnelKeeperInterval: TimeInterval = 10
+    // The smallest gap between two repairs, in seconds.
+    private let tunnelRepairMinGap: TimeInterval = 10
+    // How many times the tunnel is started again before the app stops trying
+    // and says that it could not be done.
+    private let tunnelRepairMaxAttempts = 3
     // The old records of the system extension were taken out of the system, so
     // the extension is not there any more and macOS has to install it again.
     //
@@ -953,6 +982,57 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         return out
     }
 
+    // The configuration of the app, delivered to the extension.
+    //
+    // The extension is a program of its own and it stays up when the app
+    // goes away: the rules and the proxies reach it when the tunnel is set
+    // up, and a tunnel that is already up keeps the configuration it was set
+    // up with. An app that is started again - or a build that is put in place
+    // of another one - would leave the extension with the configuration of
+    // the run before, and the rules of the app would not be the rules that
+    // the extension follows.
+    //
+    // So the configuration is written again as soon as the handshake says
+    // that the extension on the other end is this build and can be talked
+    // to. It is the same thing the command line does when it applies a
+    // profile, in the same order: the proxies first, because a rule that
+    // points at a proxy needs it to be there, then the dns policy, then the
+    // rules in one step.
+    private func pushConfigurationToExtension(session: NETunnelProviderSession) {
+        sendProxyConfigsToExtension(session: session)
+
+        // the dns policy: the rules that name a host are matched against the
+        // map that the dns proxy builds, and the policy is what tells the dns
+        // proxy how to answer. The provider is not restarted by this - the
+        // policy is published in the shared container, and the dns proxy
+        // reads it there.
+        let policy = dnsPolicy.toDictionary()
+        if !policy.isEmpty {
+            let message: [String: Any] = ["action": "setDNSPolicy", "policy": policy]
+            if let data = try? JSONSerialization.data(withJSONObject: message) {
+                try? session.sendProviderMessage(data) { _ in }
+            }
+        }
+
+        // the rules, in one step: a list that is built rule by rule leaves a
+        // gap in which the traffic that arrives matches half of the list
+        let rules = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        RuleManager.applyRulesReporting(session: session, rules: rules) { [weak self] success, count, answer in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if success {
+                    self.addLog("INFO", L10n.f("Rules sent to the extension: %@ rule(s)", "\(count)"))
+                } else {
+                    let reason = answer?["message"] as? String ?? L10n.t("Unknown error")
+                    self.addLog("ERROR", L10n.f("The extension did not take the rules: %@", reason))
+                }
+            }
+        }
+
+        // the switches above the rules
+        sendRouteOptionsToExtension(routeOptionsInEffect)
+    }
+
     private func sendRouteOptionsToExtension(_ settings: RouteSettings) {
         guard let session = tunnelSession else { return }
         let message: [String: Any] = [
@@ -1758,6 +1838,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // which the app and the upstream come up cannot be set anywhere. Waiting
     // is the way out of it.
     func startProxy() {
+        // The tunnel is wanted again, so the keeper must not fight the start
+        // that is done here.
+        tunnelStopRequested = false
         let endpoints = localUpstreamEndpoints()
         guard !endpoints.isEmpty else {
             startProxyNow()
@@ -1914,6 +1997,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         } else {
                             NSLog("[ProxiRoute] the DNS proxy is written")
                             self.addLog("INFO", L10n.t("DNS proxy enabled"))
+                            // Writing the entry can take the tunnel down with it.
+                            //
+                            // The entry names the extension, and the system stops
+                            // the providers of an extension whose configuration it
+                            // does not know any more - the tunnel as well, and it
+                            // stays down until it is written again. The traffic of
+                            // this machine would go out unproxied while the window
+                            // says that it is taken over.
+                            //
+                            // The tunnel is not started again from here: the
+                            // system may stop it a moment later still, and a
+                            // start that is made too early is a start that is
+                            // made against a tunnel that is about to go down.
+                            // The keeper watches the tunnel and starts it again
+                            // when it is down and nobody asked for it.
                         }
                     }
                 }
@@ -2014,6 +2112,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 observer = nil
 
                 self.setupLogPolling(session: session)
+                // The tunnel is up: the counter of the repairs goes back to
+                // zero, and a repair that is on its way is not needed any more.
+                self.tunnelRepairAttempts = 0
+                self.tunnelRepairInFlight = false
                 // The order of the start is written down here, so that it can
                 // be seen afterwards: the log of the agent and the log of the
                 // app are the same file, and the agent starts the app at the
@@ -2021,13 +2123,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // there and when the traffic of the machine was taken over.
                 NSLog("[ProxiRoute] the tunnel is up, the traffic of the machine is proxied")
                 UpstreamWait.appendLoginLog("the tunnel is up, the traffic of the machine is proxied")
-                // The DNS proxy is written here as well, and not only when the
-                // extension was asked for: the tunnel being up means that the
-                // extension of this build is in the system and is running,
-                // and the entry of the DNS proxy has to point at it. Without
-                // that the names of the machine are not known and every rule
-                // that names a host misses.
-                self.applyDNSProxy()
+                // The DNS proxy entry is looked at here, and it is not written
+                // again unless it is off or it points at another extension.
+                //
+                // It used to be written again on every start of the tunnel, and
+                // that is what broke it: the entry names the extension, and
+                // the system stops every provider of an extension whose
+                // configuration it writes again - the tunnel as well. The
+                // tunnel was down right after it came up, and nothing brought
+                // it back.
+                self.ensureDNSProxyEntry()
                 if !self.proxyConfigs.isEmpty {
                     self.sendProxyConfigsToExtension(session: session)
                 }
@@ -2095,6 +2200,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard tunnelStartPending else { return }
         tunnelStartPending = false
         tunnelWatchdog?.cancel()
+        // The repair that led to this start is over: it did not work, and the
+        // keeper is allowed to try again later.
+        tunnelRepairInFlight = false
         isProxyActive = false
         TunnelRepair.lastDisconnectReason(session) { [weak self] reason in
             DispatchQueue.main.async {
@@ -2196,6 +2304,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // tunnel again waits for it, so the two do not run into each other.
     func stopProxy(completion: (() -> Void)? = nil) {
         stopDNSCheckTimer()
+        // The app asked for the tunnel to be stopped, so the keeper must not
+        // bring it back.
+        tunnelStopRequested = true
+        stopTunnelKeeper()
         guard let session = tunnelSession else {
             isProxyActive = false
             logTimer?.invalidate()
@@ -2258,10 +2370,92 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the dns proxy entry can be turned off by the system while the tunnel
         // runs, and then no host name is known any more
         startDNSCheckTimer()
+        // macOS can stop the tunnel while it runs, and the window has to know
+        // about it
+        startTunnelKeeper()
         // the extension writes what it does to the unified log, and a build
         // that is not signed by a developer reads it back from there
         startUnifiedLogTail()
     }
+
+    // Starts the timer that looks at the state of the tunnel.
+    //
+    // The tunnel is a provider of macOS, and macOS may stop it at any time:
+    // the configuration of the extension is written again, the network of the
+    // machine changes, the machine goes to sleep. The app is the only thing
+    // that can bring it back, so it watches it for as long as it believes the
+    // tunnel to be up.
+    private func startTunnelKeeper() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.tunnelKeeperTimer == nil else { return }
+            self.tunnelKeeperTimer = Timer.scheduledTimer(withTimeInterval: self.tunnelKeeperInterval, repeats: true) { [weak self] _ in
+                self?.checkTunnelIsUp()
+            }
+        }
+    }
+
+    private func stopTunnelKeeper() {
+        DispatchQueue.main.async { [weak self] in
+            self?.tunnelKeeperTimer?.invalidate()
+            self?.tunnelKeeperTimer = nil
+        }
+    }
+
+    // Looks at the state of the tunnel and does something when it is not what
+    // the app believes it to be.
+    private func checkTunnelIsUp() {
+        // The app does not believe the tunnel to be up: there is nothing to
+        // keep, and the reason it is not up is said somewhere else.
+        guard isProxyActive else { return }
+        guard let session = tunnelSession else { return }
+        switch session.status {
+        case .connected:
+            // The tunnel is up: the counter of the repairs goes back to zero.
+            tunnelRepairAttempts = 0
+            tunnelRepairInFlight = false
+        case .disconnected, .invalid:
+            repairStoppedTunnel()
+        default:
+            break
+        }
+    }
+
+    // Starts the tunnel again after macOS stopped it.
+    //
+    // The repair is tried a few times and not forever: a tunnel that macOS
+    // keeps stopping is not something that more tries will fix, and a person
+    // has to know that the traffic of the machine is not proxied.
+    private func repairStoppedTunnel() {
+        // A start that is on its way is left alone: the watchdog of the start
+        // already knows what to do with it.
+        guard !tunnelStartPending else { return }
+        // The app asked for the tunnel to be stopped, so it stays down.
+        guard !tunnelStopRequested else { return }
+        // A repair is already on its way.
+        guard !tunnelRepairInFlight else { return }
+
+        guard tunnelRepairAttempts < tunnelRepairMaxAttempts else {
+            // The tunnel does not stay up no matter how often it is started.
+            // The window must not say that the traffic is taken over when it
+            // is not, so the app says that it is not.
+            isProxyActive = false
+            addLog("ERROR", L10n.t("macOS keeps stopping the tunnel and it does not come up. The traffic of this machine is not proxied. Open the app again to try once more."))
+            return
+        }
+
+        let now = Date()
+        guard now.timeIntervalSince(lastTunnelRepairAt) >= tunnelRepairMinGap else { return }
+        lastTunnelRepairAt = now
+
+        tunnelRepairAttempts += 1
+        tunnelRepairInFlight = true
+        addLog("WARN", L10n.f("macOS stopped the tunnel. It is started again (try %@ of %@).", "\(tunnelRepairAttempts)", "\(tunnelRepairMaxAttempts)"))
+        startProxy()
+    }
+
+    // When the tunnel was last started again after macOS stopped it.
+    private var lastTunnelRepairAt = Date.distantPast
     
     // Asks the extension that the tunnel is connected to which one it is.
     //
@@ -2294,6 +2488,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.extensionProblemDetails = nil
                 self.extensionProblemIsStanding = false
                 self.addLog("INFO", L10n.f("Extension handshake ok (protocol %@, version %@)", "\(api)", "\(version)"))
+                // the extension is a program of its own and it stays up when
+                // the app goes away, so the configuration of the app is
+                // written to it again now that it can be talked to
+                self.pushConfigurationToExtension(session: session)
             case .mismatch(let api):
                 self.providerChannelAvailable = false
                 self.canTerminateFlows = false

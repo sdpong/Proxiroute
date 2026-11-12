@@ -331,6 +331,8 @@ enum L10n {
         "The extension did not answer, so the tunnel is restarted to pick up the change.": "扩展没有回应，因此隧道被重启，以便应用这次改动。",
         "Failed to encode proxy configs": "无法编码代理配置",
         "Proxy configs sent: %@ config(s)": "已送出代理配置：%@ 项",
+        "Rules sent to the extension: %@ rule(s)": "已向扩展送出规则：%@ 条",
+        "The extension did not take the rules: %@": "扩展没有接收这些规则：%@",
         "Extension installed successfully": "扩展安装成功",
         "Extension failed: %@": "扩展失败：%@",
         "macOS does not install the system extension from a build that is not signed. Use a signed build, or build from source: the build script signs the app for you.": "macOS 不会从未签名的版本安装系统扩展。请使用已签名的版本，或者从源码构建：构建脚本会替你签名。",
@@ -358,6 +360,8 @@ enum L10n {
         "The tool that reads the unified log could not be started: %@": "读取统一日志的工具起不来：%@",
         "The tunnel stopped before it was ready": "隧道在准备好之前就停了",
         "The tunnel did not start in 30 seconds": "隧道 30 秒内没有启动",
+        "macOS stopped the tunnel. It is started again (try %@ of %@).": "macOS 停掉了隧道，正在重新启动（第 %@ 次，共 %@ 次）。",
+        "macOS keeps stopping the tunnel and it does not come up. The traffic of this machine is not proxied. Open the app again to try once more.": "macOS 一直停掉隧道，隧道起不来。本机的流量没有走代理。请重新打开 App 再试一次。",
 
         "DNS proxy entry": "DNS 代理条目",
 
