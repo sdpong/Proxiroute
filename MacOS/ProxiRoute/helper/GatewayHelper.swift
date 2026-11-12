@@ -39,6 +39,19 @@ final class GatewayHelper {
     // The address the redirected traffic is taken in on.
     private var redirectAddress: String?
 
+    // The lock that guards the state of the gateway.
+    //
+    // The helper answers one question at a time, but the watchdog of the
+    // gateway runs beside it, and the two of them touch the same state.
+    private let stateLock = NSLock()
+
+    // The thread of the watchdog.
+    private var watchdogThread: Thread?
+    // Whether the watchdog is asked to stop.
+    private var watchdogStop = false
+    // How many times in a row the port had nobody on it.
+    private var watchdogMisses = 0
+
     // The version of the helper, which is in every answer.
     static let version = "1"
 
@@ -237,18 +250,31 @@ final class GatewayHelper {
 
     // Is the helper there, and what is it doing?
     private func status() -> GatewayProtocol.Response {
+        // the state of the gateway is read under the lock, and the questions
+        // to the machine are asked without it: they take their time, and the
+        // watchdog is waiting for the lock
+        stateLock.lock()
+        let enabled = gatewayEnabled
+        let currentInterface = interface
+        let currentPort = redirectPort
+        let currentAddress = redirectAddress
+        stateLock.unlock()
+
         var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
-        answer.gatewayEnabled = gatewayEnabled
+        answer.gatewayEnabled = enabled
         answer.filterEnabled = GatewayFilter.filterEnabled()
         answer.forwardingEnabled = GatewayFilter.forwardingEnabled()
-        answer.interface = interface
-        answer.redirectPort = redirectPort
-        answer.redirectAddress = redirectAddress
+        answer.interface = currentInterface
+        answer.redirectPort = currentPort
+        answer.redirectAddress = currentAddress
         return answer
     }
 
     // Turn the gateway on.
     private func enable(_ request: GatewayProtocol.Request) -> GatewayProtocol.Response {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
         guard let interface = request.interface, !interface.isEmpty else {
             return GatewayProtocol.Response.failure(message: "No interface was named for the gateway.")
         }
@@ -281,6 +307,33 @@ final class GatewayHelper {
             redirectAddress = network.address
         }
 
+        // Somebody has to be waiting on the port the traffic is redirected
+        // to.
+        //
+        // The rules of the filter point the traffic of the network at this
+        // port of this machine, and the app is the one that waits on it. A
+        // port that nobody waits on is a network that is broken for every
+        // client on it: the traffic of the clients is redirected to a port
+        // where it is never taken in.
+        //
+        // The app starts waiting before it asks for the rules, so this is
+        // the normal order of things and the check is about the other order:
+        // the app asking for the rules while it is not waiting. The rules
+        // are not put in place then, and the gateway is not armed on a port
+        // that nobody carries.
+        switch isListening(address: redirectAddress, port: port) {
+        case .some(true):
+            break
+        case .some(false):
+            return GatewayProtocol.Response.failure(
+                message: "Nobody is listening on \(redirectAddress):\(port), so the traffic of the network cannot be redirected there.")
+        case .none:
+            // The helper cannot tell, and it does not say that nobody is
+            // there: the rules are what the person in front of the window
+            // asked for.
+            break
+        }
+
         // The addresses of the proxies: the traffic to a proxy does not go
         // through a proxy, or the proxy would be talking to itself. Only the
         // addresses that are written down as numbers can be named in a rule:
@@ -307,6 +360,9 @@ final class GatewayHelper {
             self.interface = interface
             redirectPort = port
             self.redirectAddress = redirectAddress
+            // the watchdog starts here: from now on the port is watched, and
+            // the gateway is taken back if nobody is waiting on it
+            startWatchdogLocked()
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = true
             answer.interface = interface
@@ -320,11 +376,28 @@ final class GatewayHelper {
 
     // Turn the gateway off.
     private func disable() -> GatewayProtocol.Response {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let answer = disableLocked()
+        if answer.ok {
+            // the watchdog stops here: there is nothing left to watch
+            stopWatchdogLocked()
+        }
+        return answer
+    }
+
+    // Turn the gateway off. The lock is held by the caller.
+    //
+    // The watchdog is not stopped here: when the rules of the filter could
+    // not be put back, the gateway is still armed, and something has to keep
+    // trying.
+    private func disableLocked() -> GatewayProtocol.Response {
         switch GatewayFilter.disable() {
         case .success(let message):
             gatewayEnabled = false
             interface = nil
             redirectPort = nil
+            redirectAddress = nil
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = false
             return answer
@@ -393,5 +466,241 @@ final class GatewayHelper {
         answer.originalAddress = GatewayNetwork.text(result.address)
         answer.originalPort = Int(UInt16(bigEndian: result.port))
         return answer
+    }
+
+    // MARK: - the watchdog of the gateway
+
+    // The watchdog of the gateway.
+    //
+    // The rules of the filter point the traffic of the network at a port of
+    // this machine, and the app is the one that waits on it. When the app is
+    // gone - killed, crashed, or quit by a person who did not know what it
+    // was doing - nobody waits on that port any more, and the traffic of the
+    // network is sent to a port where nobody takes it in. Every client of the
+    // network loses its internet, and the machine that is the gateway of the
+    // network loses it with them.
+    //
+    // The helper is a program of root that comes up with the machine and
+    // stays up, so it is the only one that is there when the app is not. It
+    // looks at the port from time to time, and when nobody is waiting on it
+    // for long enough, it takes the gateway back: the rules of the filter go,
+    // the forwarding goes, and the machine is the way it was.
+    //
+    // The look is not made once. The app may be restarted, and the port is
+    // not waited on for the seconds that takes. The gateway is taken back
+    // only after a few looks in a row that found nobody.
+
+    // How often the watchdog looks at the port the traffic comes in on.
+    static let watchdogInterval: TimeInterval = 5
+
+    // How many times in a row the port may have nobody on it before the
+    // gateway is taken back.
+    //
+    // The app asks the helper every three seconds and puts the rules of the
+    // filter back every ten, so a gateway that was taken back is put back by
+    // the app as well - as long as the app is there. The number is here so
+    // that the app being restarted, which takes a few seconds and during
+    // which the port is not waited on for a moment, is not mistaken for the
+    // app being gone.
+    static let watchdogMissesAllowed = 4
+
+    // Starts the watchdog. The lock is held by the caller.
+    private func startWatchdogLocked() {
+        // it is already watching
+        if watchdogThread != nil { return }
+        watchdogStop = false
+        watchdogMisses = 0
+        let thread = Thread { [weak self] in self?.watchdogLoop() }
+        thread.stackSize = 256 * 1024
+        watchdogThread = thread
+        thread.start()
+    }
+
+    // Stops the watchdog. The lock is held by the caller.
+    private func stopWatchdogLocked() {
+        watchdogStop = true
+        watchdogThread = nil
+        watchdogMisses = 0
+    }
+
+    // The look of the watchdog, over and over.
+    private func watchdogLoop() {
+        while true {
+            // the waiting is in small pieces, so that the watchdog can be
+            // stopped without waiting for the whole time
+            var waited = 0.0
+            while waited < GatewayHelper.watchdogInterval {
+                Thread.sleep(forTimeInterval: 0.2)
+                waited += 0.2
+                stateLock.lock()
+                let stop = watchdogStop
+                stateLock.unlock()
+                if stop { return }
+            }
+            checkThePort()
+        }
+    }
+
+    // One look of the watchdog.
+    private func checkThePort() {
+        // the address and the port are read before anything is done, because
+        // the way back puts them away
+        stateLock.lock()
+        let armed = gatewayEnabled
+        let address = redirectAddress
+        let port = redirectPort
+        stateLock.unlock()
+
+        // nothing is watched while the gateway is off: there is nothing to
+        // take back, and nothing may be touched
+        guard armed, let address, let port else { return }
+
+        switch isListening(address: address, port: port) {
+        case .some(true):
+            stateLock.lock()
+            watchdogMisses = 0
+            stateLock.unlock()
+        case .some(false):
+            stateLock.lock()
+            watchdogMisses += 1
+            let misses = watchdogMisses
+            stateLock.unlock()
+            if misses >= GatewayHelper.watchdogMissesAllowed {
+                takeTheGatewayBack()
+            }
+        case .none:
+            // The helper cannot tell, and it does not say that nobody is
+            // there: a gateway that is taken back because the helper could
+            // not look is worse than a gateway that stays.
+            break
+        }
+    }
+
+    // The gateway is taken back.
+    //
+    // The same way is used as when the app asks for it, so that the machine
+    // is put back the way it was: the rules of the filter go, the forwarding
+    // goes, and the helper forgets that it had them.
+    private func takeTheGatewayBack() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard gatewayEnabled else { return }
+        // the address and the port are read before the way back puts them
+        // away, because they are what the log has to say
+        let address = redirectAddress ?? "?"
+        let port = redirectPort ?? 0
+        let answer = disableLocked()
+        if answer.ok {
+            // the watchdog stops here: there is nothing left to watch
+            stopWatchdogLocked()
+            log("The gateway was taken back: nobody was listening on \(address):\(port).")
+        } else {
+            // the machine could not be put back, so the gateway is still
+            // armed, and the watchdog keeps trying
+            log("The gateway could not be taken back: \(answer.message ?? "the machine did not say why.")")
+        }
+    }
+
+    // Is somebody waiting on the port the traffic of the network is
+    // redirected to?
+    //
+    // The question is about the address the rules point at, and not about the
+    // loopback: the traffic of the network is redirected to the address of
+    // this machine on the network of the clients, and a question about the
+    // loopback would be answered "no" while everything is in order.
+    //
+    // The table of the sockets of the machine is read first: it is cheap and
+    // it has no effect on anybody. When it does not show a program that is
+    // waiting on that address, the question is asked once more, by making a
+    // connection to it. A program that is waiting answers, and a program that
+    // is not there refuses.
+    //
+    // The answer is nil when the helper cannot tell, and the gateway is left
+    // alone then.
+    private func isListening(address: String, port: Int) -> Bool? {
+        // the fast way: the table of the sockets
+        let waiting = waitingAddresses(on: port)
+        if waiting.contains(where: { $0 == address || $0 == "*" || $0 == "0.0.0.0" || $0 == "::" }) {
+            return true
+        }
+        // the sure way: the connection itself
+        return answers(address: address, port: port)
+    }
+
+    // The addresses of the machine that are waiting on a port.
+    //
+    // The table of the sockets is read and nothing is done with it: the
+    // helper does not take the port for itself, and it does not connect to
+    // it here, because the traffic of the network is sent to that port and a
+    // helper that answers on it would be taking the traffic of the clients
+    // for itself.
+    private func waitingAddresses(on port: Int) -> [String] {
+        guard let answer = ToolRunner.run("/usr/sbin/netstat", ["-an", "-p", "tcp"]) else { return [] }
+        guard answer.succeeded else { return [] }
+        var found: [String] = []
+        for line in answer.text.split(separator: "\n") {
+            let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard fields.count >= 4, fields.last == "LISTEN" else { continue }
+            let local = fields[3]
+            guard let dot = local.lastIndex(of: ".") else { continue }
+            guard String(local[local.index(after: dot)...]) == String(port) else { continue }
+            found.append(String(local[..<dot]))
+        }
+        return found
+    }
+
+    // Does somebody answer on the address and the port?
+    //
+    // The connection is made and closed at once: the question is not whether
+    // the program on the other end talks, but whether it is there at all.
+    //
+    // The connection is not waited for with the time of the system, which is
+    // a minute and a quarter. The address may be one that is not on this
+    // machine any more - the machine was put on another network, and the
+    // rules of the gateway still point at the address it had then - and the
+    // answer to such an address never comes. The question is asked with a
+    // second of its own, and an answer that does not come in a second is the
+    // answer "nobody is there".
+    private func answers(address: String, port: Int) -> Bool? {
+        guard let number = GatewayNetwork.number(address) else { return nil }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        // the socket does not wait for itself: the answer is looked for with
+        // poll(), and the socket is told not to block
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return nil }
+
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = in_port_t(UInt16(port)).bigEndian
+        local.sin_addr = in_addr(s_addr: in_addr_t(number))
+
+        let started = withUnsafePointer(to: &local) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                Darwin.connect(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if started == 0 { return true }
+        // the connection is on its way: it is waited for, but not for ever
+        guard errno == EINPROGRESS || errno == EALREADY else { return false }
+
+        var waiting = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&waiting, 1, 1000) > 0 else { return false }
+        var failure: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) == 0 else { return nil }
+        return failure == 0
+    }
+
+    // Says something in the log of the machine.
+    //
+    // The log of the helper is the error output of the daemon, and it is read
+    // without the window of the app being open. What is written here is what
+    // happened without the app being there to say it.
+    private func log(_ message: String) {
+        FileHandle.standardError.write(Data("ProxiRoute helper: \(message)\n".utf8))
     }
 }
