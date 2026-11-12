@@ -116,6 +116,40 @@ let bothKnown = ProxyRuleEngine.decide(
     proxies: [], chains: [:])
 check("a rule that names a host matches when the name is known", bothKnown.upstream == .blocked)
 
+// MARK: - the top domain of a tree of names
+
+// "*.example.com" is the way the rules are written in the other programs:
+// the whole tree of example.com. The top domain is part of that tree, so
+// the rule has to catch it as well - otherwise "www.example.com" is caught
+// by the rule and "example.com" is not, and the two answers for one tree
+// make the rule a rule that only works half of the time.
+let topDomain = ProxyRuleEngine.decide(
+    rules: [EngineRule(action: "BLOCK", hosts: ["*.example.com"])],
+    target: FlowTarget(name: "example.com", port: 80),
+    proxies: [], chains: [:])
+check("a rule that names a tree of names catches the top domain", topDomain.upstream == .blocked)
+
+let topDomainOfADeeperTree = ProxyRuleEngine.decide(
+    rules: [EngineRule(action: "BLOCK", hosts: ["*.a.example.com"])],
+    target: FlowTarget(name: "a.example.com", port: 80),
+    proxies: [], chains: [:])
+check("the top domain of a deeper tree is caught as well",
+      topDomainOfADeeperTree.upstream == .blocked)
+
+let nameThatOnlyLooksLikeTheTopDomain = ProxyRuleEngine.decide(
+    rules: [EngineRule(action: "BLOCK", hosts: ["*.example.com"])],
+    target: FlowTarget(name: "notexample.com", port: 80),
+    proxies: [], chains: [:])
+check("a name that only looks like the top domain is not caught",
+      nameThatOnlyLooksLikeTheTopDomain.upstream == .direct)
+
+let topDomainWithoutAStar = ProxyRuleEngine.decide(
+    rules: [EngineRule(action: "BLOCK", hosts: ["example.com"])],
+    target: FlowTarget(name: "example.com", port: 80),
+    proxies: [], chains: [:])
+check("a rule that names the top domain itself catches it",
+      topDomainWithoutAStar.upstream == .blocked)
+
 // MARK: - the rules in order
 
 let inOrder = ProxyRuleEngine.decide(

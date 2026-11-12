@@ -217,6 +217,27 @@ struct EngineRule: Equatable {
         let host = host.lowercased()
         if pattern.isEmpty { return false }
         if !pattern.contains("*") { return pattern == host }
+
+        // "*.example.com" is how the rules of the other programs are
+        // written: the whole tree of example.com, the top domain included.
+        //
+        // The stars below ask for the name to contain ".example.com", and
+        // the top domain "example.com" does not have that inside it. So
+        // "www.example.com" was caught by the rule and "example.com" was
+        // not - one tree, two answers. A name that the user wrote in one
+        // place has to mean one thing, so the top domain is asked about
+        // here as well.
+        //
+        // The extension of this app reads the same rules with the same
+        // meaning (AppProxyProvider keeps the "apex" of the pattern for
+        // exactly this), and the two readers have to agree: the traffic of
+        // the network and the traffic of this machine come in through
+        // different doors, but the rule behind the door is one rule.
+        if pattern.hasPrefix("*."), !pattern.dropFirst(2).contains("*") {
+            let apex = String(pattern.dropFirst(2))
+            if host == apex { return true }
+        }
+
         // the pieces between the stars have to be there, in that order
         var rest = host
         var pieces = pattern.split(separator: "*", omittingEmptySubsequences: true).map(String.init)
