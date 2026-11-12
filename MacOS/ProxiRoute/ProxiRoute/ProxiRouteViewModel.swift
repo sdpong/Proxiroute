@@ -54,6 +54,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // Whether a connection can be closed by hand. It needs the message channel, which is closed
     // for a build that is not signed by a developer.
     @Published private(set) var canTerminateFlows = false
+
+    // Whether a connection of a terminal of the network can be ended.
+    //
+    // The traffic of the terminals is carried by the gateway, and the gateway
+    // is this program, so its connections can be ended from here. The traffic
+    // of this machine is carried by the extension, and that one is the
+    // extension's business.
+    var canTerminateGatewayFlows: Bool { gateway.isRunning }
     @Published private(set) var proxyConfigs: [ProxyConfig] = []
     @Published private(set) var profiles: [String] = []
     @Published private(set) var activeProfile: String = "Default"
@@ -236,6 +244,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             case machine
             // the traffic of a client of the network, carried by the proxy server
             case client
+            // the traffic of a terminal of the network, carried by the gateway
+            case gateway
         }
         // the id in the table. the two kinds of flow come out of two places
         // that both count from one, so the ids of the clients are put in a
@@ -261,6 +271,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // client at the same time. The clients get the top half of the range.
         static func clientTableId(_ id: UInt64) -> UInt64 {
             return id | 0x8000_0000_0000_0000
+        }
+
+        // The id a flow of a terminal of the gateway gets in the table.
+        //
+        // The gateway counts its flows from one as well, and the clients of
+        // the proxy server have the top half of the range, so the terminals
+        // get the half below it. The two kinds are told apart by the range
+        // they are in.
+        static func gatewayTableId(_ id: UInt64) -> UInt64 {
+            return id | 0x4000_0000_0000_0000
         }
 
         // Whether this flow and another one would draw the same row.
@@ -507,6 +527,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // own proxy as well.
     private var serverFlows: [LocalProxyServer.ServerFlow] = []
     private var serverTotals: [LocalProxyServer.ServerProxyTotal] = []
+    // the traffic of the terminals of the network, carried by the gateway
+    private var gatewayFlows: [GatewayDataPlane.GatewayFlow] = []
+    private var gatewayTotals: [GatewayDataPlane.GatewayProxyTotal] = []
+    private var gatewayTrafficTimer: Timer?
     private var serverTrafficTimer: Timer?
 
     private func loadDNSPolicySetting() {
@@ -676,6 +700,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         gateway.chains = localProxyChains()
         gateway.routeOptions = GatewayRouting.Options(routeSettings)
         gateway.apply()
+        // The traffic of the terminals of the network is shown in the tables
+        // of the window, and the gateway is the one that has it.
+        startGatewayTrafficTimer()
     }
 
     // The routing options of the gateway mode.
@@ -716,6 +743,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     func stopGateway() {
         gateway.isEnabled = false
         gateway.stop()
+        stopGatewayTrafficTimer()
+        publishTraffic()
+        publishLiveFlows()
     }
 
     // The app is going away.
@@ -824,8 +854,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The tables of the window show the traffic that is there, and in the
     // server mode the server is the one that has it.
     private func startServerTrafficTimer() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+        DispatchQueue.main.async { [weak self] in            guard let self = self else { return }
             guard self.serverTrafficTimer == nil else { return }
             self.serverTrafficTimer = Timer.scheduledTimer(
                 withTimeInterval: self.serverTrafficInterval,
@@ -854,6 +883,45 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     // how often the traffic of the server is read
     private let serverTrafficInterval: TimeInterval = 1.0
+
+    // The traffic of the gateway is asked for once a second.
+    //
+    // The tables of the window show the traffic that is there, and in the
+    // gateway mode the gateway is the one that has the traffic of the
+    // terminals of the network.
+    private func startGatewayTrafficTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.gatewayTrafficTimer == nil else { return }
+            self.gatewayTrafficTimer = Timer.scheduledTimer(
+                withTimeInterval: self.gatewayTrafficInterval,
+                repeats: true
+            ) { [weak self] _ in
+                self?.pollGatewayTraffic()
+            }
+            self.pollGatewayTraffic()
+        }
+    }
+
+    private func stopGatewayTrafficTimer() {
+        gatewayTrafficTimer?.invalidate()
+        gatewayTrafficTimer = nil
+        gatewayFlows = []
+        gatewayTotals = []
+    }
+
+    private func pollGatewayTraffic() {
+        // the lists are not refreshed while a menu is drawn - see pollFlows
+        guard !StandardMenuLocalizer.isDrawing else { return }
+        let snapshot = gateway.trafficSnapshot()
+        gatewayFlows = snapshot.flows
+        gatewayTotals = snapshot.totals
+        publishTraffic()
+        publishLiveFlows()
+    }
+
+    // how often the traffic of the gateway is read
+    private let gatewayTrafficInterval: TimeInterval = 1.0
 
     // The rules of the app, in the shape the server needs. A client on the
     // network has no program, so the rules that name one are of no use to it.
@@ -2551,6 +2619,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // client of its own proxy as well, and the clients are told
             // apart by their address.
             rows = mergedTrafficRows()
+        } else if runtimeMode == .gateway {
+            // The traffic of this machine goes through the tunnel, and the
+            // traffic of the terminals of the network goes through the
+            // gateway. Both are counted apart, and every source gets a line
+            // of its own: the terminals are told apart by their address.
+            rows = gatewayTrafficRows()
         } else if !extensionTotals.isEmpty {
             // the numbers the extension counted itself. they are the ones that are right: the
             // app only knows the flows that were in the log, and a flow that ended before the
@@ -2688,6 +2762,51 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
     }
 
+    // The rows of the statistics in the gateway mode.
+    //
+    // The traffic of this machine is counted by the extension, and the
+    // traffic of the terminals of the network is counted by the gateway. Both
+    // are shown, and every source has a line of its own: a terminal of the
+    // network is told apart from the other terminals by its address, and from
+    // the traffic of this machine by the column of the source.
+    private func gatewayTrafficRows() -> [ProxyTraffic] {
+        let machine = extensionTotals.map { total in
+            TrafficMerge.Total(
+                source: .machine,
+                proxy: total.proxy,
+                connections: total.connections,
+                bytesUp: total.up,
+                bytesDown: total.down,
+                // the bytes of a direct connection are never seen: macOS
+                // hands those flows back to the system
+                bytesKnown: total.proxy != "Direct"
+            )
+        }
+        // the traffic of the terminals: the gateway carries the bytes itself,
+        // so a direct connection is counted as well
+        let terminals = gatewayTotals.map { total in
+            TrafficMerge.Total(
+                source: .gateway(total.client),
+                proxy: total.proxy,
+                connections: total.connections,
+                bytesUp: total.bytesUp,
+                bytesDown: total.bytesDown
+            )
+        }
+
+        return TrafficMerge.rows(machine: machine, clients: [], gateways: terminals).map { total in
+            ProxyTraffic(
+                source: total.source,
+                id: "\(total.source.key)|\(total.proxy)",
+                proxy: total.proxy,
+                connections: total.connections,
+                bytesUp: total.bytesUp,
+                bytesDown: total.bytesDown,
+                bytesKnown: total.bytesKnown
+            )
+        }
+    }
+
     // How often the numbers of the window are put out at the earliest. The log
     // brings lines every second, and a window that is redrawn for every one of
     // them costs more than the reading of the log does.
@@ -2745,6 +2864,33 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             setLiveFlows((machineFlows + clients).sorted { $0.id > $1.id })
             return
         }
+
+        if runtimeMode == .gateway {
+            // The terminals of the network are carried by the gateway, and
+            // this machine is carried by the tunnel. Both are listed
+            // together, and a terminal has no program: its address is what is
+            // said about it.
+            let now = Date()
+            let terminals = gatewayFlows.map { flow in
+                LiveFlow(
+                    id: LiveFlow.gatewayTableId(flow.id),
+                    originId: flow.id,
+                    origin: .gateway,
+                    protocolName: flow.protocolName,
+                    process: flow.client,
+                    destination: flow.destination,
+                    port: flow.port,
+                    proxy: flow.proxy,
+                    bytesUp: flow.bytesUp,
+                    bytesDown: flow.bytesDown,
+                    age: now.timeIntervalSince(flow.startedAt),
+                    idle: now.timeIntervalSince(flow.lastActivity)
+                )
+            }
+            setLiveFlows((machineFlows + terminals).sorted { $0.id > $1.id })
+            return
+        }
+
         setLiveFlows(machineFlows)
     }
 
@@ -2873,8 +3019,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // A flow of a client of the network is not terminated here: it belongs to
     // the proxy server, and the server does not hold the socket of the client
     // in a way that could be closed from the outside.
+    //
+    // A flow of a terminal of the network is: the gateway carries it in this
+    // program, so its socket is here and it can be shut down.
     func killFlow(id: UInt64) {
         guard let flow = liveFlows.first(where: { $0.id == id }) else { return }
+        if flow.origin == .gateway {
+            // The traffic of a terminal of the network is carried by this
+            // program, so the connection is ended here and not by the
+            // extension.
+            gateway.terminate(flow: flow.originId)
+            DispatchQueue.main.async { [weak self] in
+                self?.pollGatewayTraffic()
+            }
+            return
+        }
         guard flow.origin == .machine else { return }
         guard let session = tunnelSession else { return }
 

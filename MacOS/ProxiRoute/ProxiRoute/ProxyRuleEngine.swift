@@ -256,6 +256,23 @@ enum RuleUpstream: Equatable {
     case proxy(ProxyEndpoint)
     // the proxies of a chain, in the order they are walked through
     case chain([ProxyEndpoint])
+
+    // The name of the way out, as the window shows it.
+    //
+    // A direct connection is "Direct", a blocked one is "BLOCK", a proxy is
+    // the name of the proxy, and a chain is the names of its hops.
+    //
+    // It lives here and not in the server of the app, because the gateway
+    // mode shows the same name for the same way out, and a name that is
+    // written twice is a name with two meanings.
+    var proxyName: String {
+        switch self {
+        case .direct: return "Direct"
+        case .blocked: return "BLOCK"
+        case .proxy(let endpoint): return endpoint.name.isEmpty ? endpoint.label : endpoint.name
+        case .chain(let hops): return hops.map { $0.name.isEmpty ? $0.label : $0.name }.joined(separator: " -> ")
+        }
+    }
 }
 
 // What the engine decided, and why.

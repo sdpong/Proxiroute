@@ -111,4 +111,39 @@ t("the clients come by address", ordered.dropFirst().map { $0.clientAddress ?? "
 let once = TrafficMerge.Source.ordered([.machine, .machine, .client("192.168.1.2")])
 t("a source is listed once", once.count == 2)
 
+// the terminals of the gateway are a source of their own
+let terminal = TrafficMerge.Source.gateway("192.168.1.150")
+t("a terminal is not the machine", !terminal.isMachine)
+t("a terminal is a terminal of the gateway", terminal.isGateway)
+t("a terminal is told by its address", terminal.clientAddress == "192.168.1.150")
+t("a terminal has a key of its own", terminal.key == "gateway:192.168.1.150")
+t("a client and a terminal are told apart",
+  TrafficMerge.Source.client("192.168.1.150").key != terminal.key)
+
+// the traffic of the machine and of the terminals of the gateway are told
+// apart, and every one of them gets a line of its own
+let withTerminals = TrafficMerge.rows(
+    machine: [total(.machine, "proxy1", 1, 10, 20)],
+    clients: [],
+    gateways: [total(.gateway("192.168.1.150"), "proxy1", 3, 30, 40),
+               total(.gateway("192.168.1.151"), "proxy2", 1, 5, 6)])
+t("the machine and the terminals get a line each", withTerminals.count == 3)
+if let machineRow = withTerminals.first(where: { $0.source.isMachine }) {
+    t("the line of the machine keeps its bytes", machineRow.bytesUp == 10 && machineRow.bytesDown == 20)
+}
+if let terminalRow = withTerminals.first(where: { $0.source.isGateway }) {
+    t("the line of the terminal keeps its bytes", terminalRow.bytesUp == 30 && terminalRow.bytesDown == 40)
+    t("the line of the terminal keeps its connections", terminalRow.connections == 3)
+}
+
+// the order of the sources: the machine first, the clients before the
+// terminals, and the addresses in between
+let allSources = TrafficMerge.Source.ordered([.gateway("192.168.1.150"), .client("192.168.1.3"),
+                                              .machine, .gateway("192.168.1.2"),
+                                              .client("192.168.1.2")])
+t("the machine comes first of all", allSources.first == .machine)
+t("the clients come before the terminals",
+  allSources.filter { !$0.isMachine }.first?.isGateway == false)
+t("the terminals come last", allSources.last?.isGateway == true)
+
 if fails == 0 { print("trafficmerge_tests: OK") } else { print("trafficmerge_tests: \(fails) failure(s)"); exit(1) }

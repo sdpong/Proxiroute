@@ -63,6 +63,12 @@ final class GatewayUDPSession {
     // open, because that is when the place it is going to is known.
     private var isDNS = false
 
+    // The flow of the window this datagram flow belongs to.
+    //
+    // It is known once the way out is open: the place the datagrams are going
+    // to is known then, and so is the decision the rules made about them.
+    private var flowID: UInt64?
+
     // The question of where the datagrams were going and where they go now.
     //
     // It is asked on the thread of the flow, so that the thread that takes
@@ -73,8 +79,10 @@ final class GatewayUDPSession {
     //
     // The flow takes itself out of the place it is kept: a flow that is
     // quiet for a while is a flow that is over, and a flow that stays in the
-    // place it is kept is a flow that is kept for ever.
-    var onEnded: ((String) -> Void)?
+    // place it is kept is a flow that is kept for ever. The flow of the
+    // window comes with it, so that what it carried goes into the count of
+    // its terminal.
+    var onEnded: ((String, UInt64?) -> Void)?
 
     // What the flow does with the datagrams of the client.
     struct Plan {
@@ -84,7 +92,18 @@ final class GatewayUDPSession {
         let upstream: RuleUpstream
         // why they do not go where the rule said, when that is so
         let note: String?
+        // the flow of the window this datagram flow belongs to. The bytes of
+        // the flow are counted under the address of the terminal it came from.
+        let flow: UInt64?
     }
+
+    // The bytes of the flow, as they go by.
+    //
+    // The window shows what every terminal of the network carried, and this
+    // is where the bytes of a datagram flow are counted. The flow of the
+    // window comes with the bytes: the datagram flow may not know yet which
+    // flow it belongs to when the counter is put in place.
+    var counter: ((UInt64?, Int64, Int64) -> Void)?
 
     // How long a flow may say nothing before it is given up.
     //
@@ -257,7 +276,7 @@ final class GatewayUDPSession {
         }
         close()
         // the flow takes itself out of the place it is kept
-        onEnded?(key)
+        onEnded?(key, flowID)
     }
 
     // The way out of the flow.
@@ -270,6 +289,7 @@ final class GatewayUDPSession {
         guard let plan = planner(host, port) else { return false }
 
         isDNS = GatewayDNS.isDNS(port: plan.target.port)
+        flowID = plan.flow
 
         switch plan.upstream {
         case .blocked:
@@ -325,6 +345,7 @@ final class GatewayUDPSession {
     // One datagram goes out.
     private func sendUpstream(_ payload: Data) {
         guard upstreamSocket >= 0 else { return }
+        counter?(flowID, Int64(payload.count), 0)
         if carriesHeader {
             var datagram = header
             datagram.append(payload)
@@ -358,6 +379,7 @@ final class GatewayUDPSession {
         guard count > 0 else { return }
 
         var payload = Data(buffer[0..<count])
+        counter?(flowID, 0, Int64(count))
         if carriesHeader {
             guard let bare = LocalProxyDialer.stripUDPHeader(payload) else {
                 return
@@ -369,6 +391,16 @@ final class GatewayUDPSession {
         // host have something to match against afterwards.
         if isDNS {
             GatewayDNS.record(answer: payload)
+            // The clients are given the address of this machine, so that the
+            // filter of the system only has to change the port of the
+            // traffic and not its address. The answer is changed to match:
+            // the client is told the address of this machine, and the name
+            // it asked for is remembered with the addresses it really stood
+            // for.
+            if let given = GatewayDNS.addressGivenToClients,
+               let rewritten = DNSParser.rewriteAddresses(payload, to: given) {
+                payload = rewritten
+            }
         }
         sendBack(payload)
     }

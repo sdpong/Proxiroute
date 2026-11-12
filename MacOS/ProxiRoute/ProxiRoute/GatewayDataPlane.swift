@@ -99,6 +99,150 @@ final class GatewayDataPlane {
     // the switches above the rules
     private var options = GatewayRouting.Options()
 
+    // MARK: - the traffic of the terminals of the network
+
+    // A connection of a terminal of the network.
+    //
+    // A terminal on the network has no program behind it, so its address is
+    // what can be said about it - the same thing the proxy server says about
+    // the clients that come to it.
+    struct GatewayFlow {
+        let id: UInt64
+        // the address of the terminal the traffic came from
+        let client: String
+        // "TCP" or "UDP"
+        let protocolName: String
+        let destination: String
+        let port: Int
+        let proxy: String
+        var bytesUp: Int64
+        var bytesDown: Int64
+        let startedAt: Date
+        var lastActivity: Date
+    }
+
+    // What one proxy carried for one terminal.
+    struct GatewayProxyTotal {
+        // the address of the terminal the traffic came from
+        let client: String
+        let proxy: String
+        let connections: Int
+        let bytesUp: Int64
+        let bytesDown: Int64
+    }
+
+    // The connections that are open right now, and what they carried.
+    //
+    // The traffic of the terminals of the network is counted here, and it is
+    // shown in the window per source: the terminals are told apart by their
+    // address, the same way the clients of the proxy server are told apart.
+    private let trafficLock = NSLock()
+    private var liveFlows: [UInt64: GatewayFlow] = [:]
+    private var proxyTotals: [String: [String: (connections: Int, up: Int64, down: Int64)]] = [:]
+    private var flowCounter: UInt64 = 0
+    // The socket of every flow that is open, so that a flow can be ended
+    // from the window. The traffic of a terminal of the network is carried
+    // by this program, so unlike the traffic of the machine it can be ended
+    // here.
+    private var flowSockets: [UInt64: Int32] = [:]
+
+    // Ends one flow of a terminal of the network.
+    //
+    // The socket of the terminal is shut down: the relay sees that the other
+    // side is gone and ends the connection. The socket itself is closed by
+    // the thread that carries it, so that it is closed once and once only.
+    func terminate(flow id: UInt64) {
+        trafficLock.lock()
+        let socket = flowSockets[id]
+        trafficLock.unlock()
+        guard let socket, socket >= 0 else { return }
+        shutdown(socket, SHUT_RDWR)
+    }
+
+    // A connection opens a flow, and the flow is closed when it is over.
+    private func openFlow(client: String, target: FlowTarget, upstream: RuleUpstream,
+                          transport: FlowProtocol = .tcp) -> UInt64 {
+        let now = Date()
+        trafficLock.lock()
+        flowCounter += 1
+        let id = flowCounter
+        let name = upstream.proxyName
+        liveFlows[id] = GatewayFlow(id: id, client: client,
+                                    protocolName: transport.rawValue,
+                                    destination: target.proxyHost,
+                                    port: target.port, proxy: name, bytesUp: 0, bytesDown: 0,
+                                    startedAt: now, lastActivity: now)
+        proxyTotals[client, default: [:]][name, default: (connections: 0, up: 0, down: 0)].connections += 1
+        trafficLock.unlock()
+        return id
+    }
+
+    // The bytes of a flow that is still open.
+    private func countFlowBytes(_ flow: UInt64?, up: Int64 = 0, down: Int64 = 0) {
+        guard let flow else { return }
+        trafficLock.lock()
+        if var entry = liveFlows[flow] {
+            entry.bytesUp += up
+            entry.bytesDown += down
+            entry.lastActivity = Date()
+            liveFlows[flow] = entry
+        }
+        trafficLock.unlock()
+    }
+
+    // The flow is over: it leaves the list of the open ones, and what it
+    // carried goes into the total of its proxy, under its own terminal.
+    private func closeFlow(_ flow: UInt64?) {
+        trafficLock.lock()
+        defer { trafficLock.unlock() }
+        guard let flow else { return }
+        flowSockets[flow] = nil
+        guard let entry = liveFlows.removeValue(forKey: flow) else { return }
+        var byProxy = proxyTotals[entry.client] ?? [:]
+        var total = byProxy[entry.proxy, default: (connections: 0, up: 0, down: 0)]
+        total.up += entry.bytesUp
+        total.down += entry.bytesDown
+        byProxy[entry.proxy] = total
+        proxyTotals[entry.client] = byProxy
+    }
+
+    // The traffic of the terminals of the network, as the window shows it.
+    //
+    // Every terminal has a line of its own: the terminals of the network are
+    // counted apart from each other and from the traffic of this machine.
+    func trafficSnapshot() -> (flows: [GatewayFlow], totals: [GatewayProxyTotal]) {
+        trafficLock.lock()
+        defer { trafficLock.unlock() }
+        let flows = liveFlows.values.sorted { $0.id > $1.id }
+
+        // The flows that are open right now still have to be counted: their
+        // bytes have not been added to the total yet, they only go there when
+        // they end.
+        var totals = proxyTotals
+        for flow in liveFlows.values {
+            var byProxy = totals[flow.client] ?? [:]
+            var total = byProxy[flow.proxy, default: (connections: 0, up: 0, down: 0)]
+            total.up += flow.bytesUp
+            total.down += flow.bytesDown
+            byProxy[flow.proxy] = total
+            totals[flow.client] = byProxy
+        }
+
+        var rows: [GatewayProxyTotal] = []
+        for (client, byProxy) in totals {
+            for (proxy, total) in byProxy {
+                rows.append(GatewayProxyTotal(client: client, proxy: proxy,
+                                              connections: total.connections,
+                                              bytesUp: total.up, bytesDown: total.down))
+            }
+        }
+        rows.sort { lhs, rhs in
+            if lhs.client != rhs.client { return lhs.client < rhs.client }
+            return lhs.proxy < rhs.proxy
+        }
+        return (flows, rows)
+    }
+
     // The port the datagrams are taken in on.
     //
     // The port may be one the system gave, so it is asked of the socket.
@@ -391,6 +535,10 @@ final class GatewayDataPlane {
             return self.planForDatagram(clientAddress: host, clientPort: clientPort,
                                         redirectAddress: address, redirectPort: port)
         }
+        // the bytes of the flow go into the count of the terminal it came from
+        made.counter = { [weak self] flow, up, down in
+            self?.countFlowBytes(flow, up: up, down: down)
+        }
 
         udpLock.lock()
         // two datagrams of the same client may come in at the same moment,
@@ -420,12 +568,14 @@ final class GatewayDataPlane {
         udpSessions[key] = made
         udpLock.unlock()
 
-        // the flow takes itself out of the place it is kept when it is over
-        made.onEnded = { [weak self] ended in
+        // the flow takes itself out of the place it is kept when it is over,
+        // and what it carried goes into the count of its terminal
+        made.onEnded = { [weak self] ended, flow in
             guard let self else { return }
             self.udpLock.lock()
             self.udpSessions.removeValue(forKey: ended)
             self.udpLock.unlock()
+            self.closeFlow(flow)
         }
 
         made.start()
@@ -463,7 +613,17 @@ final class GatewayDataPlane {
         if let note = plan.note {
             log(note, level: "WARN")
         }
-        return GatewayUDPSession.Plan(target: plan.target, upstream: plan.upstream, note: plan.note)
+        // A datagram flow that is blocked opens no flow: the window shows the
+        // traffic that is carried, and a blocked flow carries nothing.
+        var flow: UInt64? = nil
+        if case .blocked = plan.upstream {
+            flow = nil
+        } else {
+            flow = openFlow(client: clientAddress, target: plan.target, upstream: plan.upstream,
+                            transport: .udp)
+        }
+        return GatewayUDPSession.Plan(target: plan.target, upstream: plan.upstream,
+                                      note: plan.note, flow: flow)
     }
 
     // Where a query for a name really goes.
@@ -530,17 +690,48 @@ final class GatewayDataPlane {
             return
         }
 
+        // Where the traffic was really going.
+        //
+        // The clients of the network are given the address of this machine,
+        // so that the filter of the system only has to change the port of
+        // the traffic and not its address. The traffic arrives here without
+        // saying where it was going - the name the client asked for became
+        // an address of this machine - and the name in the first message of
+        // the client says where it was going after all.
+        var address = originalAddress
+        var port = originalPort
+        var names: [String] = []
+        var head = Data()
+
+        if isOwnAddress(originalAddress), !GatewayDNS.isDNS(port: originalPort) {
+            guard let first = peek(fd: fd), let name = GatewayDataPlane.name(in: first) else {
+                log("The connection of \(peer.address) was closed: the name of the place is not in the first message",
+                    level: "ERROR")
+                return
+            }
+            head = first
+            let real = GatewayDNS.addresses(for: name)
+            address = real.first ?? originalAddress
+            names = [name]
+            // The other names of the same place are there for the rules to
+            // match against.
+            for other in GatewayDNS.names(for: address) where other != name {
+                names.append(other)
+            }
+        } else {
+            // The names the address is known by. They were learned from the
+            // dns of the clients, and they are what a rule that names a host
+            // is matched against.
+            names = GatewayDNS.names(for: originalAddress)
+        }
+
         let (allRules, allProxies, allChains, allOptions) = snapshot()
-        // The names the address is known by. They were learned from the dns
-        // of the clients, and they are what a rule that names a host is
-        // matched against.
-        let names = GatewayDNS.names(for: originalAddress)
         // A query for a name that was meant for this machine goes to a
         // resolver of the system instead.
-        let destination = dnsDestination(for: originalAddress, port: originalPort)
+        let destination = dnsDestination(for: address, port: port)
         let plan = GatewayDataPlane.plan(rules: allRules, proxies: allProxies, chains: allChains,
                                          options: allOptions,
-                                         originalAddress: destination, originalPort: originalPort,
+                                         originalAddress: destination, originalPort: port,
                                          names: names)
         if let note = plan.note {
             // the reason the traffic did not go where the rule said is worth
@@ -562,12 +753,86 @@ final class GatewayDataPlane {
             return
         }
 
+        // The connection opens a flow: the window shows it, and the terminal
+        // it came from is told apart from the other terminals by its address.
+        let flow = openFlow(client: peer.address, target: plan.target, upstream: plan.upstream)
+        // the socket of the terminal is kept, so that the flow can be ended
+        // from the window
+        trafficLock.lock()
+        flowSockets[flow] = fd
+        trafficLock.unlock()
+
         stateLock.lock()
         connectionCount += 1
         stateLock.unlock()
 
         log("The connection of \(peer.address) to \(plan.target.text) goes \(description(of: plan.upstream))", level: "INFO")
-        relay(client: fd, upstream: upstreamFD, dns: GatewayDNS.isDNS(port: plan.target.port))
+        relay(client: fd, upstream: upstreamFD, dns: GatewayDNS.isDNS(port: plan.target.port), head: head, flow: flow)
+    }
+
+    // The first bytes of a connection.
+    //
+    // The bytes are read out of the socket and kept, because they are the
+    // beginning of the conversation and have to be sent on. The wait is
+    // short: a client sends its first message as soon as the connection is
+    // there.
+    private func peek(fd: Int32, limit: Int = 8192, timeout: TimeInterval = 3) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var out = Data()
+
+        // The socket waits a little and then gives up. The wait is the limit
+        // of the whole thing: a client sends its first message as soon as the
+        // connection is there, and one that does not is a client that cannot
+        // be sent anywhere.
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        defer {
+            tv = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        while out.count < limit {
+            let room = min(buffer.count, limit - out.count)
+            let count = Darwin.recv(fd, &buffer, room, 0)
+            if count > 0 {
+                out.append(contentsOf: buffer[0..<count])
+                // the name is usually in the first bytes, and there is no
+                // need to wait for more when it is already there
+                if GatewayDataPlane.name(in: out) != nil { break }
+                continue
+            }
+            if count < 0 && errno == EINTR { continue }
+            break
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    // The name of the place the client wants.
+    //
+    // The handshake of tls says it in the clear, in the extension that is
+    // called the server name, and an http request says it in the line of the
+    // host. Nothing else says it, and a connection that says nothing cannot
+    // be sent anywhere.
+    static func name(in first: Data) -> String? {
+        if let server = TLSClientHello.serverName(in: first) { return server }
+        return httpHost(in: first)
+    }
+
+    // The host of an http request.
+    private static func httpHost(in first: Data) -> String? {
+        let text = String(data: first.prefix(2048), encoding: .utf8) ?? ""
+        let verbs = ["GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "DELETE ", "PATCH "]
+        guard verbs.contains(where: { text.hasPrefix($0) }) else { return nil }
+        for line in text.split(separator: "\r\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("host:") else { continue }
+            var host = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            // the line may carry the port with the name
+            if let colon = host.lastIndex(of: ":") { host = String(host[host.startIndex..<colon]) }
+            host = host.trimmingCharacters(in: .whitespaces)
+            return host.isEmpty ? nil : host.lowercased()
+        }
+        return nil
     }
 
     // The question to the helper.
@@ -614,10 +879,37 @@ final class GatewayDataPlane {
     //
     // The idle time is the limit of the wait: a client that goes away without
     // closing the connection does not stay open for ever.
-    private func relay(client fd: Int32, upstream upstreamFD: Int32, dns: Bool = false) {
+    private func relay(client fd: Int32, upstream upstreamFD: Int32, dns: Bool = false, head: Data = Data(),
+                       flow: UInt64? = nil) {
         defer { Darwin.close(upstreamFD) }
+        // The flow is over when the connection is: what it carried goes into
+        // the total of its proxy.
+        defer { closeFlow(flow) }
         LocalProxySocket.clearTimeout(fd)
         LocalProxySocket.clearTimeout(upstreamFD)
+
+        // The first bytes of the client were read out of the socket before
+        // the way out was known. They are the beginning of the conversation
+        // and go first.
+        if !head.isEmpty {
+            var sent = 0
+            let raw = [UInt8](head)
+            while sent < raw.count {
+                let written = raw.withUnsafeBytes { pointer -> Int in
+                    guard let base = pointer.baseAddress else { return -1 }
+                    return Darwin.send(upstreamFD, base.advanced(by: sent), raw.count - sent, 0)
+                }
+                if written <= 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                sent += written
+            }
+            // the bytes that went up are counted here as well: they were read
+            // out of the socket of the terminal before the relay began
+            countBytes(up: raw.count, down: 0)
+            countFlowBytes(flow, up: Int64(raw.count), down: 0)
+        }
 
         var fds = [
             pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
@@ -628,11 +920,12 @@ final class GatewayDataPlane {
         // The answer of a resolver, when the flow is a flow of dns.
         //
         // A resolver that is asked over tcp says how long the message is in
-        // front of the message, and the message itself follows. The bytes go
-        // to the client as they are, and the name is taken out of them on
-        // the way: it is the only place the name is said.
+        // front of the message, and the message itself follows. The bytes are
+        // held until all of a message is there: the addresses in it have to
+        // be changed before the client sees them, and a message that is only
+        // half here cannot be changed. The name is taken out of the message
+        // on the way: it is the only place the name is said.
         var dnsBuffer = Data()
-        var dnsAnswerSeen = false
 
         while isRunning {
             fds[0].revents = 0
@@ -653,6 +946,37 @@ final class GatewayDataPlane {
                     Darwin.shutdown(to, SHUT_WR)
                     return
                 }
+
+                // The answer of the resolver comes back this way, and it is
+                // changed before the client sees it: the client is given the
+                // address of this machine, so that the filter of the system
+                // only has to change the port of the traffic and not its
+                // address.
+                if dns, index == 1 {
+                    dnsBuffer.append(contentsOf: buffer[0..<count])
+                    var out = Data()
+                    while let message = GatewayDataPlane.takeDNSMessage(&dnsBuffer) {
+                        out.append(message)
+                    }
+                    if !out.isEmpty {
+                        let raw = [UInt8](out)
+                        var sent = 0
+                        while sent < raw.count {
+                            let written = raw.withUnsafeBytes { pointer -> Int in
+                                guard let base = pointer.baseAddress else { return -1 }
+                                return Darwin.send(to, base.advanced(by: sent), raw.count - sent, 0)
+                            }
+                            if written <= 0 {
+                                if errno == EINTR { continue }
+                                return
+                            }
+                            sent += written
+                        }
+                    }
+                    countBytes(up: 0, down: count)
+                    continue
+                }
+
                 var sent = 0
                 while sent < count {
                     let written = buffer.withUnsafeBytes { raw -> Int in
@@ -665,29 +989,48 @@ final class GatewayDataPlane {
                     }
                     sent += written
                 }
-                if dns, index == 1, !dnsAnswerSeen {
-                    dnsBuffer.append(contentsOf: buffer[0..<count])
-                    if GatewayDataPlane.takeDNSAnswer(&dnsBuffer) {
-                        dnsAnswerSeen = true
-                    }
-                }
                 countBytes(up: index == 0 ? count : 0, down: index == 0 ? 0 : count)
+                // the bytes of the flow of the terminal, for the window
+                countFlowBytes(flow, up: Int64(index == 0 ? count : 0), down: Int64(index == 0 ? 0 : count))
             }
         }
     }
 
-    // The name of a dns answer that came over tcp.
+    // One message of a flow of dns over tcp.
     //
-    // The message says how long it is in front of it, and it is only read
-    // when all of it has come. The name is remembered and the message is
-    // left alone: the client is waiting for it.
-    private static func takeDNSAnswer(_ buffer: inout Data) -> Bool {
-        guard buffer.count >= 2 else { return false }
-        let length = Int(buffer[buffer.startIndex]) << 8 | Int(buffer[buffer.startIndex + 1])
-        guard length > 0, buffer.count >= length + 2 else { return false }
-        let message = Data(buffer[(buffer.startIndex + 2)..<(buffer.startIndex + length + 2)])
+    // The message says how long it is in front of it, and it is only taken
+    // out of the bytes when all of it has come. The name is remembered with
+    // the addresses it really stood for, and the addresses in the message are
+    // changed to the address of this machine - the client is told that, and
+    // its traffic comes here.
+    //
+    // It says nothing when the message is not all there yet.
+    private static func takeDNSMessage(_ buffer: inout Data) -> Data? {
+        guard buffer.count >= 2 else { return nil }
+        let start = buffer.startIndex
+        let length = Int(buffer[start]) << 8 | Int(buffer[start + 1])
+        guard length > 0, buffer.count >= length + 2 else { return nil }
+        let message = Data(buffer[(start + 2)..<(start + length + 2)])
+        buffer.removeSubrange(start..<(start + length + 2))
+
+        // The name is said here and nowhere else, so it is remembered with
+        // the addresses it really stood for.
         GatewayDNS.record(answer: message)
-        return true
+
+        // The client is given the address of this machine.
+        var answer = message
+        if let given = GatewayDNS.addressGivenToClients,
+           let rewritten = DNSParser.rewriteAddresses(message, to: given) {
+            answer = rewritten
+        }
+
+        // The message goes back in front of the length that says how long it
+        // is: the answer may be shorter than the one that came.
+        var framed = Data()
+        framed.append(UInt8((answer.count >> 8) & 0xFF))
+        framed.append(UInt8(answer.count & 0xFF))
+        framed.append(answer)
+        return framed
     }
 
     private func countBytes(up: Int, down: Int) {

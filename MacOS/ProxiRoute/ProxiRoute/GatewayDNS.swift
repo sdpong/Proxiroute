@@ -72,8 +72,124 @@ enum GatewayDNS {
     static func record(answer: Data) -> (domain: String, ips: [String])? {
         guard let parsed = DNSParser.parse(answer) else { return nil }
         DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
+        remember(name: parsed.domain, addresses: parsed.ips)
         GatewayDNS.say("\(parsed.domain) is \(parsed.ips.joined(separator: ", "))")
         return parsed
+    }
+
+    // MARK: - the address the clients are given
+
+    // The address the clients are given instead of the address a name stands
+    // for.
+    //
+    // The clients of the network are given the address of this machine, so
+    // that the filter of the system only has to change the port of the
+    // traffic and not its address. That is not a matter of taste: a filter
+    // that changes an address of a packet leaves the checksum of the
+    // transport wrong, and the machine throws the packet away without a
+    // word - the packet never reaches the program that should take it in.
+    // The port is not part of that checksum, so the port may be changed.
+    //
+    // The address is empty when the gateway mode is off, and then the
+    // clients are given the addresses they asked for.
+    private static let addressLock = NSLock()
+    private static var givenAddress: String?
+
+    // The address the clients are given.
+    static var addressGivenToClients: String? {
+        addressLock.lock()
+        defer { addressLock.unlock() }
+        return givenAddress
+    }
+
+    // The clients of the network are given the address of this machine.
+    static func giveAddressToClients(_ address: String?) {
+        addressLock.lock()
+        givenAddress = address
+        addressLock.unlock()
+    }
+
+    // MARK: - the names and the addresses they stood for
+
+    // The addresses a name stood for.
+    //
+    // The map is kept in the app and not in the store of the extension: the
+    // two live in two processes, and only this one needs to know which
+    // address a name stood for. The map is bounded, because the names a
+    // client asks for are many, and the ones that are old are of no use: a
+    // name that is asked again is answered again, and the answer is
+    // remembered then.
+    private static let nameLimit = 2048
+    private static var addressesByName: [String: [String]] = [:]
+    private static var nameOrder: [String] = []
+    private static let nameLock = NSLock()
+
+    // Remembers the addresses a name stood for.
+    static func remember(name: String, addresses: [String]) {
+        let key = name.lowercased()
+        guard !key.isEmpty, !addresses.isEmpty else { return }
+
+        nameLock.lock()
+        if addressesByName[key] == nil {
+            nameOrder.append(key)
+            if nameOrder.count > nameLimit {
+                // a batch at a time, so the removal is not paid for every name
+                let overflow = nameOrder.count - nameLimit + 64
+                for evicted in nameOrder.prefix(overflow) { addressesByName[evicted] = nil }
+                nameOrder.removeFirst(min(overflow, nameOrder.count))
+            }
+        }
+        addressesByName[key] = addresses
+        nameLock.unlock()
+    }
+
+    // The addresses a name stood for.
+    //
+    // A name that is not in the map is resolved again, because the client
+    // may have asked for it before the gateway mode was on, or long enough
+    // ago that the name has been left out of the map.
+    static func addresses(for name: String) -> [String] {
+        let key = name.lowercased()
+        nameLock.lock()
+        let known = addressesByName[key]
+        nameLock.unlock()
+        if let known, !known.isEmpty { return known }
+        return resolve(name)
+    }
+
+    // The addresses of a name, asked of the system.
+    private static func resolve(_ name: String) -> [String] {
+        var hints = addrinfo(
+            ai_flags: AI_ADDRCONFIG,
+            ai_family: AF_INET,
+            ai_socktype: SOCK_STREAM,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(name, nil, &hints, &result) == 0, let first = result else { return [] }
+        defer { freeaddrinfo(result) }
+
+        var out: [String] = []
+        var item: UnsafeMutablePointer<addrinfo>? = first
+        while let current = item {
+            if current.pointee.ai_family == AF_INET, let place = current.pointee.ai_addr {
+                var raw = place.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &raw, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let text = String(cString: buffer)
+                    if !out.contains(text) { out.append(text) }
+                }
+            }
+            item = current.pointee.ai_next
+        }
+        if !out.isEmpty {
+            remember(name: name, addresses: out)
+        }
+        return out
     }
 
     // What the log says about the names that were learned.
@@ -81,7 +197,6 @@ enum GatewayDNS {
     // A person who watches a phone and wonders why a rule did not match it
     // has to see whether the name of the place was ever learned at all.
     static var logHandler: ((String, String) -> Void)?
-
     // How many names are said out loud.
     //
     // The names come and go with every answer, and the log of the app is

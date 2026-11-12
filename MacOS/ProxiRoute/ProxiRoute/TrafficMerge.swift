@@ -13,12 +13,20 @@ enum TrafficMerge {
     // The traffic of the machine and the traffic of the clients of the
     // network are counted apart: they are told apart by the address of the
     // client, because a client on the network has no program.
+    //
+    // There are three kinds of source. The third one is the terminal of the
+    // network that the gateway mode carries: its traffic comes in through
+    // the gateway, and it is told apart from the clients of the proxy server
+    // because it is a different way in.
     enum Source: Hashable {
         // the traffic of this machine, carried by the tunnel
         case machine
         // the traffic of a client of the network, carried by the proxy server.
         // the address is what can be said about it.
         case client(String)
+        // the traffic of a terminal of the network, carried by the gateway.
+        // the address is what can be said about it.
+        case gateway(String)
 
         // the source of the traffic of this machine
         static let thisMachine = Source.machine
@@ -27,20 +35,35 @@ enum TrafficMerge {
         var isMachine: Bool { self == .machine }
 
         // the address of the client, or nothing for the machine
+        //
+        // A terminal of the gateway has an address as well: it is the address
+        // of the terminal that sent the traffic.
         var clientAddress: String? {
-            if case .client(let address) = self { return address }
-            return nil
+            switch self {
+            case .machine: return nil
+            case .client(let address): return address
+            case .gateway(let address): return address
+            }
+        }
+
+        // whether the source is a terminal of the gateway
+        var isGateway: Bool {
+            if case .gateway = self { return true }
+            return false
         }
 
         // the name of the source in a row of its own: two rows of the table
         // are told apart by it
         var key: String {
-            if let address = clientAddress { return "client:\(address)" }
-            return "machine"
+            switch self {
+            case .machine: return "machine"
+            case .client(let address): return "client:\(address)"
+            case .gateway(let address): return "gateway:\(address)"
+            }
         }
 
         // the sources in the order they are shown: the machine first, and the
-        // clients of the network after it, by address
+        // others after it by address
         static func ordered(_ sources: [Source]) -> [Source] {
             var seen: [Source] = []
             for source in sources where !seen.contains(source) {
@@ -48,6 +71,7 @@ enum TrafficMerge {
             }
             return seen.sorted { lhs, rhs in
                 if lhs.isMachine != rhs.isMachine { return lhs.isMachine }
+                if lhs.isGateway != rhs.isGateway { return !lhs.isGateway }
                 return (lhs.clientAddress ?? "") < (rhs.clientAddress ?? "")
             }
         }
@@ -77,15 +101,16 @@ enum TrafficMerge {
         }
     }
 
-    // The rows of the table: the traffic of the machine and the traffic of the
-    // clients of the network, one row per source and proxy.
+    // The rows of the table: the traffic of the machine, the traffic of the
+    // clients of the network and the traffic of the terminals of the gateway,
+    // one row per source and proxy.
     //
     // A blocked connection moves no traffic and is not a proxy, so it has no
     // row - the same as in the other modes.
-    static func rows(machine: [Total], clients: [Total]) -> [Total] {
+    static func rows(machine: [Total], clients: [Total], gateways: [Total] = []) -> [Total] {
         var merged: [Source: [String: Total]] = [:]
 
-        for total in machine + clients {
+        for total in machine + clients + gateways {
             var byProxy = merged[total.source] ?? [:]
             let row = byProxy[total.proxy]
             byProxy[total.proxy] = Total(

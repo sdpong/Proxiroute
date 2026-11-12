@@ -56,6 +56,104 @@ let after = openDescriptorCount()
 check("the descriptors of the helper do not grow", after - before <= 2)
 print("       the descriptors went from \(before) to \(after)")
 
+// ------------------------------------------------------------------ the rules
+//
+// The rules of the gateway take the traffic of the clients in by changing the
+// port of the traffic and not its address. A filter that changes an address
+// leaves the checksum of the transport wrong - the checksum carries the
+// address and not the port - and the machine throws the packet away without
+// a word, so the packet never reaches the program that should take it in.
+//
+// The rules are checked here for that one thing, and for the thing that
+// comes with it: the traffic that is not the web may not go around the rules
+// of the app.
+
+let gateway = GatewayFilter.Rules(interface: "en0",
+                                  address: "192.168.1.134",
+                                  subnet: "192.168.1.0/24",
+                                  redirectPort: 18081,
+                                  ownAddresses: ["192.168.1.134", "127.0.0.1"],
+                                  proxyAddresses: ["203.0.113.10"])
+let gatewayLines = gateway.text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+
+// the rule that begins in a certain way
+func line(_ prefix: String) -> String? {
+    return gatewayLines.first { $0.hasPrefix(prefix) }
+}
+
+// the part of a rule that says where the traffic was going
+func before(_ text: String) -> String {
+    guard let arrow = text.range(of: " -> ") else { return "" }
+    return String(text[text.startIndex..<arrow.lowerBound])
+}
+
+// the part of a rule that says where the traffic goes now
+func after(_ text: String) -> String {
+    guard let arrow = text.range(of: " -> ") else { return "" }
+    return String(text[arrow.upperBound...])
+}
+
+// the place a part of a rule names
+func place(_ text: String) -> String? {
+    guard let range = text.range(of: " to ") else { return nil }
+    let rest = text[range.upperBound...]
+    guard let space = rest.firstIndex(of: " ") else { return String(rest) }
+    return String(rest[rest.startIndex..<space])
+}
+
+// the place the traffic goes to: the part of the rule behind the arrow names
+// it straight away
+func destination(_ text: String) -> String? {
+    let rest = text.trimmingCharacters(in: .whitespaces)
+    guard let space = rest.firstIndex(of: " ") else { return String(rest) }
+    return String(rest[rest.startIndex..<space])
+}
+
+let web = line("rdr pass on en0 proto tcp from 192.168.1.0/24 to 192.168.1.134 port 443")
+check("the traffic of the web is taken in", web != nil)
+if let web {
+    check("the address of the traffic of the web is not changed",
+          destination(after(web)) == "192.168.1.134")
+    check("the port of the traffic of the web is changed",
+          before(web).contains("port 443") && after(web).contains("port 18081"))
+}
+
+let web80 = line("rdr pass on en0 proto tcp from 192.168.1.0/24 to 192.168.1.134 port 80")
+check("the traffic of the web without a name is taken in as well", web80 != nil)
+if let web80 {
+    check("the address of that traffic is not changed either",
+          destination(after(web80)) == "192.168.1.134")
+}
+
+let dns = line("rdr pass on en0 proto udp from 192.168.1.0/24 to 192.168.1.134 port 53")
+check("the dns of the clients is taken in", dns != nil)
+if let dns {
+    check("the address of the query is not changed", destination(after(dns)) == "192.168.1.134")
+}
+
+// the traffic that is not the web does not go around the rules of the app:
+// it is lost rather than let out into the world without being read
+let rest = line("rdr pass on en0 proto tcp from 192.168.1.0/24 to any")
+check("the traffic that is not the web does not go around the rules", rest != nil)
+if let rest {
+    check("the traffic that is not the web is taken in as well",
+          after(rest).contains("192.168.1.134 port 18081"))
+}
+
+// the traffic of the machine itself is let go of before anything else
+check("the traffic of the machine is let go of first",
+      gatewayLines.first == "no rdr on en0 from 192.168.1.134 to any")
+
+// the traffic that is meant for a server on this machine is not taken in,
+// and it is not taken in a second time either
+check("the traffic to the machine is not redirected",
+      line("no rdr on en0 to 192.168.1.134") != nil)
+if let web, let again = line("no rdr on en0 to 192.168.1.134"),
+   let indexWeb = gatewayLines.firstIndex(of: web),
+   let indexAgain = gatewayLines.firstIndex(of: again) {
+    check("the traffic of the clients is taken in before that rule", indexWeb < indexAgain)
+}
+
 if fails > 0 {
     print("\(fails) check(s) failed")
     exit(1)

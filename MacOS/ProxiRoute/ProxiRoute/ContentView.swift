@@ -177,7 +177,7 @@ struct ContentView: View {
             case 1:
                 LiveConnectionsView(
                     flows: viewModel.liveFlows,
-                    canTerminate: viewModel.canTerminateFlows,
+                    canTerminate: viewModel.canTerminateFlows || viewModel.canTerminateGatewayFlows,
                     onKill: viewModel.killFlow,
                     onKillProcess: viewModel.killFlows,
                     emptyTitle: emptyFlowTitle,

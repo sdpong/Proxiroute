@@ -96,6 +96,19 @@ enum GatewayFilter {
         //
         // The address of the interface is the first one, and it is always
         // there even when the list of the other addresses is empty.
+        //
+        // The address of the redirect is in the list as well. The filter
+        // reads the rules again for a packet that it has redirected, and the
+        // packet then carries the address of the redirect as its
+        // destination. A rule that names that address is what keeps the
+        // packet from being redirected a second time: a packet that is
+        // redirected again would go round and round, and the client would
+        // wait for an answer that never comes.
+        //
+        // The rule that names them comes after the rules that redirect the
+        // traffic to this machine on the ports of the web, so that the
+        // traffic of the clients is taken in and the traffic that is meant
+        // for a server that runs on this machine is not.
         private var guardedAddresses: [String] {
             var seen = Set<String>()
             var out: [String] = []
@@ -104,6 +117,19 @@ enum GatewayFilter {
             }
             return out
         }
+
+        // The ports of the web that the traffic of the clients is taken in on.
+        //
+        // The traffic of the clients arrives at the address of this machine:
+        // the name they asked for became this address, so that the filter
+        // only has to change the port of the traffic and not its address.
+        //
+        // The port may be changed and the address may not: the checksum of
+        // the transport carries the address and not the port, and a filter
+        // that changes an address leaves the checksum wrong. The machine
+        // throws such a packet away without a word, and it never reaches the
+        // program that should take it in.
+        static let webPorts = [80, 443]
 
         // The rules themselves.
         //
@@ -139,24 +165,80 @@ enum GatewayFilter {
             // The traffic of this machine itself is not in this rule: it was
             // let go of above, or the machine would ask itself for a name
             // and wait for the answer for ever.
+            //
+            // The rule that names this machine is the one that works: only
+            // the port is changed, and the address stays the one the client
+            // sent to. A rule that named any place at all would have to
+            // change the address as well, and the machine would throw the
+            // query away without a word.
+            out += "rdr pass on \(interface) proto udp from \(subnet) to \(address) port 53 -> \(address) port \(redirectPort)\n"
+            out += "rdr pass on \(interface) proto tcp from \(subnet) to \(address) port 53 -> \(address) port \(redirectPort)\n"
+            // The rule that names any place is there for the clients that use
+            // another resolver. It changes the address of the query, and the
+            // machine may throw it away - but it is better than a query that
+            // goes around the rules of the app.
             out += "rdr pass on \(interface) proto udp from \(subnet) to any port 53 -> \(address) port \(redirectPort)\n"
             out += "rdr pass on \(interface) proto tcp from \(subnet) to any port 53 -> \(address) port \(redirectPort)\n"
+
+            // The traffic of the clients that is meant for the web is taken in
+            // as well.
+            //
+            // The clients are given the address of this machine when they ask
+            // for a name, so the traffic comes here already carrying this
+            // address. Only the port is changed, and the port is not part of
+            // the checksum of the transport: the packet stays good and the
+            // program takes it in.
+            //
+            // These rules come before the rule that keeps the traffic meant
+            // for this machine out of the redirect, or the traffic of the
+            // clients would never be taken in.
+            for port in GatewayFilter.Rules.webPorts {
+                out += "rdr pass on \(interface) proto tcp from \(subnet) to \(address) port \(port) -> \(address) port \(redirectPort)\n"
+            }
+            // the same for the datagrams of the web
+            out += "rdr pass on \(interface) proto udp from \(subnet) to \(address) port 443 -> \(address) port \(redirectPort)\n"
 
             // The traffic that is meant for this machine is not redirected
             // either: a client that wants to reach a server that runs on this
             // machine has to be able to reach it.
+            //
+            // The address of the redirect is in this list. The filter reads
+            // the rules again for a packet that it has redirected, and the
+            // packet then carries that address as its destination: a rule
+            // that did not name it would take the packet in a second time,
+            // and a packet that is taken in twice goes round and round.
+            //
+            // This rule comes after the rules that take the traffic of the
+            // clients in, so that the traffic of the clients is still taken
+            // in and the traffic that is meant for a server that runs on
+            // this machine is not.
             for own in guardedAddresses {
                 out += "no rdr on \(interface) to \(own)\n"
             }
 
             // The traffic to a proxy does not go through a proxy, or the
             // proxy would be talking to itself.
-            for proxy in proxyAddresses {
+            //
+            // The address the traffic is redirected to is left out of this
+            // list. The filter reads the rules again for a redirected packet,
+            // and the packet carries that address as its destination: a rule
+            // that names it would let the packet go before it is taken in.
+            // The traffic of the machine is already kept out of the redirect
+            // by the rule above.
+            for proxy in proxyAddresses where proxy != address {
                 out += "no rdr on \(interface) from \(subnet) to \(proxy)\n"
             }
 
-            // The traffic that comes in from the network is redirected to the
-            // app, which takes it in and sends it on by the rules.
+            // The traffic that comes in from the network and is not the
+            // traffic of the web is redirected to the app as well.
+            //
+            // The address of such traffic is not the address of this machine,
+            // and the filter cannot take it in: it would have to change the
+            // address of the packet, and the checksum of the transport would
+            // be wrong, and the machine would throw the packet away. The
+            // rule is here so that this traffic does not go around the rules
+            // of the app: it is lost rather than let out into the world
+            // without being read.
             //
             // The two protocols are two rules and not one rule that names
             // both of them: the filter of macOS reads one protocol in a

@@ -546,12 +546,7 @@ final class LocalProxyServer {
     // here as well, so that the table of the window reads the same way in
     // both modes.
     static func proxyName(_ upstream: RuleUpstream) -> String {
-        switch upstream {
-        case .direct: return "Direct"
-        case .blocked: return "BLOCK"
-        case .proxy(let endpoint): return endpoint.name.isEmpty ? endpoint.label : endpoint.name
-        case .chain(let hops): return hops.map { $0.name.isEmpty ? $0.label : $0.name }.joined(separator: " -> ")
-        }
+        return upstream.proxyName
     }
 
     // A connection opens a flow, and the flow is closed when it is over.

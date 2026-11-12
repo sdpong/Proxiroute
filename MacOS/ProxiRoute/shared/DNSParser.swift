@@ -65,6 +65,91 @@ enum DNSParser {
         return qname.lowercased()
     }
 
+    // An answer in which every address points at one place.
+    //
+    // The gateway mode gives the clients of the network the address of this
+    // machine, so that the filter only has to change the port of the traffic
+    // and not its address. That is not a matter of taste: a filter that
+    // changes an address of a packet leaves the checksum of the transport
+    // wrong, and the machine throws the packet away without a word. The
+    // filter may change a port - the port is not part of the checksum - and
+    // nothing else.
+    //
+    // The answer is built again: the a records get the address of this
+    // machine, the aaaa records are left out - this machine has no address of
+    // that kind on this network - and everything else is left as it was.
+    static func rewriteAddresses(_ data: Data, to address: String) -> Data? {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return nil }
+        guard let newAddress = bytes(of: address), newAddress.count == 4 else { return nil }
+
+        let qdCount = Int(b[4]) << 8 | Int(b[5])
+        let anCount = Int(b[6]) << 8 | Int(b[7])
+        guard qdCount >= 1 else { return nil }
+
+        var out = [UInt8](b[0..<12])
+        var i = 12
+
+        // the question is left as it was
+        for _ in 0..<qdCount {
+            let start = i
+            guard skipName(b, &i), i + 4 <= b.count else { return nil }
+            out.append(contentsOf: b[start..<(i + 4)])
+            i += 4
+        }
+
+        // the answers
+        var answers: [UInt8] = []
+        var kept = 0
+        for _ in 0..<anCount {
+            let start = i
+            guard skipName(b, &i), i + 10 <= b.count else { return nil }
+            let type = Int(b[i]) << 8 | Int(b[i + 1])
+            let rdlen = Int(b[i + 8]) << 8 | Int(b[i + 9])
+            i += 10
+            guard i + rdlen <= b.count else { return nil }
+            i += rdlen
+
+            if type == 1 && rdlen == 4 {
+                // the address of this machine
+                answers.append(contentsOf: b[start..<(i - rdlen)])
+                answers.append(contentsOf: newAddress)
+                kept += 1
+            } else if type == 28 {
+                // an address of a kind this machine does not have here: the
+                // record is left out, and the client falls back to the other
+                // kind
+                continue
+            } else {
+                answers.append(contentsOf: b[start..<i])
+                kept += 1
+            }
+        }
+        out.append(contentsOf: answers)
+
+        // the rest of the message is left as it was
+        if i < b.count {
+            out.append(contentsOf: b[i...])
+        }
+
+        // the number of answers is the number that were kept
+        out[6] = UInt8((kept >> 8) & 0xFF)
+        out[7] = UInt8(kept & 0xFF)
+        return Data(out)
+    }
+
+    // The four bytes of an address of this kind.
+    static func bytes(of address: String) -> [UInt8]? {
+        let parts = address.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var out: [UInt8] = []
+        for part in parts {
+            guard let value = UInt8(part), out.count < 4 else { return nil }
+            out.append(value)
+        }
+        return out
+    }
+
     // reads a name into a string, following compression pointers
     private static func readName(_ b: [UInt8], _ i: inout Int) -> String? {
         var labels: [String] = []

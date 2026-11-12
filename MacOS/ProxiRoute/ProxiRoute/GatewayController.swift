@@ -168,6 +168,7 @@ final class GatewayController: ObservableObject {
         guard state.isInstalled else {
             isEnabled = false
             isRunning = false
+            GatewayDNS.giveAddressToClients(nil)
             dataPlane.stop()
             status = L10n.t("The helper of the gateway mode is not installed. Install it with the button in this card.")
             log("The gateway mode could not be turned on: the helper of the gateway mode is not installed", level: "ERROR")
@@ -208,6 +209,18 @@ final class GatewayController: ObservableObject {
             break
         }
 
+        // The clients of the network are given the address of this machine
+        // when they ask for a name.
+        //
+        // The filter of the system can only take the traffic of the clients
+        // in if it changes the port of the traffic and not its address: a
+        // filter that changes an address leaves the checksum of the
+        // transport wrong, and the machine throws the packet away without a
+        // word. The name the client asked for therefore has to become this
+        // address, and the name is taken out of the first message of the
+        // client when the traffic comes in.
+        GatewayDNS.giveAddressToClients(redirectAddress)
+
         // The addresses of the proxies go with it: the traffic to a proxy
         // does not go through a proxy, or the proxy would be talking to
         // itself.
@@ -222,6 +235,10 @@ final class GatewayController: ObservableObject {
             // The rules of the filter are not in place, so no traffic comes
             // in. The program stops listening as well, or it would wait for
             // a traffic that cannot come.
+            //
+            // The clients are given the addresses they asked for again: the
+            // traffic of the clients is not taken in by anybody.
+            GatewayDNS.giveAddressToClients(nil)
             dataPlane.stop()
             isRunning = false
             // A helper that is not there is said in the words of the window,
@@ -259,6 +276,10 @@ final class GatewayController: ObservableObject {
     func stop() {
         stopStartRetry()
         stopPolling()
+        // The clients are given the addresses they asked for again: the
+        // gateway mode is off, and there is nothing that would take the
+        // traffic of the clients in.
+        GatewayDNS.giveAddressToClients(nil)
         guard helperInstalled else {
             dataPlane.stop()
             isRunning = false
@@ -279,6 +300,24 @@ final class GatewayController: ObservableObject {
         }
     }
 
+    // What the traffic of the terminals of the network carried.
+    //
+    // The window shows it per source: every terminal of the network has a
+    // line of its own, and the terminals are told apart by their address.
+    func trafficSnapshot() -> (flows: [GatewayDataPlane.GatewayFlow],
+                                totals: [GatewayDataPlane.GatewayProxyTotal]) {
+        return dataPlane.trafficSnapshot()
+    }
+
+    // Ends one connection of a terminal of the network.
+    //
+    // The traffic of a terminal is carried by this program, so the connection
+    // can be ended from here - unlike the traffic of this machine, which the
+    // extension carries.
+    func terminate(flow id: UInt64) {
+        dataPlane.terminate(flow: id)
+    }
+
     // Asks the helper whether it is there.
     //
     // It is asked now and then, so that the window says what is really
@@ -290,6 +329,13 @@ final class GatewayController: ObservableObject {
         helperInstalled = result.ok
         if !result.ok {
             isRunning = false
+            // The helper is not there, so the traffic of the clients is not
+            // taken in by anybody. The clients are given the addresses they
+            // asked for again: a client that is given the address of this
+            // machine and whose traffic is not taken in has no internet at
+            // all, and the helper being taken away is meant to let the
+            // traffic go straight out.
+            GatewayDNS.giveAddressToClients(nil)
             if !status.isEmpty, !status.contains("not installed") {
                 status = result.message
             }
@@ -371,6 +417,8 @@ final class GatewayController: ObservableObject {
     func shutDown() {
         stopStartRetry()
         stopPolling()
+        // The clients are given the addresses they asked for again.
+        GatewayDNS.giveAddressToClients(nil)
         guard isRunning else {
             dataPlane.stop()
             return
@@ -451,6 +499,12 @@ final class GatewayController: ObservableObject {
         guard !isInstalling else { return }
         isInstalling = true
         helperMessage = ""
+        // The clients are given the addresses they asked for again, before
+        // anything else: a helper that is taken away is a gateway that is
+        // gone, and the clients of the network are then to go straight out.
+        // A client that is still given the address of this machine and whose
+        // traffic is taken in by nobody has no internet at all.
+        GatewayDNS.giveAddressToClients(nil)
         // The gateway goes off first, the way it goes off when the switch is
         // turned off: the rules of the filter go back before the helper is
         // taken away. The script does it as well, but the app asks its own

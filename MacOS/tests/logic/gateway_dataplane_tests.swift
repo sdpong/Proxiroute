@@ -400,4 +400,54 @@ check(String(decoding: answerBuffer[0..<max(0, received)], as: UTF8.self) == "HE
 check(udpAsked?.4 == "UDP", "the plane asked the kernel about a datagram")
 udpPlane.stop()
 
+// ------------------------------------------------------- the name of a place
+
+// The clients of the network are given the address of this machine when they
+// ask for a name, so that the filter of the system only has to change the
+// port of the traffic and not its address. The traffic arrives here without
+// saying where it was going, and the name in the first message of the client
+// says where it was going after all.
+
+// the greeting of a client of tls that says a name
+func clientHello(_ name: String?) -> Data {
+    var body: [UInt8] = []
+    body += [0x03, 0x03]                            // the version of the client
+    body += [UInt8](repeating: 0x41, count: 32)    // the random
+    body += [0x00]                                  // no session
+    body += [0x00, 0x02, 0x13, 0x01]                // one cipher suite
+    body += [0x01, 0x00]                            // one way of compressing
+
+    var extensions: [UInt8] = []
+    if let name {
+        let bytes = Array(name.utf8)
+        var entry: [UInt8] = [0x00]                // the kind of the name: the host
+        entry += [UInt8(bytes.count >> 8), UInt8(bytes.count & 0xFF)]
+        entry += bytes
+        var list: [UInt8] = [UInt8(entry.count >> 8), UInt8(entry.count & 0xFF)]
+        list += entry
+        extensions += [0x00, 0x00, UInt8(list.count >> 8), UInt8(list.count & 0xFF)]
+        extensions += list
+    }
+    body += [UInt8(extensions.count >> 8), UInt8(extensions.count & 0xFF)]
+    body += extensions
+
+    var handshake: [UInt8] = [0x01]
+    handshake += [UInt8(body.count >> 16), UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)]
+    handshake += body
+
+    var record: [UInt8] = [0x16, 0x03, 0x01]
+    record += [UInt8(handshake.count >> 8), UInt8(handshake.count & 0xFF)]
+    record += handshake
+    return Data(record)
+}
+
+check(GatewayDataPlane.name(in: clientHello("example.com")) == "example.com",
+      "the name in the first message is the name of the place")
+check(GatewayDataPlane.name(in: Data("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".utf8)) == "example.com",
+      "the host of a request is the name of the place")
+check(GatewayDataPlane.name(in: Data("GET / HTTP/1.1\r\nHost: example.com:443\r\n\r\n".utf8)) == "example.com",
+      "the port of the host is left out of the name")
+check(GatewayDataPlane.name(in: clientHello(nil)) == nil,
+      "a first message that says no name has no name in it")
+
 print("gateway data plane tests: ALL PASS")

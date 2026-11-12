@@ -10,6 +10,14 @@ import Foundation
 
 enum GatewayNetwork {
 
+    // The loopback.
+    //
+    // The traffic of the network is redirected to it, and it is not an
+    // address of this machine on the network: the rules that keep the traffic
+    // meant for this machine out of the redirect do not name it, and the
+    // packet that was just redirected is not let go by them.
+    static let loopback = "127.0.0.1"
+
     // What is known about one interface.
     struct Info {
         // the address of this machine on that interface

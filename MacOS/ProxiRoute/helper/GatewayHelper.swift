@@ -295,10 +295,20 @@ final class GatewayHelper {
         // traffic was sent to, and the app is the one that sends it. The
         // address has to be an address of this machine, or the answer would
         // come from a place that does not exist.
+        //
+        // The loopback is an address of this machine as well. It is the one
+        // that the traffic of the network has to be redirected to: the filter
+        // reads the rules again for a packet that it has redirected, and the
+        // packet then carries the address of the redirect as its destination.
+        // A rule that names that address would let the packet go before it is
+        // taken in, and the client would wait for an answer that never comes.
+        // The loopback is not an address of this machine on the network, so
+        // no rule that keeps the traffic of the machine out of the redirect
+        // names it.
         let ownAddresses = GatewayNetwork.addresses()
         let redirectAddress: String
         if let named = request.redirectAddress, !named.isEmpty {
-            guard ownAddresses.contains(named) else {
+            guard named == GatewayNetwork.loopback || ownAddresses.contains(named) else {
                 return GatewayProtocol.Response.failure(
                     message: "The address \(named) is not an address of this machine.")
             }
