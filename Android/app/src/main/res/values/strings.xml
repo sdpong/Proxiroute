@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ProxiRoute 探针</string>
+    <string name="tunnel_channel_name">ProxiRoute 诊断隧道</string>
+    <string name="tunnel_channel_description">诊断隧道运行时的常驻通知</string>
+    <string name="tunnel_notification_title">ProxiRoute 诊断隧道运行中</string>
+    <string name="tunnel_notification_text">正在抓取并识别连接归属，目标：%1$s</string>
+</resources>

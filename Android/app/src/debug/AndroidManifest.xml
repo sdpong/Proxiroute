@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The way to drive the probe from a computer. It only exists in the
+         debug build: the release build cannot be told what to do from
+         outside. -->
+    <application>
+        <receiver
+            android:name=".probe.ProbeCommandReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.sdpong.proxiroute.probe.RUN_EGRESS" />
+                <action android:name="com.sdpong.proxiroute.probe.RUN_TUNNEL" />
+                <action android:name="com.sdpong.proxiroute.probe.STOP_TUNNEL" />
+                <action android:name="com.sdpong.proxiroute.probe.SELF_TEST" />
+                <action android:name="com.sdpong.proxiroute.probe.DUMP" />
+                <action android:name="com.sdpong.proxiroute.probe.EXPORT" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

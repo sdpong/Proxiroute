@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The probe opens connections to tell which card they went out on. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The probe reads the networks of the machine and the cards in it. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- The diagnostic tunnel is a foreground service: it has to survive the
+         screen being off. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The names of the cards. Without the permission the probe says that it
+         cannot read them and the person says which card is which by hand. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- The name of the app that opened a connection. The machine says which
+         uid it was; turning a uid into a package name needs to be able to
+         see that package. Without this permission the apps that are not part
+         of the system stay nameless, and a rule that names an app would miss
+         most of them. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ProxiRouteProbe">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- The diagnostic tunnel. It takes the traffic of one address and
+             does not carry it: the packets are dropped on purpose, because
+             the probe is here to find out who sent them. -->
+        <service
+            android:name=".probe.CaptureTunnelService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="diagnostic_tunnel_that_measures_which_app_opened_a_connection" />
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>
