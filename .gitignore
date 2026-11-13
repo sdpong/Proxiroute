@@ -127,7 +127,14 @@ Linux/tests/thrbench
 Linux/tests/api_live_test
 Linux/**/__pycache__/
 !Linux/tests/*.py
-Android/**
+# The Android project is part of the repository; only what it builds is kept out.
+Android/**/build/
+Android/**/.gradle/
+Android/.gradle/
+Android/local.properties
+Android/.idea/
+Android/*.iml
+Android/.kotlin/
 iOS/**
 # Windows build intermediates (MSVC import lib / export file / objects)
 Windows/*.exp
