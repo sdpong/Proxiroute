@@ -158,7 +158,17 @@ final class GatewayHelper {
                 if errno == EINTR { continue }
                 return
             }
-            handle(client: client)
+            // Every question is answered inside a pool of its own.
+            //
+            // The helper is a program of root that runs for days, and the app
+            // asks it something every second. The answer of pfctl and the
+            // answer of netstat are read into buffers, and what the system
+            // hands over is only given back when a pool is emptied: without a
+            // pool of its own, the helper would keep every buffer it ever read
+            // for as long as it is up.
+            autoreleasepool {
+                handle(client: client)
+            }
             Darwin.close(client)
         }
     }
@@ -547,7 +557,17 @@ final class GatewayHelper {
                 stateLock.unlock()
                 if stop { return }
             }
-            checkThePort()
+            // The look runs inside a pool of its own.
+            //
+            // A thread of Foundation has no pool of its own: what the system
+            // hands over is given back when a pool is emptied, and a thread
+            // without a pool never empties one. The helper is a program of
+            // root that runs for days, and every look reads the state of the
+            // machine: without a pool it would keep every buffer it read for
+            // as long as it runs.
+            autoreleasepool {
+                checkThePort()
+            }
         }
     }
 

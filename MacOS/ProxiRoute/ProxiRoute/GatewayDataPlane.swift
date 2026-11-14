@@ -444,28 +444,43 @@ final class GatewayDataPlane {
 
     private func acceptLoop() {
         while isRunning {
-            stateLock.lock()
-            let fd = listenFD
-            stateLock.unlock()
-            if fd < 0 { break }
+            // A thread of Foundation has no pool of its own: what the system
+            // hands over is given back when a pool is emptied, and a thread
+            // without a pool never empties one. Every client that comes in
+            // starts a thread of its own, and the round runs inside a pool of
+            // its own, so what the round made is given back when it is over.
+            var keepGoing = true
+            autoreleasepool {
+                stateLock.lock()
+                let fd = listenFD
+                stateLock.unlock()
+                if fd < 0 { keepGoing = false; return }
 
-            var address = sockaddr_in()
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.accept(fd, generic, &length)
+                var address = sockaddr_in()
+                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                        Darwin.accept(fd, generic, &length)
+                    }
                 }
-            }
-            if client < 0 {
-                if errno == EINTR { continue }
-                break
-            }
+                if client < 0 {
+                    if errno == EINTR { return }
+                    keepGoing = false
+                    return
+                }
 
-            let thread = Thread { [weak self] in
-                self?.handle(client: client)
+                let thread = Thread { [weak self] in
+                    // The thread of the client has a pool of its own as well:
+                    // what it reads while it serves the client is given back
+                    // when the client is gone.
+                    autoreleasepool {
+                        self?.handle(client: client)
+                    }
+                }
+                thread.stackSize = 512 * 1024
+                thread.start()
             }
-            thread.stackSize = 512 * 1024
-            thread.start()
+            if !keepGoing { break }
         }
     }
 
@@ -479,25 +494,35 @@ final class GatewayDataPlane {
     private func datagramLoop() {
         var buffer = [UInt8](repeating: 0, count: 65535)
         while isRunning {
-            stateLock.lock()
-            let fd = datagramFD
-            stateLock.unlock()
-            if fd < 0 { break }
+            // A thread of Foundation has no pool of its own: what the system
+            // hands over is given back when a pool is emptied, and a thread
+            // without a pool never empties one. The round runs inside a pool
+            // of its own, so what the round made is given back when it is
+            // over.
+            var keepGoing = true
+            autoreleasepool {
+                stateLock.lock()
+                let fd = datagramFD
+                stateLock.unlock()
+                if fd < 0 { keepGoing = false; return }
 
-            var from = sockaddr_in()
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
+                var from = sockaddr_in()
+                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                        Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
+                    }
                 }
-            }
-            if count < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if count == 0 { continue }
+                if count < 0 {
+                    if errno == EINTR { return }
+                    keepGoing = false
+                    return
+                }
+                if count == 0 { return }
 
-            handle(datagram: Data(buffer[0..<count]), from: from)
+                handle(datagram: Data(buffer[0..<count]), from: from)
+            }
+            if !keepGoing { break }
         }
     }
 

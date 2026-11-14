@@ -37,6 +37,10 @@ enum RemoteDNS {
     private static let openWait: TimeInterval = 0.8
     // how long the answer of a resolver is waited for
     private static let answerWait: TimeInterval = 1.2
+    // how often the same thing is said in the log
+    private static let sayInterval: TimeInterval = 30
+    // how many relays are kept open at the same time
+    private static let maxRelays = 64
 
     // The queue the servers are asked on.
     private static let queue = DispatchQueue(label: "com.sdpong.proxiroute.dns.relay", qos: .utility, attributes: .concurrent)
@@ -89,7 +93,11 @@ enum RemoteDNS {
             ordered = [last] + endpoints.filter { $0 != last }
         }
         let batch = Array(ordered.prefix(RemoteDNS.parallel))
-        ProviderDiagnostics.note("DNS remote: asking \(name) through \(batch.map { $0.label }.joined(separator: ", "))")
+        // The line is not written every time: the names that no resolver
+        // answers are asked again and again, and a line for every attempt
+        // fills the log with the same sentence.
+        ProviderDiagnostics.note("DNS remote: asking \(name) through \(batch.map { $0.label }.joined(separator: ", "))",
+                                 atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
 
         let box = AnswerBox()
         let group = DispatchGroup()
@@ -163,6 +171,26 @@ enum RemoteDNS {
             return nil
         }
         lock.lock()
+        // Two questions that are asked at the same time both open a relay for
+        // the same server: the one that was open first is the one that is
+        // kept, and the one that was made second is closed again.
+        //
+        // A relay holds a socket of its own, and a relay that is left behind
+        // holds it for ever: the sockets of the extension would then grow with
+        // every question that was asked twice at the same time.
+        if let existing = relays[endpoint], existing.isOpen {
+            lock.unlock()
+            fresh.close()
+            return existing
+        }
+        // The relays are kept within a bound: a profile may hold a lot of
+        // servers, and they must not all be opened at once and kept for ever.
+        if relays.count >= RemoteDNS.maxRelays {
+            if let oldest = relays.min(by: { $0.value.openedAt < $1.value.openedAt }) {
+                oldest.value.close()
+                relays.removeValue(forKey: oldest.key)
+            }
+        }
         relays[endpoint] = fresh
         lock.unlock()
         return fresh

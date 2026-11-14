@@ -424,10 +424,16 @@ final class UnifiedLogTail {
         Thread.detachNewThread {
             // The reading end is closed when the thread is done with it.
             defer { ToolRunner.close(errorPipe) }
-            let text = errorPipe.readDataToEndOfFile()
-            let message = String(decoding: text, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !message.isEmpty { self.onFailure?(message) }
+            // A thread of Foundation has no pool of its own: what the system
+            // hands over is given back when a pool is emptied, and a thread
+            // without a pool never empties one. The round runs inside a pool
+            // of its own, so what it read is given back when the round is over.
+            autoreleasepool {
+                let text = errorPipe.readDataToEndOfFile()
+                let message = String(decoding: text, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !message.isEmpty { self.onFailure?(message) }
+            }
         }
 
         // the output is read on a thread of its own: a read that waits for
@@ -437,23 +443,37 @@ final class UnifiedLogTail {
             // The reading end is closed when the thread is done with it.
             defer { ToolRunner.close(pipe) }
             while true {
-                // What is there, not a fixed number of bytes.
+                // A thread of Foundation has no pool of its own: what the
+                // system hands over is given back when a pool is emptied, and
+                // a thread without a pool never empties one.
                 //
-                // A read that asks for a fixed amount waits until it has that
-                // much, and the pipe holds less than that: the tool fills the
-                // pipe and waits for the reader, the reader waits for bytes
-                // that can no longer fit into it, and neither side moves
-                // again. The window then never sees a line that comes after
-                // the tool started, and the list of the live connections stays
-                // empty for good.
-                let data = pipe.availableData
-                if data.isEmpty {
-                    // nothing came: the tool is gone
-                    if !self.process.isRunning { break }
-                    Thread.sleep(forTimeInterval: 0.05)
-                    continue
+                // Every read of the pipe hands over a buffer of sixteen
+                // kilobytes, and a thread without a pool keeps every one of
+                // them: the app then grows by about ten megabytes a minute
+                // for as long as it runs, and the longer it has been up the
+                // more it has grown. So the round runs inside a pool of its
+                // own, and the pool is emptied when the round is over.
+                var finished = false
+                autoreleasepool {
+                    // What is there, not a fixed number of bytes.
+                    //
+                    // A read that asks for a fixed amount waits until it has that
+                    // much, and the pipe holds less than that: the tool fills the
+                    // pipe and waits for the reader, the reader waits for bytes
+                    // that can no longer fit into it, and neither side moves
+                    // again. The window then never sees a line that comes after
+                    // the tool started, and the list of the live connections stays
+                    // empty for good.
+                    let data = pipe.availableData
+                    if data.isEmpty {
+                        // nothing came: the tool is gone
+                        if !self.process.isRunning { finished = true; return }
+                        Thread.sleep(forTimeInterval: 0.05)
+                        return
+                    }
+                    self.consume(data)
                 }
-                self.consume(data)
+                if finished { break }
             }
         }
     }
@@ -464,16 +484,36 @@ final class UnifiedLogTail {
         if process.isRunning { process.terminate() }
     }
 
+    /// The biggest a half line may be.
+    ///
+    /// A line that does not end yet is kept until it does, and a tool that
+    /// says something without a newline in it would make the buffer grow
+    /// without a bound. A line of the log is a few hundred bytes, so a
+    /// megabyte is already a thousand times more than a line can be.
+    private static let maxBufferBytes = 1 << 20
+
     private func consume(_ data: Data) {
         buffer.append(data)
-        let pieces = buffer.split(separator: 0x0A, omittingEmptySubsequences: false)
-        guard let last = pieces.last else { return }
-        buffer = Data(last)
+        // The lines are taken out of the buffer one by one, and only the half
+        // line that is left at the end stays in it.
+        //
+        // The buffer is not cut into pieces with split(): that copies every
+        // line into a buffer of its own, and a busy machine writes hundreds
+        // of lines a second.
         var lines: [ExtensionLogReader.Line] = []
-        for piece in pieces.dropLast() {
-            let raw = String(decoding: piece, as: UTF8.self)
-            guard let line = ExtensionLogReader.parseCompact(raw) else { continue }
-            lines.append(line)
+        var start = buffer.startIndex
+        while let index = buffer[start...].firstIndex(of: 0x0A) {
+            let raw = String(decoding: buffer[start..<index], as: UTF8.self)
+            if let line = ExtensionLogReader.parseCompact(raw) { lines.append(line) }
+            start = buffer.index(after: index)
+        }
+        if start != buffer.startIndex {
+            buffer = Data(buffer[start...])
+        }
+        // A half line that never ends is thrown away: it is not a line, and
+        // keeping it would make the buffer grow for ever.
+        if buffer.count > Self.maxBufferBytes {
+            buffer.removeLast(buffer.count - Self.maxBufferBytes)
         }
         guard !lines.isEmpty else { return }
         if let onLines {

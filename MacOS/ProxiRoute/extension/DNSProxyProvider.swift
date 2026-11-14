@@ -280,6 +280,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
 
     // How long the answer of the other side of the world is waited for.
     private static let remoteWait: TimeInterval = 3
+    // how often the same thing is said in the log
+    private static let sayInterval: TimeInterval = 30
 
     // An answer that is on its way. It is written by the thread that asked,
     // and read by the thread that waits for it.
@@ -326,7 +328,11 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // the question of the answer is the question to ask again
         guard let query = DNSParser.query(from: response) else { return nil }
 
-        ProviderDiagnostics.note("DNS remote: asking \(name) again from a resolver that is reached through the proxy")
+        // The line is not written every time: the names that no resolver
+        // answers are asked again and again, and a line for every attempt
+        // fills the log with the same sentence.
+        ProviderDiagnostics.note("DNS remote: asking \(name) again from a resolver that is reached through the proxy",
+                                 atMostEvery: DNSProxyProvider.sayInterval, key: "again:\(name)")
         let box = AnswerBox()
         let group = DispatchGroup()
         DNSProxyProvider.remoteQueue.async(group: group) { [weak self] in
@@ -337,11 +343,13 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // not wait for ever
         let waited = group.wait(timeout: .now() + DNSProxyProvider.remoteWait)
         guard waited == .success else {
-            ProviderDiagnostics.note("DNS remote: no answer for \(name) in time")
+            ProviderDiagnostics.note("DNS remote: no answer for \(name) in time",
+                                     atMostEvery: DNSProxyProvider.sayInterval, key: "slow:\(name)")
             return nil
         }
         guard let answer = box.value else {
-            ProviderDiagnostics.note("DNS remote: no answer for \(name)")
+            ProviderDiagnostics.note("DNS remote: no answer for \(name)",
+                                     atMostEvery: DNSProxyProvider.sayInterval, key: "none:\(name)")
             return nil
         }
         // the answer has to be about the name that was asked for

@@ -170,50 +170,65 @@ final class LocalProxyServer {
 
     private func acceptLoop() {
         while isRunning {
-            stateLock.lock()
-            let fd = listenFD
-            let overLimit = clientCount >= settings.maxConnections
-            stateLock.unlock()
-            if fd < 0 { break }
+            // A thread of Foundation has no pool of its own: what the system
+            // hands over is given back when a pool is emptied, and a thread
+            // without a pool never empties one. Every client that comes in
+            // starts a thread of its own, and the round runs inside a pool of
+            // its own, so what the round made is given back when it is over.
+            var keepGoing = true
+            autoreleasepool {
+                stateLock.lock()
+                let fd = listenFD
+                let overLimit = clientCount >= settings.maxConnections
+                stateLock.unlock()
+                if fd < 0 { keepGoing = false; return }
 
-            var address = sockaddr_in6()
-            var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
-            let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.accept(fd, generic, &length)
+                var address = sockaddr_in6()
+                var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                        Darwin.accept(fd, generic, &length)
+                    }
                 }
-            }
-            if client < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if overLimit {
-                // Too many clients. The oldest one would be the one to go, but
-                // a queue of waiters costs more than it is worth.
-                log("A client was turned away, there are already \(settings.maxConnections) connections")
-                Darwin.close(client)
-                continue
-            }
+                if client < 0 {
+                    if errno == EINTR { return }
+                    keepGoing = false
+                    return
+                }
+                if overLimit {
+                    // Too many clients. The oldest one would be the one to go, but
+                    // a queue of waiters costs more than it is worth.
+                    log("A client was turned away, there are already \(settings.maxConnections) connections")
+                    Darwin.close(client)
+                    return
+                }
 
-            let peer = LocalProxyServer.peerAddress(of: address)
+                let peer = LocalProxyServer.peerAddress(of: address)
 
-            stateLock.lock()
-            clientCount += 1
-            acceptedCount += 1
-            let number = acceptedCount
-            stateLock.unlock()
+                stateLock.lock()
+                clientCount += 1
+                acceptedCount += 1
+                let number = acceptedCount
+                stateLock.unlock()
 
-            // The log is sampled: a server that is used by a lot of clients
-            // would write a line per connection and fill the log with noise.
-            if number <= 10 || number % 50 == 0 {
-                log("A client connected (\(number) so far)")
+                // The log is sampled: a server that is used by a lot of clients
+                // would write a line per connection and fill the log with noise.
+                if number <= 10 || number % 50 == 0 {
+                    log("A client connected (\(number) so far)")
+                }
+
+                let thread = Thread { [weak self] in
+                    // The thread of the client has a pool of its own as well:
+                    // what it reads while it serves the client is given back
+                    // when the client is gone.
+                    autoreleasepool {
+                        self?.handle(client: client, peer: peer)
+                    }
+                }
+                thread.stackSize = 512 * 1024
+                thread.start()
             }
-
-            let thread = Thread { [weak self] in
-                self?.handle(client: client, peer: peer)
-            }
-            thread.stackSize = 512 * 1024
-            thread.start()
+            if !keepGoing { break }
         }
     }
 

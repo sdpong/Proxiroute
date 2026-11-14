@@ -157,7 +157,14 @@ final class GatewayUDPSession {
     // Starts the thread of the flow.
     func start() {
         let thread = Thread { [weak self] in
-            self?.loop()
+            // A thread of Foundation has no pool of its own: what the system
+            // hands over is given back when a pool is emptied, and a thread
+            // without a pool never empties one. The flow has a pool of its
+            // own, so what it read while the flow was open is given back
+            // when the flow is over.
+            autoreleasepool {
+                self?.loop()
+            }
         }
         thread.stackSize = 512 * 1024
         thread.start()

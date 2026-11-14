@@ -44,6 +44,14 @@ final class Socks5UDPRelay {
     private var relayAddress = sockaddr_storage()
     private var relayLength: socklen_t = 0
 
+    // when the relay was opened.
+    //
+    // The owner keeps a relay for every server it uses, and a profile may
+    // hold a lot of servers. The oldest relay is the one that is dropped
+    // when there are too many of them, so this is the one that says which
+    // one is the oldest.
+    private(set) var openedAt: TimeInterval = 0
+
     init(endpoint: Socks5RelayEndpoint) {
         self.endpoint = endpoint
     }
@@ -75,6 +83,7 @@ final class Socks5UDPRelay {
             return false
         }
         controlSocket = control.socket
+        openedAt = ProcessInfo.processInfo.systemUptime
         let peerHost = control.peerHost
 
         // the greeting: the methods this client is able to do
@@ -249,6 +258,7 @@ final class Socks5UDPRelay {
             controlSocket = -1
         }
         relayLength = 0
+        openedAt = 0
     }
 
     // MARK: - the datagram header

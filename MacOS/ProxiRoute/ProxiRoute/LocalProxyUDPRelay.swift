@@ -69,7 +69,11 @@ final class UDPRelay {
         let relay = UDPRelay(server: server)
         relay.fd = udpSocket
         relay.port = Int(UInt16(bigEndian: localAddress.sin6_port))
-        relay.thread = Thread { relay.loop() }
+        // A thread of Foundation has no pool of its own: what the system hands
+        // over is given back when a pool is emptied, and a thread without a
+        // pool never empties one. The relay has a pool of its own, so what it
+        // read while it was running is given back when it is over.
+        relay.thread = Thread { autoreleasepool { relay.loop() } }
         relay.thread?.stackSize = 512 * 1024
         relay.thread?.start()
         return relay

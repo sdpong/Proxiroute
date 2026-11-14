@@ -15,6 +15,44 @@ enum ProviderDiagnostics {
         os_log("%{public}@", log: osLog, type: error ? .error : .default, message)
     }
 
+    // A line that is not written every time.
+    //
+    // Some of the things the extension says happen over and over: the names
+    // that no resolver answers are asked again and again, because the
+    // responder of the local network asks for the names of the network every
+    // few seconds, and a resolver outside never answers them. A line for
+    // every attempt fills the log with the same sentence.
+    //
+    // Writing to the log is not free. It costs the extension a part of its
+    // time, and it costs the app a part of its own, because the app follows
+    // the log and reads every line of it.
+    //
+    // So a line that says the same thing over and over is only written once
+    // in a while. The keys of the lines that were said are kept, and there
+    // are not many of them: the old ones are dropped when the table is full.
+    static func note(_ message: String, error: Bool = false, atMostEvery interval: TimeInterval, key: String) {
+        guard shouldSay(key, every: interval) else { return }
+        os_log("%{public}@", log: osLog, type: error ? .error : .default, message)
+    }
+
+    private static let rateLock = NSLock()
+    private static var lastSaid: [String: TimeInterval] = [:]
+    private static let maxSaidKeys = 64
+
+    private static func shouldSay(_ key: String, every interval: TimeInterval) -> Bool {
+        rateLock.lock()
+        defer { rateLock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastSaid[key], now - last < interval { return false }
+        if lastSaid.count >= maxSaidKeys {
+            // the keys that are old enough are of no use any more
+            lastSaid = lastSaid.filter { now - $0.value < interval }
+            if lastSaid.count >= maxSaidKeys { lastSaid.removeAll(keepingCapacity: true) }
+        }
+        lastSaid[key] = now
+        return true
+    }
+
     // NEProviderStopReason, spelled out. The raw values are used so a reason newer than this build
     // still prints its number.
     private static let reasons: [Int: String] = [
