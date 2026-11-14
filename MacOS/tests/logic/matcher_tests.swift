@@ -61,5 +61,38 @@ t("a list of programs names programs", matcher("safari; curl", "*", "*").hasProc
 t("a star in a list names no program", matcher("safari; *", "*", "*").hasProcessFilter, false)
 t("a rule that names nothing but separators still counts as a filter", matcher(";", "*", "*").hasProcessFilter, true)
 
+// The programs of an app, and the helpers they come with.
+//
+// A browser that is built on chromium or electron does not do its work in the
+// program the person sees: the pages are drawn by a helper, and the helper is
+// a program of its own with a name of its own. A rule that names only the
+// program the person sees therefore names a program that carries no traffic
+// of the pages - the traffic goes out under a name the rule does not mention,
+// and it lands on the rule that catches everything.
+//
+// This is what the helper of Tabbit Browser is called, and what it looks
+// like from the system.
+let tabbit = ProxyRule.FlowProcess(bundleId: "com.tab-browser.Tabbit", processName: "Tabbit Browser")
+let tabbitHelper = ProxyRule.FlowProcess(bundleId: "com.tab-browser.Tabbit.helper.renderer",
+                                         processName: "Tabbit Browser Helper (Renderer)")
+t("the program of the app is named by its own name", matcher("Tabbit Browser", "*", "*").matchesProcess(tabbit), true)
+t("the name of the app does not name the helper", matcher("Tabbit Browser", "*", "*").matchesProcess(tabbitHelper), false)
+t("a star after the name of the app names the helper", matcher("Tabbit Browser*", "*", "*").matchesProcess(tabbitHelper), true)
+t("a star after the name of the app still names the app", matcher("Tabbit Browser*", "*", "*").matchesProcess(tabbit), true)
+t("the bundle id of the app names the app", matcher("com.tab-browser.Tabbit", "*", "*").matchesProcess(tabbit), true)
+t("the bundle id of the app does not name the helper", matcher("com.tab-browser.Tabbit", "*", "*").matchesProcess(tabbitHelper), false)
+t("a star after the bundle id of the app names the helper", matcher("com.tab-browser.Tabbit*", "*", "*").matchesProcess(tabbitHelper), true)
+t("a bundle id with a letter missing names nothing", matcher("com.tab-browser.Tabbi", "*", "*").matchesProcess(tabbitHelper), false)
+t("a star is not a part of the name of the app", matcher("*Tabbit Browser*", "*", "*").matchesProcess(tabbitHelper), true)
+
+// A rule that names a file is written with the path of that file, and the
+// path is the only thing that can answer it.
+let withPath = ProxyRule.FlowProcess(bundleId: "com.tab-browser.Tabbit",
+                                     processName: "Tabbit Browser",
+                                     path: "/Applications/Tabbit Browser.app/Contents/MacOS/Tabbit Browser")
+t("a full path names the program it points at", matcher("/Applications/Tabbit Browser.app/*", "*", "*").matchesProcess(withPath), true)
+t("a full path of another program names nothing", matcher("/Applications/Other.app/*", "*", "*").matchesProcess(withPath), false)
+t("a star at the end of a full path names the file", matcher("/Applications/Tabbit Browser.app/Contents/MacOS/Tabbit*", "*", "*").matchesProcess(withPath), true)
+
 print(fails == 0 ? "matcher tests: ALL PASS" : "matcher tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

@@ -281,9 +281,13 @@ extension ProxyRule {
     struct FlowProcess {
         let candidates: [(path: [Character], file: [Character])]
 
-        init(bundleId: String, processName: String?) {
+        init(bundleId: String, processName: String?, path: String? = nil) {
             var list = [bundleId]
             if let processName = processName { list.append(processName) }
+            // The full path of the program is a candidate as well: a rule that
+            // names a file is written with the path of that file, and the
+            // path is the only thing that can answer it.
+            if let path = path, !path.isEmpty { list.append(path) }
             candidates = list.map {
                 (Array($0.lowercased()), Array((($0 as NSString).lastPathComponent).lowercased()))
             }
@@ -460,51 +464,59 @@ class AppProxyProvider: NETransparentProxyProvider {
     // cache by pid + pid version so we don't call proc_pidpath on every
     // connection. the version changes when a pid is reused, so a new process
     // never inherits the previous owner's name
-    private var pidCache: [UInt64: String] = [:]
+    private var pidCache: [UInt64: ProcessIdentity] = [:]
     private let pidCacheLock = NSLock()
     private static let pidCacheMaxSize = 256
-    
-    private func getProcessName(from metaData: NEFlowMetaData) -> String? {
+
+    // Who a flow belongs to: the name of the program and where it lives.
+    //
+    // The name is what a rule about a program is usually written with, and
+    // the path is what a rule that names a file is written with. Both come
+    // from the same place, so they are read together and kept together.
+    struct ProcessIdentity {
+        let name: String
+        let path: String
+    }
+
+    private func processIdentity(from metaData: NEFlowMetaData) -> ProcessIdentity? {
         guard let auditTokenData = metaData.sourceAppAuditToken else {
             return nil
         }
         guard auditTokenData.count == MemoryLayout<audit_token_t>.size else {
             return nil
         }
-        
+
         let (pid, pidVersion) = auditTokenData.withUnsafeBytes { ptr -> (pid_t, UInt32) in
             guard let baseAddress = ptr.baseAddress else { return (0, 0) }
             let token = baseAddress.assumingMemoryBound(to: UInt32.self)
             return (pid_t(token[5]), token[7])
         }
-        
+
         guard pid > 0 else { return nil }
         let key = (UInt64(UInt32(pid)) << 32) | UInt64(pidVersion)
-        
         pidCacheLock.lock()
-        if let cached = pidCache[key] {
-            pidCacheLock.unlock()
-            return cached
-        }
+        let cached = pidCache[key]
         pidCacheLock.unlock()
+        if let cached = cached { return cached }
 
         var pathBuffer = [Int8](repeating: 0, count: Int(MAXPATHLEN))
         guard proc_pidpath(pid, &pathBuffer, UInt32(MAXPATHLEN)) > 0 else {
             return nil
         }
-        
+
         let fullPath = String(cString: pathBuffer)
         let processName = (fullPath as NSString).lastPathComponent
-        
+        let identity = ProcessIdentity(name: processName, path: fullPath)
+
         // store in cache, evict everything if full - processes rarely hit this
         pidCacheLock.lock()
         if pidCache.count >= AppProxyProvider.pidCacheMaxSize {
             pidCache.removeAll(keepingCapacity: true)
         }
-        pidCache[key] = processName
+        pidCache[key] = identity
         pidCacheLock.unlock()
-        
-        return processName
+
+        return identity
     }
     
     // guarded by its own lock, the old OSAtomic compare-and-swap setter could
@@ -1778,7 +1790,8 @@ class AppProxyProvider: NETransparentProxyProvider {
             portStr = "unknown"
         }
         
-        let processName = getProcessName(from: metaData)
+        let identity = processIdentity(from: metaData)
+        let processName = identity?.name
         let displayName = processName ?? processPath
 
         // domains that resolved to this ip (from the dns proxy), used for domain
@@ -1789,7 +1802,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         // rules are always evaluated. a proxy config is only needed by a rule that
         // routes to one, BLOCK and DIRECT rules work without any (they used to be
         // skipped whenever no proxy was configured, so a lone BLOCK rule did nothing)
-        let matched = findMatchingRule(bundleId: processPath, processName: processName, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
+        let matched = findMatchingRule(bundleId: processPath, processName: processName, path: identity?.path, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
         let matchedRule = matched?.rule
         // The global mode sits above the rules: everything goes one way and the
         // rules are not looked at. It is the switch a "routing mode" is.
@@ -1959,7 +1972,8 @@ class AppProxyProvider: NETransparentProxyProvider {
     private func handleUDPFlow(_ flow: NEAppProxyUDPFlow) -> Bool {
         let metaData = flow.metaData
         let processPath = metaData.sourceAppSigningIdentifier
-        let processName = getProcessName(from: metaData)
+        let identity = processIdentity(from: metaData)
+        let processName = identity?.name
         let displayName = processName ?? processPath
         
         // our own bundle ids: the app and the extension. the old extension id is still
@@ -1980,7 +1994,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         // does, the rule that names the tcp of this program takes it as well,
         // so that the QUIC of a browser goes the same way as its other traffic
         // instead of around the proxy.
-        let matched = findMatchingUDPRule(bundleId: processPath, processName: processName)
+        let matched = findMatchingUDPRule(bundleId: processPath, processName: processName, path: identity?.path)
         let matchedRule = matched?.rule
         // whether the rule names the programs it is for. it decides what the proxy
         // server is told about the traffic, and it is taken out here because the
@@ -3563,13 +3577,13 @@ class AppProxyProvider: NETransparentProxyProvider {
     //
     // The matcher is needed as well: whether the rule names the programs it is
     // for decides what the proxy server is told about the traffic.
-    private func findMatchingRule(bundleId: String, processName: String?, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> CompiledRule? {
+    private func findMatchingRule(bundleId: String, processName: String?, path: String?, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> CompiledRule? {
         rulesLock.lock()
         let currentRules = rules
         rulesLock.unlock()
         if currentRules.isEmpty { return nil }
 
-        let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName)
+        let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName, path: path)
         let domainChars = domains.map { (name: $0, chars: Array($0)) }
 
         var wildcardRule: CompiledRule? = nil
@@ -3642,6 +3656,7 @@ class AppProxyProvider: NETransparentProxyProvider {
     static func udpRuleChoice(rules: [(rule: ProxyRule, matcher: ProxyRule.Matcher)],
                                bundleId: String,
                                processName: String?,
+                               path: String? = nil,
                                canCarryUDP: (ProxyRule) -> Bool) -> (rule: ProxyRule, matcher: ProxyRule.Matcher, isFallback: Bool)? {
         let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName)
 
@@ -3733,7 +3748,7 @@ class AppProxyProvider: NETransparentProxyProvider {
 
     // The rule for a udp flow, and the rule that took it when the udp of that
     // program was not named by any rule.
-    private func findMatchingUDPRule(bundleId: String, processName: String?) -> (rule: ProxyRule, matcher: ProxyRule.Matcher, isFallback: Bool)? {
+    private func findMatchingUDPRule(bundleId: String, processName: String?, path: String? = nil) -> (rule: ProxyRule, matcher: ProxyRule.Matcher, isFallback: Bool)? {
         rulesLock.lock()
         let currentRules = rules
         rulesLock.unlock()
@@ -3742,6 +3757,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         return AppProxyProvider.udpRuleChoice(rules: currentRules,
                                              bundleId: bundleId,
                                              processName: processName,
+                                             path: path,
                                              canCarryUDP: { [weak self] rule in
             guard let self = self else { return false }
             return self.ruleCanCarryUDP(rule)
