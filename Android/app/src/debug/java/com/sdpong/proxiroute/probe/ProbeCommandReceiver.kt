@@ -4,10 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import com.sdpong.proxiroute.core.GatewayTunnelService
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
  * A way to drive the probe from a computer.
@@ -45,6 +48,9 @@ class ProbeCommandReceiver : BroadcastReceiver() {
             ACTION_SELF_TEST -> SelfTest.run(target)
             ACTION_DUMP -> dump(context)
             ACTION_EXPORT -> export(context)
+            ACTION_GATEWAY -> startGateway(context)
+            ACTION_GATEWAY_STOP -> stopGateway(context)
+            ACTION_CONNECT -> connectOut(intent)
             else -> ProbeRepository.note("不认识的命令：$action")
         }
     }
@@ -136,6 +142,62 @@ class ProbeCommandReceiver : BroadcastReceiver() {
         }
     }
 
+    /**
+     * Open a connection from this app, which is the app that runs the
+     * tunnel: the traffic goes into the tunnel and comes back out through
+     * it, and the other end says what it received.
+     */
+    private fun connectOut(intent: Intent) {
+        val host = intent.getStringExtra(EXTRA_HOST) ?: return
+        val port = intent.getStringExtra(EXTRA_PORT)?.toIntOrNull() ?: return
+        val payload = intent.getStringExtra(EXTRA_PAYLOAD) ?: "hello"
+        Thread {
+            val outcome = runCatching {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), 5000)
+                    socket.getOutputStream().apply {
+                        write(payload.toByteArray())
+                        flush()
+                    }
+                    socket.getInputStream().let { stream ->
+                        val buffer = ByteArray(64)
+                        val count = stream.read(buffer)
+                        if (count > 0) buffer.copyOf(count) else ByteArray(0)
+                    }
+                }
+            }
+            ProbeLog.i(
+                if (outcome.isSuccess) {
+                    "连上了 $host:$port，对端回的是：${String(outcome.getOrNull() ?: ByteArray(0))}"
+                } else {
+                    "连不上 $host:$port：${outcome.exceptionOrNull()?.message}"
+                }
+            )
+        }.start()
+    }
+
+    /** Open the gateway. */
+    private fun startGateway(context: Context) {
+        if (VpnService.prepare(context) != null) {
+            ProbeRepository.note("还没有隧道授权：用 appops 允许 ACTIVATE_VPN")
+            return
+        }
+        val service = Intent(context, GatewayTunnelService::class.java).apply {
+            action = GatewayTunnelService.ACTION_START
+        }
+        ContextCompat.startForegroundService(context, service)
+        ProbeRepository.note("命令：开网关")
+    }
+
+    /** Put the gateway down. */
+    private fun stopGateway(context: Context) {
+        val service = Intent(context, GatewayTunnelService::class.java).apply {
+            action = GatewayTunnelService.ACTION_STOP
+        }
+        runCatching { context.startService(service) }
+        ProbeRepository.note("命令：关网关")
+    }
+
     companion object {
         const val ACTION_RUN_EGRESS = "com.sdpong.proxiroute.probe.RUN_EGRESS"
         const val ACTION_RUN_TUNNEL = "com.sdpong.proxiroute.probe.RUN_TUNNEL"
@@ -143,6 +205,12 @@ class ProbeCommandReceiver : BroadcastReceiver() {
         const val ACTION_SELF_TEST = "com.sdpong.proxiroute.probe.SELF_TEST"
         const val ACTION_DUMP = "com.sdpong.proxiroute.probe.DUMP"
         const val ACTION_EXPORT = "com.sdpong.proxiroute.probe.EXPORT"
+        const val ACTION_GATEWAY = "com.sdpong.proxiroute.probe.GATEWAY"
+        const val ACTION_GATEWAY_STOP = "com.sdpong.proxiroute.probe.GATEWAY_STOP"
+        const val ACTION_CONNECT = "com.sdpong.proxiroute.probe.CONNECT"
+        const val EXTRA_HOST = "host"
+        const val EXTRA_PORT = "port"
+        const val EXTRA_PAYLOAD = "payload"
         const val EXTRA_TARGET = "target"
     }
 }

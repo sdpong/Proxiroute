@@ -52,6 +52,21 @@
             </intent-filter>
         </service>
 
+        <!-- The gateway itself: it takes the traffic of the machine and
+             carries it out the way the rules say. -->
+        <service
+            android:name=".core.GatewayTunnelService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="gateway_that_carries_the_traffic_of_the_machine_by_the_rules" />
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
     </application>
 
 </manifest>

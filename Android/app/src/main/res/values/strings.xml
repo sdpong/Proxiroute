@@ -5,4 +5,8 @@
     <string name="tunnel_channel_description">诊断隧道运行时的常驻通知</string>
     <string name="tunnel_notification_title">ProxiRoute 诊断隧道运行中</string>
     <string name="tunnel_notification_text">正在抓取并识别连接归属，目标：%1$s</string>
+    <string name="gateway_channel_name">ProxiRoute 网关</string>
+    <string name="gateway_channel_description">网关运行时的常驻通知</string>
+    <string name="gateway_notification_title">ProxiRoute 网关运行中</string>
+    <string name="gateway_notification_text">正在按规则分流本机流量</string>
 </resources>

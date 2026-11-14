@@ -1,9 +1,13 @@
-# ProxiRoute for Android — M0 能力探针
+# ProxiRoute for Android
 
-这个目录不是网关本体，是**能力探针**：一个只回答问题、不干活的安卓 App。
+这个目录里现在有两样东西：
 
-安卓版分流网关的全部设计都架在三件事上，这三件事在不同的机器上不一定都成立，
-所以先用一个最小的 App 把它们问一遍，问清楚了再动手写网关。
+- **M0 能力探针**（`probe/`）：一个只回答问题、不干活的安卓 App，问清楚这台机器能不能
+  架起分流网关。结论见 [`M0-REPORT.md`](M0-REPORT.md)。
+- **M1 网关数据面**（`core/` `packet/` `engine/` `ui/GatewaySection.kt`）：接管本机流量，
+  按规则决策，由指定卡出站，原路送回。结论见 [`M1-REPORT.md`](M1-REPORT.md)。
+
+探针部分先讲，因为它决定了网关能不能架。
 
 ## 要问的三件事
 
@@ -120,6 +124,65 @@ adb logcat -d -s ProxiRouteProbe                                 # 探针说的�
 
 Release 版没有这个接收器：外面没法让这个 App 做什么事。
 
+## 网关（M1）
+
+### 它是什么
+
+手机**自己的**分流网关：`VpnService` 全量接管本机流量，隧道里逐流读包、问归属、
+读规则、决定往哪走，然后用 `Network.bindSocket()` 把出站 socket 绑到指定的那张卡上，
+回包在用户态重写序号后原路送回。
+
+安卓没有 root，也没有透明代理的替代方案，所以隧道**必须自己应答握手、自己算序号、
+自己收 FIN/RST** —— M1 的数据面就是一套用户态 TCP 栈，参照 Linux 版 `pb_relay.c` 写的。
+
+### 界面怎么用
+
+1. App 里的「网关」一节：开/关网关、选出口卡、选直连还是 Global、编辑规则。
+2. 「网关的连接」一节实时显示每条流走了哪张卡、归属是哪个 App。
+3. 「网关的日志」一节是网关自己说的话（出口绑到哪张网、握手答了没有、出不去为什么）。
+
+### 规则怎么写
+
+`动作|主机|端口|包名`，留空 = 全匹配：
+
+```
+direct|||
+proxy|www.youtube.com||com.android.chrome
+proxy|api.github.com|443|
+```
+
+动作：`direct`（直连）、`proxy`（走代理，代理 id 固定 `p1`）、`chain`（链式，只走第一跳）、
+`block`（拦截）。
+
+### 规则引擎和 macOS 版是同一份
+
+`engine/` 是 macOS 版 `ProxyRuleEngine.swift` 的 Kotlin 移植。
+两版只允许有一处语义差别：macOS 跳过带程序的规则（网关流量来自别的机器），
+安卓相反（隧道里的流量本来就是本机 App 的流量），所以安卓用 `packages` / `uids` 表达。
+
+这个差别之外的每一条规则，两个平台必须一模一样。做法是拿 Swift 原版跑出 173 行输出，
+固化成 `app/src/test/resources/engine-swift-reference.txt`，Kotlin 版逐行比对（`EngineParityTest`）。
+
+### 跑一下
+
+```bash
+R=com.sdpong.proxiroute/.probe.ProbeCommandReceiver
+A=com.sdpong.proxiroute.probe
+
+adb shell appops set com.sdpong.proxiroute ACTIVATE_VPN allow
+adb shell am broadcast -n $R -a $A.GATEWAY        # 开网关
+adb shell am broadcast -n $R -a $A.GATEWAY_STOP   # 关网关
+
+# 端到端：真实 HTTP 请求走隧道
+adb shell "printf 'GET / HTTP/1.0\r\nHost: www.baidu.com\r\nConnection: close\r\n\r\n' \
+  | toybox nc -w 12 180.101.51.73 80"
+
+adb logcat -d -s ProxiRouteProbe
+```
+
+已知边界：ICMP 不处理（`ping` 不通）；UDP 走代理降级为直连；链式代理只走第一跳；
+双卡双出口必须在真机上验（模拟器只有一张卡）。
+
 ## 验收标准
 
 真机上跑完，满足下面三条，M0 就算通过：
@@ -137,7 +200,8 @@ Release 版没有这个接收器：外面没法让这个 App 做什么事。
 
 ## 风险与边界
 
-- **隧道只抓不转**：被抓的连接会超时。这是设计，不是 bug，界面上有红字提示。
+- **探针的隧道只抓不转**：被抓的连接会超时。这是探针的设计，不是 bug，界面上有红字提示。
+  真正的网关（M1）会自己应答握手并把流量送出去。
 - **抓 `all` 会让机器断网**：探针不实现转发。真实网关必须在用户态把流量送出去，
   否则用户会以为手机坏了。
 - **必须声明 `QUERY_ALL_PACKAGES`**：否则 `getPackagesForUid()` 对非系统 App
@@ -159,20 +223,42 @@ Release 版没有这个接收器：外面没法让这个 App 做什么事。
 ```
 Android/
 ├── app/src/main/java/com/sdpong/proxiroute/
-│   ├── MainActivity.kt              诊断页
-│   ├── probe/
+│   ├── MainActivity.kt              诊断页 + 网关页
+│   ├── packet/                      包层（纯 Kotlin）
+│   │   ├── IpPacket.kt              IP 包解析
+│   │   ├── PacketBuilder.kt         IP/TCP/UDP 构造
+│   │   ├── InternetChecksum.kt      校验和
+│   │   └── TcpOptions.kt            TCP 选项的解析与回带
+│   ├── core/                        数据面
+│   │   ├── GatewayTunnelService.kt  网关本体（VpnService）
+│   │   ├── TcpFlow.kt               一条 TCP 流的完整状态机
+│   │   ├── UdpFlow.kt               一条 UDP 流
+│   │   ├── FlowTable.kt             流表与规则决策的接线
+│   │   ├── EgressOpener.kt          绑卡出站、代理握手、EPERM 退避
+│   │   ├── Exit.kt / GatewaySettings.kt / TunnelWriter.kt / RuleText.kt
+│   ├── engine/                      规则引擎（macOS 版的 Kotlin 移植）
+│   ├── probe/                       M0 探针
 │   │   ├── ProbeModel.kt            数据形状
 │   │   ├── ProbeRepository.kt       探针状态的唯一存放处
 │   │   ├── NetworkInventory.kt      网络清单 + 卡映射（反射 + 人工标注）
 │   │   ├── UidResolver.kt           连接归属查询（反射 + 失败分类）
 │   │   ├── EgressProbe.kt           绑卡出口探测
 │   │   └── CaptureTunnelService.kt  诊断隧道（只抓不转）
-│   └── ui/theme/Theme.kt            配色
-└── app/src/main/AndroidManifest.xml 权限与前台服务声明
+│   ├── ui/
+│   │   ├── GatewaySection.kt        网关的界面
+│   │   └── theme/Theme.kt           配色
+│   └── AndroidManifest.xml          权限与前台服务声明
+├── app/src/test/                    JVM 单测（39 个）
+├── M0-REPORT.md                     M0 结论
+└── M1-REPORT.md                     M1 结论
 ```
 
 ## 下一步
 
-M0 结论出来之后，按结论决定 M1：垂直切片（一条 TCP 流从隧道进来、按规则决定
-DIRECT 还是 PROXY、绑卡出去、原路送回）。规则引擎、DNS 名表、`.pbprofile`
-配置格式从 macOS 版移植 Kotlin，数据面参照 Linux 版的 `pb_relay.c` 重写。
+M1 已在模拟器上端到端跑通（公网 HTTP + DNS），结论写在 [`M1-REPORT.md`](M1-REPORT.md)。
+接下来按这个顺序走：
+
+1. **真机验收**：双卡两张蜂窝网、两条流走两张卡、隐藏 API 在国产 ROM 上的表现。
+2. **M2**：接管 DNS，把域名规则接上（现在域名规则只能匹配 IP）。
+3. **M3**：按 App 规则的完整化 —— 「按 App 选卡」的界面与逻辑。
+4. **M4**：完整 UI 与配置格式（`.pbprofile`）。

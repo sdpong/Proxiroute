@@ -15,6 +15,9 @@
                 <action android:name="com.sdpong.proxiroute.probe.SELF_TEST" />
                 <action android:name="com.sdpong.proxiroute.probe.DUMP" />
                 <action android:name="com.sdpong.proxiroute.probe.EXPORT" />
+                <action android:name="com.sdpong.proxiroute.probe.GATEWAY" />
+                <action android:name="com.sdpong.proxiroute.probe.GATEWAY_STOP" />
+                <action android:name="com.sdpong.proxiroute.probe.CONNECT" />
             </intent-filter>
         </receiver>
     </application>

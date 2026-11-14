@@ -1,0 +1,173 @@
+host|*.example.com|example.com|true
+host|*.example.com|www.example.com|true
+host|*.example.com|a.b.example.com|true
+host|*.example.com|notexample.com|false
+host|*.example.com|examplexcom|false
+host|*.example.com|example.com.evil.net|false
+host|example.com|example.com|true
+host|example.com|EXAMPLE.COM|true
+host|example.com|www.example.com|false
+host|1.2.3.*|1.2.3.4|true
+host|1.2.3.*|1.2.4.4|false
+host|*|anything|true
+host|*||true
+host||x|false
+host|  example.com  |example.com|true
+host|www.*.com|www.example.com|true
+host|www.*.com|www.a.b.com|true
+host|*.example.com|EXAMPLE.COM|true
+port|80|80|true
+port|80|81|false
+port|8000-9000|8500|true
+port|8000-9000|7999|false
+port|8000-9000|9000|true
+port|8000-9000|9001|false
+port|*|1|true
+port||1|true
+port|abc|1|false
+port|-|1|false
+port|80-|80|false
+port|-80|80|true
+port|0|0|true
+hp|example.com:443|name=example.com|addr=nil|aliases=|port=443|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:443
+hp|1.2.3.4:80|name=nil|addr=1.2.3.4|aliases=|port=80|proto=TCP|cand=1.2.3.4|proxy=1.2.3.4|direct=1.2.3.4|text=1.2.3.4:80
+hp|[2001:db8::1]:443|name=nil|addr=2001:db8::1|aliases=|port=443|proto=TCP|cand=2001:db8::1|proxy=2001:db8::1|direct=2001:db8::1|text=2001:db8::1:443
+hp|[2001:db8::1]|nil
+hp|example.com|nil
+hp|example.com:0|nil
+hp|example.com:65536|nil
+hp|example.com:65535|name=example.com|addr=nil|aliases=|port=65535|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:65535
+hp|:80|name=|addr=nil|aliases=|port=80|proto=TCP|cand=|proxy=|direct=|text=:80
+hp|  example.com:443  |name=example.com|addr=nil|aliases=|port=443|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:443
+hp|example.com:443:99|nil
+hp||nil
+hp|example.com:abc|nil
+url|http://example.com/path|name=example.com|addr=nil|aliases=|port=80|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:80
+url|https://example.com/path|name=example.com|addr=nil|aliases=|port=443|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:443
+url|http://example.com:8080/path|name=example.com|addr=nil|aliases=|port=8080|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:8080
+url|https://example.com:8080/path|name=example.com|addr=nil|aliases=|port=8080|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:8080
+url|example.com/path|name=example.com|addr=nil|aliases=|port=80|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:80
+url|example.com|name=example.com|addr=nil|aliases=|port=80|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:80
+url|https://1.2.3.4/|name=nil|addr=1.2.3.4|aliases=|port=443|proto=TCP|cand=1.2.3.4|proxy=1.2.3.4|direct=1.2.3.4|text=1.2.3.4:443
+url|http://[2001:db8::1]:8080/|name=nil|addr=2001:db8::1|aliases=|port=8080|proto=TCP|cand=2001:db8::1|proxy=2001:db8::1|direct=2001:db8::1|text=2001:db8::1:8080
+url|HTTP://Example.COM/|name=Example.COM|addr=nil|aliases=|port=80|proto=TCP|cand=Example.COM|proxy=Example.COM|direct=Example.COM|text=Example.COM:80
+url|https://example.com:443/x|name=example.com|addr=nil|aliases=|port=443|proto=TCP|cand=example.com|proxy=example.com|direct=example.com|text=example.com:443
+addr|1.2.3.4|true
+addr|255.255.255.255|true
+addr|256.1.1.1|false
+addr|1.2.3|false
+addr|1.2.3.4.5|false
+addr|example.com|false
+addr||false
+addr|::1|true
+addr|1.2.3.4.|false
+addr|0.0.0.0|true
+addr|1.2.3.4a|false
+addr|01.02.03.04|true
+decide|0|0|up=blocked|name=BLOCK|action=BLOCK|note=nil
+decide|0|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|0|2|up=proxy:p1|name=Proxy One|action=p1|note=nil
+decide|0|3|up=chain:p1,p2|name=Proxy One -> HTTP 127.0.0.2:8080|action=chain:c1|note=nil
+decide|0|4|up=direct|name=Direct|action=chain:empty|note=The chain chain:empty has no proxy in it, the traffic goes straight out
+decide|0|5|up=direct|name=Direct|action=chain:missing|note=A proxy of the chain chain:missing is not in the list, the traffic goes straight out
+decide|0|6|up=direct|name=Direct|action=chain:dup|note=The chain chain:dup cannot work: the same proxy is used twice in a row. The traffic goes straight out.
+decide|0|7|up=direct|name=Direct|action=chain:bad|note=The chain chain:bad cannot work: proxy 1 of the chain is an http proxy, only the last proxy of a chain may be one. The traffic goes straight out.
+decide|0|8|up=direct|name=Direct|action=pX|note=The proxy pX is not in the list, the traffic goes straight out
+decide|0|9|up=direct|name=Direct|action=nil|note=nil
+decide|0|10|up=direct|name=Direct|action=nil|note=nil
+decide|0|11|up=direct|name=Direct|action=nil|note=nil
+decide|0|12|up=direct|name=Direct|action=DIRECT|note=nil
+decide|0|13|up=direct|name=Direct|action=nil|note=nil
+decideAll|0|up=blocked|name=BLOCK|action=BLOCK|note=nil
+decide|1|0|up=direct|name=Direct|action=nil|note=nil
+decide|1|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|1|2|up=proxy:p1|name=Proxy One|action=p1|note=nil
+decide|1|3|up=chain:p1,p2|name=Proxy One -> HTTP 127.0.0.2:8080|action=chain:c1|note=nil
+decide|1|4|up=direct|name=Direct|action=chain:empty|note=The chain chain:empty has no proxy in it, the traffic goes straight out
+decide|1|5|up=direct|name=Direct|action=chain:missing|note=A proxy of the chain chain:missing is not in the list, the traffic goes straight out
+decide|1|6|up=direct|name=Direct|action=chain:dup|note=The chain chain:dup cannot work: the same proxy is used twice in a row. The traffic goes straight out.
+decide|1|7|up=direct|name=Direct|action=chain:bad|note=The chain chain:bad cannot work: proxy 1 of the chain is an http proxy, only the last proxy of a chain may be one. The traffic goes straight out.
+decide|1|8|up=direct|name=Direct|action=pX|note=The proxy pX is not in the list, the traffic goes straight out
+decide|1|9|up=direct|name=Direct|action=nil|note=nil
+decide|1|10|up=direct|name=Direct|action=nil|note=nil
+decide|1|11|up=direct|name=Direct|action=nil|note=nil
+decide|1|12|up=direct|name=Direct|action=DIRECT|note=nil
+decide|1|13|up=direct|name=Direct|action=nil|note=nil
+decideAll|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|2|0|up=direct|name=Direct|action=nil|note=nil
+decide|2|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|2|2|up=proxy:p1|name=Proxy One|action=p1|note=nil
+decide|2|3|up=chain:p1,p2|name=Proxy One -> HTTP 127.0.0.2:8080|action=chain:c1|note=nil
+decide|2|4|up=direct|name=Direct|action=chain:empty|note=The chain chain:empty has no proxy in it, the traffic goes straight out
+decide|2|5|up=direct|name=Direct|action=chain:missing|note=A proxy of the chain chain:missing is not in the list, the traffic goes straight out
+decide|2|6|up=direct|name=Direct|action=chain:dup|note=The chain chain:dup cannot work: the same proxy is used twice in a row. The traffic goes straight out.
+decide|2|7|up=direct|name=Direct|action=chain:bad|note=The chain chain:bad cannot work: proxy 1 of the chain is an http proxy, only the last proxy of a chain may be one. The traffic goes straight out.
+decide|2|8|up=direct|name=Direct|action=pX|note=The proxy pX is not in the list, the traffic goes straight out
+decide|2|9|up=direct|name=Direct|action=nil|note=nil
+decide|2|10|up=direct|name=Direct|action=DIRECT|note=nil
+decide|2|11|up=direct|name=Direct|action=nil|note=nil
+decide|2|12|up=direct|name=Direct|action=DIRECT|note=nil
+decide|2|13|up=direct|name=Direct|action=nil|note=nil
+decideAll|2|up=direct|name=Direct|action=DIRECT|note=nil
+decide|3|0|up=direct|name=Direct|action=nil|note=nil
+decide|3|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|3|2|up=proxy:p1|name=Proxy One|action=p1|note=nil
+decide|3|3|up=direct|name=Direct|action=chain:c1|note=UDP cannot walk a chain, the traffic goes straight out
+decide|3|4|up=direct|name=Direct|action=chain:empty|note=The chain chain:empty has no proxy in it, the traffic goes straight out
+decide|3|5|up=direct|name=Direct|action=chain:missing|note=UDP cannot walk a chain, the traffic goes straight out
+decide|3|6|up=direct|name=Direct|action=chain:dup|note=UDP cannot walk a chain, the traffic goes straight out
+decide|3|7|up=direct|name=Direct|action=chain:bad|note=UDP cannot walk a chain, the traffic goes straight out
+decide|3|8|up=direct|name=Direct|action=pX|note=The proxy pX is not in the list, the traffic goes straight out
+decide|3|9|up=direct|name=Direct|action=nil|note=nil
+decide|3|10|up=direct|name=Direct|action=nil|note=nil
+decide|3|11|up=blocked|name=BLOCK|action=BLOCK|note=nil
+decide|3|12|up=direct|name=Direct|action=nil|note=nil
+decide|3|13|up=direct|name=Direct|action=chain:c1|note=UDP cannot walk a chain, the traffic goes straight out
+decideAll|3|up=direct|name=Direct|action=DIRECT|note=nil
+decide|4|0|up=direct|name=Direct|action=nil|note=nil
+decide|4|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|4|2|up=proxy:p1|name=Proxy One|action=p1|note=nil
+decide|4|3|up=chain:p1,p2|name=Proxy One -> HTTP 127.0.0.2:8080|action=chain:c1|note=nil
+decide|4|4|up=direct|name=Direct|action=chain:empty|note=The chain chain:empty has no proxy in it, the traffic goes straight out
+decide|4|5|up=direct|name=Direct|action=chain:missing|note=A proxy of the chain chain:missing is not in the list, the traffic goes straight out
+decide|4|6|up=direct|name=Direct|action=chain:dup|note=The chain chain:dup cannot work: the same proxy is used twice in a row. The traffic goes straight out.
+decide|4|7|up=direct|name=Direct|action=chain:bad|note=The chain chain:bad cannot work: proxy 1 of the chain is an http proxy, only the last proxy of a chain may be one. The traffic goes straight out.
+decide|4|8|up=direct|name=Direct|action=pX|note=The proxy pX is not in the list, the traffic goes straight out
+decide|4|9|up=direct|name=Direct|action=nil|note=nil
+decide|4|10|up=direct|name=Direct|action=nil|note=nil
+decide|4|11|up=direct|name=Direct|action=nil|note=nil
+decide|4|12|up=direct|name=Direct|action=DIRECT|note=nil
+decide|4|13|up=direct|name=Direct|action=nil|note=nil
+decideAll|4|up=direct|name=Direct|action=DIRECT|note=nil
+decide|5|0|up=blocked|name=BLOCK|action=BLOCK|note=nil
+decide|5|1|up=direct|name=Direct|action=DIRECT|note=nil
+decide|5|2|up=proxy:p1|name=Proxy One|action=p1|note=nil
+decide|5|3|up=chain:p1,p2|name=Proxy One -> HTTP 127.0.0.2:8080|action=chain:c1|note=nil
+decide|5|4|up=direct|name=Direct|action=chain:empty|note=The chain chain:empty has no proxy in it, the traffic goes straight out
+decide|5|5|up=direct|name=Direct|action=chain:missing|note=A proxy of the chain chain:missing is not in the list, the traffic goes straight out
+decide|5|6|up=direct|name=Direct|action=chain:dup|note=The chain chain:dup cannot work: the same proxy is used twice in a row. The traffic goes straight out.
+decide|5|7|up=direct|name=Direct|action=chain:bad|note=The chain chain:bad cannot work: proxy 1 of the chain is an http proxy, only the last proxy of a chain may be one. The traffic goes straight out.
+decide|5|8|up=direct|name=Direct|action=pX|note=The proxy pX is not in the list, the traffic goes straight out
+decide|5|9|up=direct|name=Direct|action=nil|note=nil
+decide|5|10|up=direct|name=Direct|action=nil|note=nil
+decide|5|11|up=direct|name=Direct|action=nil|note=nil
+decide|5|12|up=direct|name=Direct|action=DIRECT|note=nil
+decide|5|13|up=direct|name=Direct|action=nil|note=nil
+decideAll|5|up=blocked|name=BLOCK|action=BLOCK|note=nil
+problems|0|the chain has no proxy in it
+problems|1|
+problems|2|
+problems|3|proxy 1 of the chain is an http proxy, only the last proxy of a chain may be one
+problems|4|
+problems|5|the same proxy is used twice in a row
+problems|6|proxy 1 of the chain does not exist
+problems|7|proxy 1 of the chain has the type 'vmess', it must be socks5, socks4 or http
+problems|8|proxy 2 of the chain is an http proxy, only the last proxy of a chain may be one
+chainId|c1
+chainId|nil
+chainId|nil
+chainId|nil
+proxyName|Direct|BLOCK
+proxyName|Proxy One|HTTP 127.0.0.2:8080
+proxyName|Proxy One -> HTTP 127.0.0.2:8080
+prefix|chain:

@@ -48,6 +48,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.sdpong.proxiroute.core.GatewaySettings
+import com.sdpong.proxiroute.core.GatewayTunnelService
 import com.sdpong.proxiroute.probe.CaptureTunnelService
 import com.sdpong.proxiroute.probe.EgressAnswer
 import com.sdpong.proxiroute.probe.EgressProbe
@@ -60,6 +62,8 @@ import com.sdpong.proxiroute.probe.ReportWriter
 import com.sdpong.proxiroute.probe.SeenFlow
 import com.sdpong.proxiroute.probe.SelfTest
 import com.sdpong.proxiroute.probe.SimRow
+import com.sdpong.proxiroute.ui.GatewayForm
+import com.sdpong.proxiroute.ui.GatewaySection
 import com.sdpong.proxiroute.ui.theme.ProxiRouteTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -110,6 +114,11 @@ private fun ProbeScreen() {
     val notes by ProbeRepository.notes.collectAsState()
 
     val egressResults = remember { mutableStateMapOf<Long, EgressAnswer>() }
+    val gatewayForm = remember { GatewayForm(context) }
+    val gatewayRunning by GatewaySettings.running.collectAsState()
+    val gatewayFlows by GatewaySettings.flows.collectAsState()
+    val gatewayNotes by GatewaySettings.notes.collectAsState()
+    var pendingGateway by remember { mutableStateOf(false) }
     var target by remember { mutableStateOf(CaptureTunnelService.DEFAULT_TARGET) }
     var busy by remember { mutableStateOf(false) }
 
@@ -154,10 +163,17 @@ private fun ProbeScreen() {
     val vpnLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            startTunnelService(context, target)
-        } else {
+        if (result.resultCode != Activity.RESULT_OK) {
             ProbeRepository.note("用户没有同意隧道")
+            return@rememberLauncherForActivityResult
+        }
+        if (pendingGateway) {
+            pendingGateway = false
+            GatewaySettings.setConfig(gatewayForm.config())
+            startGatewayService(context)
+            GatewaySettings.note("命令：开网关")
+        } else {
+            startTunnelService(context, target)
         }
     }
 
@@ -367,6 +383,56 @@ private fun ProbeScreen() {
             flows.take(30).forEach { flow -> FlowRow(flow) }
         }
 
+        SectionCard("网关") {
+            GatewaySection(
+                form = gatewayForm,
+                networks = networks,
+                running = gatewayRunning,
+                onStart = {
+                    GatewaySettings.setConfig(gatewayForm.config())
+                    val consent = VpnService.prepare(context)
+                    if (consent != null) {
+                        pendingGateway = true
+                        vpnLauncher.launch(consent)
+                    } else {
+                        startGatewayService(context)
+                    }
+                },
+                onStop = { stopGatewayService(context) }
+            )
+        }
+
+        SectionCard("网关的连接") {
+            if (gatewayFlows.isEmpty()) {
+                Text("网关还没有看到连接。", fontSize = 13.sp)
+            }
+            gatewayFlows.take(30).forEach { flow ->
+                Column(Modifier.padding(vertical = 3.dp)) {
+                    Text(
+                        text = "${flow.transport} ${flow.remote}:${flow.port} → ${flow.exit}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = flow.owner,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        SectionCard("网关的日志") {
+            gatewayNotes.takeLast(12).reversed().forEach { note ->
+                Text(
+                    text = note,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
         SectionCard("日志") {
             notes.takeLast(12).reversed().forEach { note ->
                 Text(
@@ -560,6 +626,22 @@ private fun startTunnelService(context: Context, target: String) {
         putExtra(CaptureTunnelService.EXTRA_LABEL, target)
     }
     ContextCompat.startForegroundService(context, intent)
+}
+
+/** Start the gateway. The system has asked the person already. */
+private fun startGatewayService(context: Context) {
+    val intent = Intent(context, GatewayTunnelService::class.java).apply {
+        action = GatewayTunnelService.ACTION_START
+    }
+    ContextCompat.startForegroundService(context, intent)
+}
+
+/** Put the gateway down. */
+private fun stopGatewayService(context: Context) {
+    val intent = Intent(context, GatewayTunnelService::class.java).apply {
+        action = GatewayTunnelService.ACTION_STOP
+    }
+    runCatching { context.startService(intent) }
 }
 
 /** Put the tunnel down. */
