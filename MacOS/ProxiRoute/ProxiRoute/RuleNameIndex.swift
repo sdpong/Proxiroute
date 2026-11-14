@@ -91,15 +91,18 @@ enum RulePatternMatch {
 
     // a program: a pattern with a slash in it is a full path, a pattern
     // without one is the executable name or the bundle id
+    //
+    // The reading is the one of the extension (ProgramPattern), so that a rule
+    // that names a program means the same thing here and there.
     static func namesProgram(pattern: String, name: String, bundleId: String, path: String) -> Bool {
         let pattern = pattern.lowercased()
         if pattern == "*" { return false }
         if pattern.contains("/") || pattern.contains("\\") {
             guard !path.isEmpty else { return false }
-            return RulePatternValidator.globMatch(pattern, path)
+            return ProgramPattern.matches(pattern: pattern, name: path)
         }
-        if RulePatternValidator.globMatch(pattern, name) { return true }
-        if !bundleId.isEmpty && RulePatternValidator.globMatch(pattern, bundleId) { return true }
+        if ProgramPattern.matches(pattern: pattern, name: name) { return true }
+        if !bundleId.isEmpty && ProgramPattern.matches(pattern: pattern, name: bundleId) { return true }
         return false
     }
 

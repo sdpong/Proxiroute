@@ -409,31 +409,12 @@ enum RulePatternValidator {
     }
 
     // wildcard match, the way the matcher does it
+    //
+    // The match lives in ProgramPattern, so that the reading of a name is the
+    // same everywhere: the extension that carries the traffic and the app
+    // that says which rule names which program.
     static func globMatch(_ pattern: String, _ text: String) -> Bool {
-        let p = Array(pattern.lowercased())
-        let t = Array(text.lowercased())
-        var pi = 0
-        var ti = 0
-        var star = -1
-        var mark = 0
-        while ti < t.count {
-            if pi < p.count, p[pi] == t[ti] {
-                pi += 1
-                ti += 1
-            } else if pi < p.count, p[pi] == "*" {
-                star = pi
-                mark = ti
-                pi += 1
-            } else if star != -1 {
-                pi = star + 1
-                mark += 1
-                ti = mark
-            } else {
-                return false
-            }
-        }
-        while pi < p.count, p[pi] == "*" { pi += 1 }
-        return pi == p.count
+        return ProgramPattern.globMatch(pattern, text)
     }
 
     // compares two addresses

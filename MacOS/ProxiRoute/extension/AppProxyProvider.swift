@@ -119,25 +119,16 @@ struct ProxyRule: Codable {
     }
 
     // wildcard match supporting any number of "*", e.g. *chrome*, com.*.browser, curl*
+    //
+    // The match itself lives in ProgramPattern, so that the reading of a name
+    // is the same everywhere: the extension that carries the traffic and the
+    // app that says which rule names which program.
     private static func globMatch(_ pattern: String, _ text: String) -> Bool {
-        return globMatch(Array(pattern), Array(text))
+        return ProgramPattern.globMatch(pattern, text)
     }
 
     fileprivate static func globMatch(_ p: [Character], _ t: [Character]) -> Bool {
-        var pi = 0, ti = 0, star = -1, mark = 0
-        while ti < t.count {
-            if pi < p.count, p[pi] == t[ti] {
-                pi += 1; ti += 1
-            } else if pi < p.count, p[pi] == "*" {
-                star = pi; mark = ti; pi += 1
-            } else if star != -1 {
-                pi = star + 1; mark += 1; ti = mark
-            } else {
-                return false
-            }
-        }
-        while pi < p.count, p[pi] == "*" { pi += 1 }
-        return pi == p.count
+        return ProgramPattern.globMatch(p, t)
     }
     
     private static func matchIPList(_ ipList: String, ipString: String) -> Bool {
@@ -367,7 +358,11 @@ extension ProxyRule {
             if processAll { return true }
             for cand in flow.candidates {
                 for p in processPatterns {
-                    if ProxyRule.globMatch(p.chars, p.fullPath ? cand.path : cand.file) { return true }
+                    // A name without a star is the beginning of the name of the
+                    // program: "Tabbit Browser" catches "Tabbit Browser Helper
+                    // (Renderer)", the way the rules of the other programs are
+                    // written and the way Proxifier reads them.
+                    if ProgramPattern.matches(pattern: p.chars, name: p.fullPath ? cand.path : cand.file) { return true }
                 }
             }
             return false

@@ -76,14 +76,27 @@ let tabbit = ProxyRule.FlowProcess(bundleId: "com.tab-browser.Tabbit", processNa
 let tabbitHelper = ProxyRule.FlowProcess(bundleId: "com.tab-browser.Tabbit.helper.renderer",
                                          processName: "Tabbit Browser Helper (Renderer)")
 t("the program of the app is named by its own name", matcher("Tabbit Browser", "*", "*").matchesProcess(tabbit), true)
-t("the name of the app does not name the helper", matcher("Tabbit Browser", "*", "*").matchesProcess(tabbitHelper), false)
+t("the name of the app names the helper as well", matcher("Tabbit Browser", "*", "*").matchesProcess(tabbitHelper), true)
 t("a star after the name of the app names the helper", matcher("Tabbit Browser*", "*", "*").matchesProcess(tabbitHelper), true)
 t("a star after the name of the app still names the app", matcher("Tabbit Browser*", "*", "*").matchesProcess(tabbit), true)
 t("the bundle id of the app names the app", matcher("com.tab-browser.Tabbit", "*", "*").matchesProcess(tabbit), true)
-t("the bundle id of the app does not name the helper", matcher("com.tab-browser.Tabbit", "*", "*").matchesProcess(tabbitHelper), false)
+t("the bundle id of the app names the helper as well", matcher("com.tab-browser.Tabbit", "*", "*").matchesProcess(tabbitHelper), true)
 t("a star after the bundle id of the app names the helper", matcher("com.tab-browser.Tabbit*", "*", "*").matchesProcess(tabbitHelper), true)
+// A name with a letter missing is not the beginning of the name of the app:
+// the letter after it is a letter and not a separator, so the rule catches
+// nothing. That is what keeps a rule that names "X" away from "Xcode Helper".
 t("a bundle id with a letter missing names nothing", matcher("com.tab-browser.Tabbi", "*", "*").matchesProcess(tabbitHelper), false)
+t("a rule that names X does not catch Xcode", matcher("X", "*", "*").matchesProcess(ProxyRule.FlowProcess(bundleId: "com.apple.dt.Xcode", processName: "Xcode Helper")), false)
 t("a star is not a part of the name of the app", matcher("*Tabbit Browser*", "*", "*").matchesProcess(tabbitHelper), true)
+t("the name of another program names nothing", matcher("Firefox", "*", "*").matchesProcess(tabbitHelper), false)
+
+// The names of the other programs are read the same way, which is what makes
+// a profile of Proxifier usable here: "chrome" is meant to catch every
+// chrome, the way it is written there.
+t("proxifier writes the name of the program", matcher("curl", "*", "*").matchesProcess(curl), true)
+t("a name that is the beginning of another name catches it", matcher("Tabbit Browser Helper", "*", "*").matchesProcess(tabbitHelper), true)
+t("a name that is not the beginning of another name does not", matcher("Tabbit Browser Helper (X", "*", "*").matchesProcess(tabbitHelper), false)
+t("a name that differs in the middle does not", matcher("Tabbit BrowserHelper", "*", "*").matchesProcess(tabbitHelper), false)
 
 // A rule that names a file is written with the path of that file, and the
 // path is the only thing that can answer it.
