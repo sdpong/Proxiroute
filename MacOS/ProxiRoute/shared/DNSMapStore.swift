@@ -20,10 +20,12 @@ import Network
 // goes out directly, and a site that is only reachable through a proxy is out
 // of reach - without anything in the log that says so.
 //
-// So the map is mirrored to a file that both processes can read. The extension
-// runs as root and writes the file in /var/run, which everybody may read; the
-// gateway mode of the app reads it as well. The file holds the names of the
-// sites that were visited, and it is removed when the map is cleared.
+// So the map is mirrored to a file that both processes can read. Where that
+// file is depends on who writes it: the extension is a sandboxed program and
+// may write in its own container only, and both of its providers share that
+// container; the app is not sandboxed and writes where the helper of the
+// gateway mode reads. The file holds the names of the sites that were
+// visited, and it is removed when the map is cleared.
 final class DNSMapStore {
     static let shared = DNSMapStore()
 
@@ -42,9 +44,28 @@ final class DNSMapStore {
     //
     // The path can be given in the environment, so that the tests can use a
     // folder of their own instead of the place the system keeps its files.
+    //
+    // Where the file is depends on who writes it.
+    //
+    // The extension is a sandboxed program: it may write in its own
+    // container and nowhere else. /var/run is not in there, and a write there
+    // is refused with "Operation not permitted" - the file is then never
+    // written, and the map of the two providers stays two maps. The container
+    // of the extension is the one place both of its providers can reach, for
+    // they are the same program with the same home.
+    //
+    // The app is not sandboxed, and it writes where the helper of the gateway
+    // mode reads. The two files are apart on purpose: the map of the app is
+    // the map of the app, and the map of the extension is the map of the
+    // extension.
     static var mirrorURL: URL? = {
         if let given = ProcessInfo.processInfo.environment["PROXIRoute_DNSMAP_FILE"], !given.isEmpty {
             return URL(fileURLWithPath: given)
+        }
+        if Bundle.main.bundleIdentifier?.hasSuffix(".extension") == true {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+            return base.appendingPathComponent("dnsmap.json")
         }
         return URL(fileURLWithPath: "/var/run/com.sdpong.proxiroute.dnsmap.json")
     }()
