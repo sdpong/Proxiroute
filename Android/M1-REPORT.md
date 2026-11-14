@@ -226,6 +226,16 @@ adb -s emulator-5554 shell "printf 'GET / HTTP/1.0\r\nHost: www.baidu.com\r\nCon
 adb -s emulator-5554 logcat -d -s ProxiRouteProbe
 ```
 
+## 真机上的结论（后补）
+
+模拟器跑通之后，又在**荣耀 MBH-AN10 / Android 17** 上验了一遍，完整结论写在
+[`M1-DEVICE-REPORT.md`](M1-DEVICE-REPORT.md)。有一条把本报告的结论改了口径：
+
+> **「按 handle 现取 Network 绑卡出站」这条路，在 Android 14+ 的普通 App 上只对默认数据卡成立。**
+> 第二张卡的网是受限网，socket 绑上去直接 EPERM；按订阅要网（`setSubscriptionIds`）
+> 机器受理但永远不送网。出口卡因此改成**按订阅号记**，要来的网还要**核对归属**才用，
+> 要不到就降级并把这件事说清楚。
+
 ## M2 要带走的结论
 
 1. **校验和要拿真报文当标尺**，不能自己验自己 —— 这条已经写进回归测试。
