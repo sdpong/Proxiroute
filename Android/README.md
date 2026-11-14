@@ -208,14 +208,24 @@ adb logcat -d -s ProxiRouteProbe
   返回空，「按包名指定 App」会漏掉 Chrome 这类主流 App。实测已验证。
 - **隧道重建后有一段 EPERM 窗口**：「抓全部」的隧道关掉后约 10–60 秒内，
   `bindSocket` 绑定蜂窝网络会返回 EPERM，之后自愈。网关不能缓存 `Network` 对象，
-  要按 `handle` 现取现用并退避重试。
+  要现取现用并退避重试。
 - **网络身份用 `getNetworkHandle()`**：`getNetworkId()` 在 API 34 的公开 SDK 里
   已不存在，而且 netId 会因网络代理重启而互换，只有 handle 稳定。
 - **隐藏 API 随时会变**：`getDataNetwork` 和 `getConnectionOwnerUid` 都是
   `@SystemApi`，Google 没有兼容承诺。探针已经全部走反射并在失败时说明原因，
   但任何一环失效都要有人工标注这条退路。
+  真机上已经证实：`getDataNetwork` 在 Android 17 上被挡死，
+  `getConnectionOwnerUid` 还能用（荣耀 Android 17 上微信、Facebook、Twitter 都认得出来）。
 - **`getSubscriptionIds()` 要 Android 15**：本工程 compileSdk 34，
-  走不到那条路，只能反射。
+  走不到那条路，只能反射 —— 但真机上它**不需要任何权限**就把卡说了出来，
+  是卡↔网映射的正路。
+- **第二张卡的网在 Android 14+ 是「受限网」**：普通 App 绑上去直接 EPERM，
+  按订阅要网也不给（没有 carrier 特权）。**默认数据卡的网才能用。**
+  这条把「双卡同时出站」这个目标改了口径，详见
+  [`M1-DEVICE-REPORT.md`](M1-DEVICE-REPORT.md)。
+- **要蜂窝网，请求里必须有 `NET_CAPABILITY_INTERNET`**：
+  `NetworkRequest.Builder()` 默认不带，不带就永远等不到蜂窝网。
+- **按订阅要网要 `CHANGE_NETWORK_STATE`**：normal 级权限，manifest 声明即可。
 - 探针**只处理 IPv4 和基本 IPv6**，IPv6 扩展头只做了常见几种。
 
 ## 文件地图
@@ -255,10 +265,12 @@ Android/
 
 ## 下一步
 
-M1 已在模拟器上端到端跑通（公网 HTTP + DNS），结论写在 [`M1-REPORT.md`](M1-REPORT.md)。
+M1 已在模拟器上端到端跑通（公网 HTTP + DNS），结论写在 [`M1-REPORT.md`](M1-REPORT.md)；
+真机（荣耀 Android 17）上也跑通了，结论写在 [`M1-DEVICE-REPORT.md`](M1-DEVICE-REPORT.md)。
 接下来按这个顺序走：
 
-1. **真机验收**：双卡两张蜂窝网、两条流走两张卡、隐藏 API 在国产 ROM 上的表现。
+1. **真机验收已做**：网关、归属、指定卡出站都通了；第二张卡被安卓的「受限网」规矩挡住，
+   原因和退路写在 [`M1-DEVICE-REPORT.md`](M1-DEVICE-REPORT.md)。
 2. **M2**：接管 DNS，把域名规则接上（现在域名规则只能匹配 IP）。
 3. **M3**：按 App 规则的完整化 —— 「按 App 选卡」的界面与逻辑。
 4. **M4**：完整 UI 与配置格式（`.pbprofile`）。
