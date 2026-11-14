@@ -19,6 +19,10 @@
          of the system stay nameless, and a rule that names an app would miss
          most of them. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- Asking for the network of a card. Without this the machine refuses
+         the request, and the second card is a card we may look at but not
+         use: a socket tied to it is refused as well. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
     <application
         android:allowBackup="false"

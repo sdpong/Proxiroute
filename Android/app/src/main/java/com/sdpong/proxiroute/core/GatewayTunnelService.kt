@@ -74,6 +74,9 @@ class GatewayTunnelService : VpnService() {
         private const val PROTOCOL_UDP = 17
         private const val SWEEP_MILLIS = 15_000L
 
+        /** How many times a card is asked for before the flow gives up on it. */
+        private const val CARD_MISSES_BEFORE_FALLBACK = 3
+
         @Volatile
         var running: Boolean = false
             private set
@@ -89,6 +92,12 @@ class GatewayTunnelService : VpnService() {
     private var machineDefault: Network? = null
 
     private val resolver by lazy { UidResolver(this) }
+
+    /** The networks of the cards, asked for by the card they belong to. */
+    private val cards by lazy { CardNetworks(this) { text -> GatewaySettings.note(text) } }
+
+    /** How many times a card was asked for and did not come. */
+    private val cardMisses = java.util.concurrent.ConcurrentHashMap<Int, Int>()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -127,6 +136,7 @@ class GatewayTunnelService : VpnService() {
         writer = null
         runCatching { tunnel?.close() }
         tunnel = null
+        runCatching { cards.close() }
         GatewaySettings.setRunning(false)
         GatewaySettings.setFlows(emptyList())
         GatewaySettings.note("网关关了")
@@ -166,7 +176,22 @@ class GatewayTunnelService : VpnService() {
 
         // the platform asks what is under the tunnel; without this the tunnel
         // is the only network of the machine
-        runCatching { setUnderlyingNetworks(underlyingNetworks()) }
+        val under = underlyingNetworks()
+        runCatching { setUnderlyingNetworks(under) }
+            .onFailure { GatewaySettings.note("说不了隧道下面是哪些网：${it.message}") }
+        GatewaySettings.note("隧道下面：${under.map { NetworkId.of(it) }.joinToString(",")}")
+
+        // the cards the person has named are asked for right away: the
+        // network of a card takes a moment to come, and the traffic that
+        // leaves by that card has to find it waiting
+        GatewaySettings.config.value.cards.forEach { card ->
+            scope.launch {
+                val network = cards.networkFor(card)
+                GatewaySettings.note(
+                    if (network == null) "卡 $card 的网还没起来" else "卡 $card 的网拿到了"
+                )
+            }
+        }
 
         val out = TunnelWriter(FileOutputStream(descriptor.fileDescriptor))
         writer = out
@@ -303,13 +328,20 @@ class GatewayTunnelService : VpnService() {
         }
     }
 
-    /** The networks under the tunnel: everything that is not the tunnel. */
+    /**
+     * The networks under the tunnel: everything that is not the tunnel.
+     *
+     * Only the ones this app may use are named. A network that is restricted
+     * belongs to somebody else, and naming it here makes the machine treat
+     * the whole list as unusable.
+     */
     private fun underlyingNetworks(): Array<Network> {
         val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val all = runCatching { manager.allNetworks.toList() }.getOrElse { emptyList() }
         return all.filter { network ->
             val capabilities = runCatching { manager.getNetworkCapabilities(network) }.getOrNull()
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
+            val isVpn = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            !isVpn && isUsable(network)
         }.toTypedArray()
     }
 
@@ -322,20 +354,37 @@ class GatewayTunnelService : VpnService() {
      * opened rather than remembered.
      */
     private inner class MachineNetworks : EgressNetworkSource {
-        override fun network(handle: Long?): Network? {
+        override fun network(card: Int?): Network? {
             val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val all = runCatching { manager.allNetworks.toList() }.getOrElse { emptyList() }
-            if (handle == null) {
-                // 机器自己用的那张网：开隧道之前记下的那张。
-                //
-                // 它得在开隧道之前记：隧道开着的时候问机器要它要来的
-                // 是隧道自己。
-                val remembered = all.firstOrNull { it == machineDefault }
-                if (remembered != null) return remembered
-                // 那张网已经没了（飞行模式、卡拔了），换一张还在的
-                return all.firstOrNull { isUnderlying(it) }
+            if (card != null) {
+                // 这张卡的网络是问机器要来的：要来的那张才是这个 App 能绑的
+                val asked = cards.networkFor(card)
+                if (asked != null) {
+                    cardMisses.remove(card)
+                    return asked
+                }
+                // 要不来：机器不给这个 App 用这张卡的网（受限的网是别人的，
+                // 绑上去会被机器拒绝）。等几次，等不来就改走机器自己用的
+                // 那张网，并把这件事说清楚 —— 悄悄换一张卡是最糟的做法。
+                val misses = (cardMisses[card] ?: 0) + 1
+                cardMisses[card] = misses
+                if (misses < CARD_MISSES_BEFORE_FALLBACK) return null
+                if (cardMisses.remove(card) != null) {
+                    GatewaySettings.note("卡 $card 的网机器不给这个 App 用（受限），改走机器自己用的那张网")
+                }
             }
-            return all.firstOrNull { NetworkId.of(it) == handle }
+            // 机器自己用的那张网：开隧道之前记下的那张。
+            //
+            // 它得在开隧道之前记：隧道开着的时候问机器要它要来的
+            // 是隧道自己。
+            val remembered = all.firstOrNull { it == machineDefault }
+            if (remembered != null) return remembered
+            // 那张网已经没了（飞行模式、卡拔了），换一张还在的。
+            //
+            // 只能换一张这 App 真的能用的：运营商的信令网（IMS）
+            // 和别的 App 的网是受限的，socket 绑上去会被机器拒绝。
+            return all.firstOrNull { isUnderlying(it) && isUsable(it) }
         }
 
         override fun describe(network: Network): String = NetworkId.of(network).toString()
@@ -346,6 +395,22 @@ class GatewayTunnelService : VpnService() {
         val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val capabilities = runCatching { manager.getNetworkCapabilities(network) }.getOrNull()
         return capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
+    }
+
+    /**
+     * Whether a socket may be tied to this network.
+     *
+     * The machine refuses a socket that is tied to a network that belongs to
+     * somebody else: the signalling network of the carrier, or the data of
+     * the other card when this app has no business there. A network that is
+     * marked as unrestricted and carries the internet is ours to use.
+     */
+    private fun isUsable(network: Network): Boolean {
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val capabilities = runCatching { manager.getNetworkCapabilities(network) }.getOrNull()
+            ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     /** The notification the system shows while the gateway is up. */

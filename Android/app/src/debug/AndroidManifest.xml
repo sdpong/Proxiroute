@@ -10,12 +10,15 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.sdpong.proxiroute.probe.RUN_EGRESS" />
+                <action android:name="com.sdpong.proxiroute.probe.RUN_CARD_EGRESS" />
+                <action android:name="com.sdpong.proxiroute.probe.RUN_REQUEST_TEST" />
                 <action android:name="com.sdpong.proxiroute.probe.RUN_TUNNEL" />
                 <action android:name="com.sdpong.proxiroute.probe.STOP_TUNNEL" />
                 <action android:name="com.sdpong.proxiroute.probe.SELF_TEST" />
                 <action android:name="com.sdpong.proxiroute.probe.DUMP" />
                 <action android:name="com.sdpong.proxiroute.probe.EXPORT" />
                 <action android:name="com.sdpong.proxiroute.probe.GATEWAY" />
+                <action android:name="com.sdpong.proxiroute.probe.SET_CARD" />
                 <action android:name="com.sdpong.proxiroute.probe.GATEWAY_STOP" />
                 <action android:name="com.sdpong.proxiroute.probe.CONNECT" />
             </intent-filter>

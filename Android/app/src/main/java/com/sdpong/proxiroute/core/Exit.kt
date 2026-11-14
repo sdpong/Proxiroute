@@ -48,15 +48,18 @@ sealed class Exit {
  * with two cards can send its own traffic by one and the traffic of the
  * proxy by the other, and that is the whole point of the second axis of the
  * product.
+ *
+ * A card is named by its subscription, not by the network it happens to be
+ * carrying: the network comes and goes, the card does not.
  */
 data class EgressChoice(
     /** The card the traffic that goes straight out leaves by. */
-    val directHandle: Long? = null,
+    val directCard: Int? = null,
     /** The card the traffic that goes through the proxy leaves by. */
-    val proxyHandle: Long? = null
+    val proxyCard: Int? = null
 ) {
-    fun handleFor(exit: Exit): Long? = when (exit) {
-        is Exit.Proxy -> proxyHandle
-        else -> directHandle
+    fun cardFor(exit: Exit): Int? = when (exit) {
+        is Exit.Proxy -> proxyCard
+        else -> directCard
     }
 }

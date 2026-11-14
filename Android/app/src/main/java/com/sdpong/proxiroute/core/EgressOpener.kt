@@ -23,13 +23,13 @@ import java.net.SocketException
 interface EgressNetworkSource {
 
     /**
-     * The network with this handle, as the machine has it right now.
+     * The network of this card, as the machine has it right now.
      *
-     * A handle of null means the network the machine uses on its own: the
+     * A card of null means the network the machine uses on its own: the
      * traffic of the tunnel has to leave by some network, and the one under
      * the tunnel is the one that was there before the tunnel was opened.
      */
-    fun network(handle: Long?): Network?
+    fun network(card: Int?): Network?
 
     /** The name of a network, for the log. */
     fun describe(network: Network): String
@@ -97,11 +97,11 @@ class EgressOpener(
         if (exit is Exit.Blocked) {
             throw IOException("这条流被规则挡住了")
         }
-        val handle = choice.handleFor(exit)
+        val card = choice.cardFor(exit)
         val socket = Socket()
         try {
-            onNote("出口：${exit.label}，走卡 $handle")
-            val network = bind(handle) { target -> target.bindSocket(socket) }
+            onNote("出口：${exit.label}，走卡 ${card?.toString() ?: "机器自己用的那张"}")
+            val network = bind(card) { target -> target.bindSocket(socket) }
             if (network == null) protect(socket)
             when (exit) {
                 is Exit.Direct -> {
@@ -136,8 +136,8 @@ class EgressOpener(
     ): Pair<DatagramSocket, InetAddress> {
         val socket = DatagramSocket()
         try {
-            val handle = choice.directHandle
-            val network = bind(handle) { target -> target.bindSocket(socket) }
+            val card = choice.directCard
+            val network = bind(card) { target -> target.bindSocket(socket) }
             if (network == null) protectDatagram(socket)
             val address = resolve(host, network)
             socket.connect(InetSocketAddress(address, port))
@@ -155,19 +155,19 @@ class EgressOpener(
      * rebuilt. The wait is not a fixed number of seconds: the window has
      * been seen between ten seconds and a minute, and it ends on its own.
      */
-    private suspend fun bind(handle: Long?, attach: (Network) -> Unit): Network? {
+    private suspend fun bind(card: Int?, attach: (Network) -> Unit): Network? {
         var attempt = 0
         var waited = 0L
         while (attempt < MAX_ATTEMPTS) {
-            val network = source.network(handle)
+            val network = source.network(card)
             if (network == null) {
-                if (handle == null) {
+                if (card == null) {
                     // 机器下面没有网络了：出站 socket 只能靠 protect
                     // 排除出隧道，这是最后一道办法
                     onNote("机器下面没有网络了，出站 socket 靠 protect 排除隧道")
                     return null
                 }
-                onNote("出口卡 $handle 不在了，等它回来")
+                onNote("出口卡 $card 的网还没起来，等它")
                 delay(WAIT_MS)
                 waited += WAIT_MS
                 attempt++
@@ -175,17 +175,24 @@ class EgressOpener(
             }
             try {
                 attach(network)
-                onNote("出口绑好了：${source.describe(network)}")
+                onNote("出口绑好了：卡 ${card?.toString() ?: "默认"}（${source.describe(network)}）")
                 return network
             } catch (failure: SocketException) {
                 if (!isRefused(failure)) throw failure
                 attempt++
                 waited += WAIT_MS
-                onNote("绑卡被机器拒绝了（第 $attempt 次），等 ${WAIT_MS / 1000} 秒再试")
+                // The reason is written down: which card was refused and what
+                // the machine said. Without it there is no way to tell a
+                // machine that is tidying up from a machine that will never
+                // let this app out.
+                onNote(
+                    "绑卡被机器拒绝了（第 $attempt 次，卡 ${card?.toString() ?: "默认"}，" +
+                        "${source.describe(network)}）：${failure.message ?: failure.javaClass.simpleName}"
+                )
                 delay(WAIT_MS)
             }
         }
-        throw IOException("等了 ${waited / 1000} 秒也绑不上出口卡 $handle")
+        throw IOException("等了 ${waited / 1000} 秒也绑不上出口卡 ${card?.toString() ?: "默认"}")
     }
 
     /** Whether the machine is only asking for time. */

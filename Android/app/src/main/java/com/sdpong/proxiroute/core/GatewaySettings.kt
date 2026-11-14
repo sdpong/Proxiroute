@@ -16,9 +16,9 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 data class GatewayConfig(
     /** The card the traffic that goes straight out leaves by. */
-    val directHandle: Long? = null,
+    val directCard: Int? = null,
     /** The card the traffic that goes through the proxy leaves by. */
-    val proxyHandle: Long? = null,
+    val proxyCard: Int? = null,
     /** Where the names are asked, when the gateway has its own. */
     val nameserver: String? = null,
     /** When this is on, the rules are not read and everything goes straight out. */
@@ -28,7 +28,11 @@ data class GatewayConfig(
     val chains: Map<String, List<String>> = emptyMap()
 ) {
     /** The cards the two ways out leave by. */
-    val choice: EgressChoice get() = EgressChoice(directHandle, proxyHandle)
+    val choice: EgressChoice get() = EgressChoice(directCard, proxyCard)
+
+    /** The cards this gateway uses, the ones the person has named. */
+    val cards: List<Int>
+        get() = listOfNotNull(directCard, proxyCard).distinct()
 }
 
 /**

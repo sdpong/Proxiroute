@@ -54,7 +54,13 @@ class NetworkInventory(private val context: Context) {
                 val isCellular = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
                 val fromCard = byNetwork[network]
                 val manual = manualCards[NetworkId.of(network)]
-                val card = fromCard ?: cards.firstOrNull { it.subscriptionId == manual }
+                // The machine may say which card a network belongs to. It is
+                // the truth when it says it, and it stays quiet when this app
+                // is not allowed to see it.
+                val said = subscriptionIdsOf(capabilities)
+                val card = fromCard
+                    ?: cards.firstOrNull { it.subscriptionId == manual }
+                    ?: cards.firstOrNull { it.subscriptionId == said.firstOrNull() }
                 NetworkRow(
                     id = NetworkId.of(network),
                     network = network,
@@ -64,16 +70,46 @@ class NetworkInventory(private val context: Context) {
                     isValidated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
                     isMetered = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false,
                     isCellular = isCellular,
+                    isUnrestricted = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) == true,
+                    subscriptionIds = said,
+                    ownerUid = ownerUidOf(capabilities),
                     subscriptionId = card?.subscriptionId,
                     cardName = card?.displayName ?: card?.carrierName,
                     mappingSource = when {
                         fromCard != null -> "由卡的数据网络反查"
                         manual != null -> "人工标注"
+                        said.isNotEmpty() -> "平台说的"
                         else -> "未识别"
                     }
                 )
             }
             .sortedByDescending { it.isCellular }
+    }
+
+    /**
+     * The cards the machine says this network belongs to.
+     *
+     * The platform has this from Android 15, but it fills it in only for the
+     * apps that are allowed to see it. It is asked for by name so the app can
+     * still be built against an older platform.
+     */
+    private fun subscriptionIdsOf(capabilities: NetworkCapabilities?): List<Int> {
+        if (capabilities == null) return emptyList()
+        val method = subscriptionIdsMethod ?: return emptyList()
+        val answer = runCatching { method.invoke(capabilities) as? Set<*> }.getOrNull() ?: return emptyList()
+        return answer.mapNotNull { (it as? Int) }
+    }
+
+    /** The app that owns this network, when the network belongs to one. */
+    private fun ownerUidOf(capabilities: NetworkCapabilities?): Int? {
+        if (capabilities == null) return null
+        return runCatching { capabilities.ownerUid }.getOrNull()?.takeIf { it >= 0 }
+    }
+
+    private val subscriptionIdsMethod: Method? by lazy {
+        runCatching {
+            NetworkCapabilities::class.java.getMethod("getSubscriptionIds")
+        }.getOrNull()
     }
 
     /**
@@ -122,6 +158,7 @@ class NetworkInventory(private val context: Context) {
                 mcc = mccOf(info),
                 mnc = mncOf(info),
                 dataNetwork = dataNetwork,
+                dataNetworkUsable = usableOf(info.subscriptionId),
                 linkedNetworkIds = linked[info.subscriptionId].orEmpty(),
                 mappingSource = when {
                     dataNetwork != null -> "TelephonyManager.getDataNetwork（隐藏方法）"
@@ -129,6 +166,31 @@ class NetworkInventory(private val context: Context) {
                     else -> "取不到：需人工标注"
                 }
             )
+        }
+    }
+
+    /**
+     * Whether this app may tie a socket to the network of this card.
+     *
+     * The machine says which card a network belongs to. A network that is
+     * marked as unrestricted is ours to use; one that is not belongs to
+     * somebody else, and a socket tied to it is refused.
+     */
+    private fun usableOf(subscriptionId: Int): Boolean? {
+        val all = runCatching { connectivity.allNetworks.toList() }.getOrElse { emptyList() }
+        val mine = all.mapNotNull { network ->
+            val capabilities = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+            val ids = subscriptionIdsOf(capabilities)
+            if (ids.contains(subscriptionId)) {
+                capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) == true
+            } else {
+                null
+            }
+        }
+        return when {
+            mine.isEmpty() -> null
+            mine.any { it } -> true
+            else -> false
         }
     }
 

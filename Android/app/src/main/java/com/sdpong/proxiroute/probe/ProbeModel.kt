@@ -18,6 +18,24 @@ data class NetworkRow(
     val isValidated: Boolean,
     val isMetered: Boolean,
     val isCellular: Boolean,
+    /**
+     * Whether the machine lets this app use this network the way it wants to.
+     *
+     * A network that is not marked as unrestricted belongs to somebody else:
+     * the carrier's signalling network, or the data of the other card. The
+     * machine refuses a socket that is tied to such a network, and the
+     * refusal is the point — that network is not ours to use.
+     */
+    val isUnrestricted: Boolean,
+    /**
+     * The cards the machine says this network belongs to.
+     *
+     * The platform has this from Android 15, but it fills it in only for the
+     * apps that are allowed to see it, and it says so by saying nothing.
+     */
+    val subscriptionIds: List<Int>,
+    /** The app that owns this network, when the network belongs to one. */
+    val ownerUid: Int?,
     /** The card this network belongs to, when the probe could tell. */
     val subscriptionId: Int?,
     val cardName: String?,
@@ -34,6 +52,16 @@ data class SimRow(
     val mcc: Int?,
     val mnc: Int?,
     val dataNetwork: Network?,
+    /**
+     * Whether this app may tie a socket to this card's network.
+     *
+     * The network of the card that carries the data of the machine is ours
+     * to use. The network of the other card is not: the machine keeps it
+     * for the apps that are allowed to use that card, and a socket tied to
+     * it is refused. Null means the machine has no network for this card
+     * right now, so there is nothing to say.
+     */
+    val dataNetworkUsable: Boolean?,
     /** The networks the person put on this card by hand. */
     val linkedNetworkIds: List<Long>,
     val mappingSource: String

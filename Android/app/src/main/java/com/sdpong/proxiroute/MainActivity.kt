@@ -386,7 +386,7 @@ private fun ProbeScreen() {
         SectionCard("网关") {
             GatewaySection(
                 form = gatewayForm,
-                networks = networks,
+                cards = sims,
                 running = gatewayRunning,
                 onStart = {
                     GatewaySettings.setConfig(gatewayForm.config())

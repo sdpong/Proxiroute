@@ -3,13 +3,20 @@ package com.sdpong.proxiroute.probe
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
+import com.sdpong.proxiroute.core.CardNetworks
+import com.sdpong.proxiroute.core.GatewaySettings
 import com.sdpong.proxiroute.core.GatewayTunnelService
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
+import java.util.concurrent.TimeUnit
 import java.net.Socket
 
 /**
@@ -43,12 +50,15 @@ class ProbeCommandReceiver : BroadcastReceiver() {
 
         when (action) {
             ACTION_RUN_EGRESS -> runEgress(context)
+            ACTION_RUN_CARD_EGRESS -> runCardEgress(context)
+            ACTION_RUN_REQUEST_TEST -> runRequestTest(context)
             ACTION_RUN_TUNNEL -> runTunnel(context, target)
             ACTION_STOP_TUNNEL -> stopTunnel(context)
             ACTION_SELF_TEST -> SelfTest.run(target)
             ACTION_DUMP -> dump(context)
             ACTION_EXPORT -> export(context)
             ACTION_GATEWAY -> startGateway(context)
+            ACTION_SET_CARD -> setCard(context, intent)
             ACTION_GATEWAY_STOP -> stopGateway(context)
             ACTION_CONNECT -> connectOut(intent)
             else -> ProbeRepository.note("不认识的命令：$action")
@@ -58,6 +68,10 @@ class ProbeCommandReceiver : BroadcastReceiver() {
     /** The networks of the machine and the exit each of them has. */
     private fun runEgress(context: Context) {
         val pending = goAsync()
+        // The work takes longer than a broadcast is allowed to take, so it
+        // runs on its own. What it finds has to be written down as it goes:
+        // a receiver whose process is gone when the work is done says nothing.
+        ProbeLog.i("命令：测出口")
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val inventory = NetworkInventory(context)
@@ -74,13 +88,119 @@ class ProbeCommandReceiver : BroadcastReceiver() {
                     ProbeLog.i(
                         "网络${row.id} 传输=${row.transports.joinToString("/")} " +
                             "接口=${row.interfaceName ?: "?"} 地址=${row.addresses.joinToString(",")} " +
-                            "卡=${row.subscriptionId ?: "未识别"} (${row.mappingSource}) → " +
+                            "卡=${row.subscriptionId ?: "未识别"} (${row.mappingSource}) " +
+                            "平台说的卡=${row.subscriptionIds.joinToString(",").ifEmpty { "没说" }} " +
+                            "可用=${if (row.isUnrestricted) "是" else "否（受限）"} → " +
                             "外部=${answer.egressAddress ?: "无"} 本地=${answer.localAddress ?: "无"}"
                     )
                 }
+                ProbeLog.i("命令：测出口 跑完")
                 ProbeRepository.note("出口探测跑完")
+            } catch (failure: Throwable) {
+                ProbeLog.i("命令：测出口 出错了：${failure.javaClass.simpleName} ${failure.message}")
+                ProbeRepository.note("出口探测出错：${failure.message}")
             } finally {
-                pending.finish()
+                runCatching { pending.finish() }
+            }
+        }
+    }
+
+    /**
+     * The exit of every card, asked for by the card it belongs to.
+     *
+     * This is the way the gateway asks for a card: the network of the second
+     * card cannot be tied to a socket as long as the app only looks at it, so
+     * the app asks for it by the card and holds it.
+     */
+    private fun runCardEgress(context: Context) {
+        val pending = goAsync()
+        ProbeLog.i("命令：测卡出口")
+        CoroutineScope(Dispatchers.IO).launch {
+            val cards = CardNetworks(context) { text -> ProbeLog.i(text) }
+            try {
+                val inventory = NetworkInventory(context)
+                val probe = EgressProbe()
+                inventory.sims().forEach { card ->
+                    val network = cards.await(card.subscriptionId)
+                    if (network == null) {
+                        ProbeLog.i(
+                            "卡${card.slotIndex + 1} 订阅${card.subscriptionId} " +
+                                "${card.carrierName ?: "?"}：这张卡的网还没起来"
+                        )
+                        return@forEach
+                    }
+                    val answer = probe.probe(network, "卡${card.slotIndex + 1} 订阅${card.subscriptionId}")
+                    ProbeLog.i(
+                        "卡${card.slotIndex + 1} 订阅${card.subscriptionId} " +
+                            "${card.carrierName ?: "?"} → " +
+                            "外部=${answer.egressAddress ?: "无"} 本地=${answer.localAddress ?: "无"} " +
+                            "(${answer.milliseconds}ms) ${answer.message}"
+                    )
+                }
+                ProbeLog.i("命令：测卡出口 跑完")
+            } catch (failure: Throwable) {
+                ProbeLog.i("命令：测卡出口 出错了：${failure.javaClass.simpleName} ${failure.message}")
+            } finally {
+                runCatching { cards.close() }
+                runCatching { pending.finish() }
+            }
+        }
+    }
+
+    /**
+     * What the machine is willing to hand out, request by request.
+     *
+     * The question is not academic: a request that names a card has to come
+     * back with that card's network, and one that does not may come back
+     * with the wrong card's network.
+     */
+    private fun runRequestTest(context: Context) {
+        val pending = goAsync()
+        ProbeLog.i("命令：试要网")
+        CoroutineScope(Dispatchers.IO).launch {
+            val manager = context.getSystemService(ConnectivityManager::class.java)
+            try {
+                val tests = listOf(
+                    "只要蜂窝" to NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR).build(),
+                    "蜂窝+互联网" to NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
+                    "蜂窝+订阅3" to NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .also { b -> runCatching { setSubscriptionIds?.invoke(b, setOf(3)) } }
+                        .build()
+                )
+                for ((name, request) in tests) {
+                    val got = java.util.concurrent.CountDownLatch(1)
+                    var seen: Network? = null
+                    val callback = object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            seen = network
+                            got.countDown()
+                        }
+
+                        override fun onUnavailable() {
+                            got.countDown()
+                        }
+                    }
+                    val asked = runCatching { manager.requestNetwork(request, callback) }
+                    if (asked.isFailure) {
+                        ProbeLog.i("要网「$name」被拒：${asked.exceptionOrNull()?.message}")
+                        continue
+                    }
+                    val arrived = got.await(20, TimeUnit.SECONDS)
+                    ProbeLog.i(
+                        "要网「$name」→ ${if (arrived && seen != null) "拿到了 ${NetworkId.of(seen!!)}" else "没有等到"}"
+                    )
+                    runCatching { manager.unregisterNetworkCallback(callback) }
+                }
+                ProbeLog.i("命令：试要网 跑完")
+            } catch (failure: Throwable) {
+                ProbeLog.i("命令：试要网 出错了：${failure.javaClass.simpleName} ${failure.message}")
+            } finally {
+                runCatching { pending.finish() }
             }
         }
     }
@@ -118,7 +238,9 @@ class ProbeCommandReceiver : BroadcastReceiver() {
             ProbeLog.i(
                 "网络${row.id} 传输=${row.transports.joinToString("/")} " +
                     "接口=${row.interfaceName ?: "?"} 地址=${row.addresses.joinToString(",")} " +
-                    "卡=${row.subscriptionId ?: "未识别"} (${row.mappingSource})"
+                    "卡=${row.subscriptionId ?: "未识别"} (${row.mappingSource}) " +
+                    "平台说的卡=${row.subscriptionIds.joinToString(",").ifEmpty { "没说" }} " +
+                    "可用=${if (row.isUnrestricted) "是" else "否（受限）"}"
             )
         }
     }
@@ -136,8 +258,10 @@ class ProbeCommandReceiver : BroadcastReceiver() {
                     ProbeRepository.flows.value
                 )
                 ProbeLog.i("报告已写入：${file.absolutePath}")
+            } catch (failure: Throwable) {
+                ProbeLog.i("写报告出错：${failure.javaClass.simpleName} ${failure.message}")
             } finally {
-                pending.finish()
+                runCatching { pending.finish() }
             }
         }
     }
@@ -176,6 +300,15 @@ class ProbeCommandReceiver : BroadcastReceiver() {
         }.start()
     }
 
+    /** Say which card each way out leaves by. */
+    private fun setCard(context: Context, intent: Intent) {
+        val direct = intent.getStringExtra(EXTRA_CARD)?.toIntOrNull()
+        val proxy = intent.getStringExtra(EXTRA_PROXY_CARD)?.toIntOrNull()
+        val config = GatewaySettings.config.value
+        GatewaySettings.setConfig(config.copy(directCard = direct, proxyCard = proxy))
+        ProbeLog.i("命令：直连走卡 ${direct ?: "机器自己用的那张"}，代理走卡 ${proxy ?: "同直连"}")
+    }
+
     /** Open the gateway. */
     private fun startGateway(context: Context) {
         if (VpnService.prepare(context) != null) {
@@ -199,13 +332,25 @@ class ProbeCommandReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        /** The platform has a way of naming the card in a request from Android 15. */
+        private val setSubscriptionIds: java.lang.reflect.Method? by lazy {
+            runCatching {
+                NetworkRequest.Builder::class.java.getMethod("setSubscriptionIds", Set::class.java)
+            }.getOrNull()
+        }
+
         const val ACTION_RUN_EGRESS = "com.sdpong.proxiroute.probe.RUN_EGRESS"
+        const val ACTION_RUN_CARD_EGRESS = "com.sdpong.proxiroute.probe.RUN_CARD_EGRESS"
+        const val ACTION_RUN_REQUEST_TEST = "com.sdpong.proxiroute.probe.RUN_REQUEST_TEST"
         const val ACTION_RUN_TUNNEL = "com.sdpong.proxiroute.probe.RUN_TUNNEL"
         const val ACTION_STOP_TUNNEL = "com.sdpong.proxiroute.probe.STOP_TUNNEL"
         const val ACTION_SELF_TEST = "com.sdpong.proxiroute.probe.SELF_TEST"
         const val ACTION_DUMP = "com.sdpong.proxiroute.probe.DUMP"
         const val ACTION_EXPORT = "com.sdpong.proxiroute.probe.EXPORT"
         const val ACTION_GATEWAY = "com.sdpong.proxiroute.probe.GATEWAY"
+        const val ACTION_SET_CARD = "com.sdpong.proxiroute.probe.SET_CARD"
+        const val EXTRA_CARD = "card"
+        const val EXTRA_PROXY_CARD = "proxyCard"
         const val ACTION_GATEWAY_STOP = "com.sdpong.proxiroute.probe.GATEWAY_STOP"
         const val ACTION_CONNECT = "com.sdpong.proxiroute.probe.CONNECT"
         const val EXTRA_HOST = "host"
