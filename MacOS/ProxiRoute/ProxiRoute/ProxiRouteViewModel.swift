@@ -597,6 +597,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             d.set(data, forKey: profileDNSPolicyKey(activeProfile))
         }
         sendDNSPolicyToExtension()
+        // The dns of this app answers the queries of the terminals of the
+        // network: the policy that is in force now is the one it goes by.
+        gateway.updateDNSPolicy(policy)
         addLog("INFO", L10n.f("DNS settings saved: %@", policy.summary))
     }
 
@@ -726,8 +729,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // helper is not there, or if it refused, the reason is in words.
     func startGateway() {
         gateway.logHandler = { [weak self] message, level in
+            // The unified log already has the line: the gateway writes it
+            // there at once, so that it is there even when the window is
+            // busy. Here it only goes to the window.
             self?.addLog(level, message)
-            AppLog.write(message, level: level)
         }
         // the rules and the proxies of the app are what the traffic of the
         // network goes by
@@ -739,6 +744,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
         gateway.chains = localProxyChains()
         gateway.routeOptions = GatewayRouting.Options(routeSettings)
+        // The dns of this app answers the queries of the terminals of the
+        // network when the policy says the names are resolved from somewhere
+        // else. The policy of the window goes with it.
+        gateway.dnsPolicy = dnsPolicy
         gateway.apply()
         // The traffic of the terminals of the network is shown in the tables
         // of the window, and the gateway is the one that has it.
@@ -3455,6 +3464,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     // The same, for a line that came out of the unified log.
     private func makeActivityLog(_ line: ExtensionLogReader.Line) -> ActivityLog? {
+        // the state of the dns proxy is not an event. it is written every few
+        // seconds, and it has its own place: the dns settings window
         // the state of the dns proxy is not an event. it is written every few
         // seconds, and it has its own place: the dns settings window
         guard !line.text.hasPrefix("DNSStatus ") else { return nil }

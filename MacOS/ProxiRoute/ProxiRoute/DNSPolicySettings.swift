@@ -103,6 +103,35 @@ struct DNSPolicySettings: Equatable {
         return settings
     }
 
+    // Whether this name is on the exclusion list.
+    //
+    // The list is about names, and a name that is on it must never become a
+    // proxy destination: it is answered by the resolver of the network, and it
+    // is not remembered as the name of an address.
+    //
+    // The extension has the same list and the same rules for it. The two
+    // copies are kept apart on purpose: the policy of the extension is
+    // carried over the wire, and this one is the one the window edits.
+    func isExcluded(_ domain: String) -> Bool {
+        let name = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !name.isEmpty else { return false }
+        return excludedDomains.contains { DNSPolicySettings.matches(pattern: $0, name: name) }
+    }
+
+    // matches one exclusion pattern against a name. both are lower case.
+    static func matches(pattern: String, name: String) -> Bool {
+        let pattern = pattern.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !pattern.isEmpty else { return false }
+        if pattern == "*" { return true }
+        if pattern.hasPrefix("*.") {
+            // "*.example.com" matches every name below example.com, not example.com itself
+            let suffix = String(pattern.dropFirst(2))
+            guard !suffix.isEmpty else { return false }
+            return name.hasSuffix("." + suffix)
+        }
+        return pattern == name
+    }
+
     // the lines the user typed, one per line, cleaned up
     static func parseList(_ text: String) -> [String] {
         return text

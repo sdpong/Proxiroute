@@ -1,0 +1,215 @@
+import Foundation
+
+// The dns of this app, for the terminals of the network.
+//
+// A terminal of the network asks a resolver for a name, and the answer it gets
+// decides where its traffic goes. The answer of the resolver of the network is
+// an answer that was made for someone else: a name that the network blocks
+// comes back with an address that is of no use anywhere, and the traffic of
+// the terminal goes nowhere. The rules of the app cannot help with that, for
+// the name is not in the answer.
+//
+// So the query of a terminal is not handed to the resolver of the network. It
+// is asked of the resolvers that the policy names, and they are reached
+// through the proxy: the network of the machine never sees the name, and the
+// answer is one that the traffic of the terminal can be routed by. The name is
+// remembered with the addresses it stood for, so that the traffic that follows
+// is matched against the name and not only against the address.
+//
+// This is the same thing the extension does for the names of this machine,
+// and it is done here for the names of the terminals: the policy is the
+// policy, the resolvers are the resolvers, and they are reached through the
+// same servers.
+//
+// When the policy does not ask for it, or when nothing answers, the query goes
+// to the resolver the terminal asked, the way it went before. A network that
+// has no dns of ours still has a dns.
+enum GatewayDNSChannel {
+
+    // The name the window shows for the traffic that went this way.
+    //
+    // It is not a proxy of the app and it is not a direct connection: the
+    // answer came from the dns of this app.
+    static let label = "DNS"
+
+    // How long the answer of one resolver is waited for.
+    //
+    // The resolvers of the policy are asked one after the other, and not all
+    // at once: two questions on one socket of a proxy are two questions that
+    // the proxy does not answer (the extension found this out the hard way,
+    // and the comment in its relay says so). The wait is therefore the time
+    // one resolver is given, and the next one is asked when it is over.
+    //
+    // The number is measured: a resolver that answers through a local proxy
+    // answers in about 440 milliseconds. The wait is well above that, so that
+    // the next resolver is not asked while the first one is still answering.
+    static let resolverWait: TimeInterval = 0.7
+
+    // How long the way out of the channel may take to open.
+    //
+    // The handshake of a proxy somewhere else can take a moment, and a
+    // terminal waits for its answer.
+    static let openWait: TimeInterval = 3
+
+    // The policy and the servers, as the window has them.
+    private static let lock = NSLock()
+    private static var policy = DNSPolicySettings()
+    private static var relays: [ProxyEndpoint] = []
+
+    /// Takes the policy of the window and the servers that can carry a datagram.
+    ///
+    /// The policy says where a name is resolved, and the servers are the ones
+    /// that carry the question there: an http proxy has no way of carrying a
+    /// datagram, so it is of no use for a question that goes out as one.
+    static func apply(policy: DNSPolicySettings?, proxies: [ProxyEndpoint]) {
+        lock.lock()
+        GatewayDNSChannel.policy = policy ?? DNSPolicySettings()
+        GatewayDNSChannel.relays = proxies.filter { $0.type.lowercased() == "socks5" }
+        let mode = GatewayDNSChannel.policy.mode.rawValue
+        let resolvers = GatewayDNSChannel.resolvers(of: GatewayDNSChannel.policy)
+        let relays = GatewayDNSChannel.relays
+        lock.unlock()
+        GatewayDNSChannel.say("The dns of this app: resolution \(mode), \(resolvers.count) resolver(s), \(relays.count) server(s) that can carry a datagram")
+    }
+
+    // What the log says.
+    //
+    // A person who watches a phone and wonders why its names are answered by
+    // the network has to see which way the question went.
+    static var logHandler: ((String, String) -> Void)?
+
+    private static let sayLock = NSLock()
+    private static var said = 0
+    private static let sayLimit = 50
+
+    static func say(_ message: String, _ level: String = "INFO") {
+        sayLock.lock()
+        let count = said
+        said += 1
+        sayLock.unlock()
+        guard count < GatewayDNSChannel.sayLimit else { return }
+        GatewayDNSChannel.logHandler?(message, level)
+    }
+
+    /// Whether the channel answers a name.
+    ///
+    /// A name is answered by the channel when the policy says that the names
+    /// are resolved from somewhere else, and when the name is not one of the
+    /// names that must never leave the network.
+    static func answers(name: String?) -> Bool {
+        lock.lock()
+        let policy = GatewayDNSChannel.policy
+        let relays = GatewayDNSChannel.relays
+        lock.unlock()
+
+        // The remote mode is the one that says the proxy server resolves the
+        // names. The other two say that a resolver of this machine answers,
+        // and the query goes the way it went before.
+        guard policy.mode == .remote else {
+            GatewayDNSChannel.say("The dns of this app does not answer: the policy resolves names \(policy.mode.rawValue)", "INFO")
+            return false
+        }
+        // An excluded name is answered by the resolver of the network: it must
+        // never become a proxy destination, and the names of the local network
+        // are only known there.
+        if let name, !name.isEmpty, policy.isExcluded(name) {
+            GatewayDNSChannel.say("The dns of this app does not answer \(name): the name is on the exclusion list", "INFO")
+            return false
+        }
+        guard !GatewayDNSChannel.resolvers(of: policy).isEmpty else {
+            GatewayDNSChannel.say("The dns of this app does not answer: the policy names no resolver", "INFO")
+            return false
+        }
+        // There is no way out without a server that can carry the question.
+        guard !relays.isEmpty else {
+            GatewayDNSChannel.say("The dns of this app does not answer: there is no server that can carry a datagram", "INFO")
+            return false
+        }
+        return true
+    }
+
+    /// The resolvers that are asked, as a host and a port.
+    ///
+    /// They are the ones of the policy. A list that was emptied by hand is not
+    /// a list of no resolvers: that would mean that no name can be resolved
+    /// from somewhere else at all, and the ones of the app are used instead.
+    static func resolvers(of policy: DNSPolicySettings) -> [(host: String, port: Int)] {
+        let list = policy.remoteResolvers.isEmpty
+            ? DNSPolicySettings.defaultRemoteResolvers
+            : policy.remoteResolvers
+        return list.compactMap { raw -> (host: String, port: Int)? in
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            // an ipv6 literal has colons of its own, so only split on the last one
+            if let colon = trimmed.lastIndex(of: ":"), trimmed.filter({ $0 == ":" }).count == 1 {
+                let host = String(trimmed[trimmed.startIndex..<colon])
+                guard let port = Int(trimmed[trimmed.index(after: colon)...]), port > 0 else { return nil }
+                return (host, port)
+            }
+            return (trimmed, 53)
+        }
+    }
+
+    // The way out of the channel.
+    //
+    // The association of the proxy carries the question, and every resolver
+    // has a header of its own: the question goes to the resolvers one after
+    // the other, and the answer that comes first is the answer.
+    //
+    // The headers are all here, and the flow asks one of them at a time.
+    struct Way {
+        let association: LocalProxyDialer.UDPAssociation
+        let headers: [Data]
+    }
+
+    /// Opens the way out of the channel.
+    ///
+    /// Nothing when there is no server that can carry the question, or when no
+    /// server answers the greeting. The caller then goes the way it went
+    /// before.
+    static func open() -> Way? {
+        lock.lock()
+        let policy = GatewayDNSChannel.policy
+        let relays = GatewayDNSChannel.relays
+        lock.unlock()
+
+        let resolvers = GatewayDNSChannel.resolvers(of: policy)
+        guard !resolvers.isEmpty else {
+            GatewayDNSChannel.say("The dns of this app cannot answer: the policy names no resolver", "WARN")
+            return nil
+        }
+        GatewayDNSChannel.say("The dns of this app opens its way out through \(relays.count) server(s)")
+
+        for endpoint in GatewayDNSChannel.order(relays) {
+            guard let association = LocalProxyDialer.udpAssociate(endpoint: endpoint,
+                                                                    timeout: GatewayDNSChannel.openWait) else {
+                GatewayDNSChannel.say("The dns of this app cannot answer: \(endpoint.label) did not give a udp relay", "WARN")
+                continue
+            }
+            let headers = resolvers.map { LocalProxyDialer.udpHeader(host: $0.host, port: $0.port) }
+            GatewayDNSChannel.say("The dns of this app answers through \(endpoint.label): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
+            return Way(association: association, headers: headers)
+        }
+        return nil
+    }
+
+    // The order the servers are asked in.
+    //
+    // The servers that are on this machine come first: they open at once,
+    // while a server somewhere else takes a timeout to say that it is not
+    // there, and a timeout is paid by every question.
+    static func order(_ relays: [ProxyEndpoint]) -> [ProxyEndpoint] {
+        return relays.sorted { lhs, rhs in
+            let left = GatewayDNSChannel.isOnThisMachine(lhs.host)
+            let right = GatewayDNSChannel.isOnThisMachine(rhs.host)
+            if left != right { return left && !right }
+            return lhs.label < rhs.label
+        }
+    }
+
+    // Whether a server is on this machine.
+    static func isOnThisMachine(_ host: String) -> Bool {
+        let name = host.lowercased()
+        return name == "127.0.0.1" || name == "localhost" || name == "::1" || name == "0.0.0.0"
+    }
+}

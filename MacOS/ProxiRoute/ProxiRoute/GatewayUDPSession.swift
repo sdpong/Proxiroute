@@ -36,11 +36,42 @@ final class GatewayUDPSession {
     private var controlSocket: Int32 = -1
     // where the datagrams have to go, when they go through a proxy
     private var relayAddress = sockaddr_in()
-    // the header that says which destination a datagram of the association is
+    // the headers that say which destination a datagram of the association is
     // for
-    private var header = Data()
-    // whether the datagrams carry that header
+    //
+    // There is one of them for a flow that goes through a proxy to a place.
+    // The flow that asks a name has one for every resolver: the question goes
+    // to them one after the other, and the answer that comes first is the
+    // answer.
+    //
+    // One at a time, and not all at once: two questions on one socket of a
+    // proxy are two questions the proxy does not answer. The extension found
+    // this out and wrote it down, and the same thing happens here.
+    private var headers: [Data] = []
+    // which of the headers is being used now
+    private var headerIndex: Int = 0
+    // whether the datagrams carry a header
     private var carriesHeader = false
+    // Whether the flow is answered by the dns of this app.
+    //
+    // A question that is asked of several resolvers gets several answers, and
+    // the terminal asked one question: the answers that come after the first
+    // one are thrown away.
+    private var oneAnswerOnly = false
+    // whether an answer is still waited for
+    private var awaitingAnswer = false
+    // When the resolver that is asked now has said nothing.
+    //
+    // The question goes to the resolvers of the policy, and they are reached
+    // through the proxy. When the resolver that is asked now has not answered
+    // in time, the next one is asked; when there is no next one, the question
+    // goes to the resolver the terminal asked, the way it went before.
+    private var channelDeadline: Date?
+    // the question that went to the channel, so that it can go again
+    private var channelQuestion: Data?
+    // where the question goes when the channel gives up
+    private var directHost: String = ""
+    private var directPort: Int = 0
 
     // The datagrams that are waiting to go out.
     private var pending: [Data] = []
@@ -73,7 +104,11 @@ final class GatewayUDPSession {
     //
     // It is asked on the thread of the flow, so that the thread that takes
     // the datagrams in is never held up by a handshake that takes a moment.
-    let planner: (String, Int) -> Plan?
+    //
+    // The question that is waiting is given with it: a query for a name says
+    // which name it is for, and that is what decides whether the dns of this
+    // app answers it.
+    let planner: (String, Int, Data?) -> Plan?
 
     // What is said when the flow is over.
     //
@@ -95,6 +130,14 @@ final class GatewayUDPSession {
         // the flow of the window this datagram flow belongs to. The bytes of
         // the flow are counted under the address of the terminal it came from.
         let flow: UInt64?
+        // Whether the query is answered by the dns of this app.
+        //
+        // A query for a name is, when the policy says the names are resolved
+        // from somewhere else: the resolver of the network answers with an
+        // answer that was made for someone else, and the traffic of the
+        // terminal goes nowhere. The dns of this app asks the resolvers of the
+        // policy and gives an answer that the traffic can be routed by.
+        let answersWithDNS: Bool
     }
 
     // The bytes of the flow, as they go by.
@@ -124,7 +167,7 @@ final class GatewayUDPSession {
 
     // MARK: - the making
 
-    init(clientAddress: sockaddr_in, listenFD: Int32, planner: @escaping (String, Int) -> Plan?) {
+    init(clientAddress: sockaddr_in, listenFD: Int32, planner: @escaping (String, Int, Data?) -> Plan?) {
         self.clientAddress = clientAddress
         self.key = GatewayUDPSession.key(for: clientAddress)
         self.listenFD = listenFD
@@ -253,12 +296,30 @@ final class GatewayUDPSession {
             if upstreamSocket >= 0 {
                 fds.append(pollfd(fd: upstreamSocket, events: Int16(POLLIN), revents: 0))
             }
-            let ready = poll(&fds, nfds_t(fds.count), 500)
+            // The wait of the resolver that is asked now is not a minute long,
+            // and the loop must not sit on it for half a second more than it
+            // has to: the next resolver is asked when the time of this one is
+            // over, and the terminal waits for all of it.
+            var timeout: Int32 = 500
+            if let deadline = channelDeadline {
+                let left = deadline.timeIntervalSinceNow
+                if left < Double(timeout) / 1000 {
+                    timeout = Int32(max(left, 0.01) * 1000)
+                }
+            }
+            let ready = poll(&fds, nfds_t(fds.count), timeout)
             if ready < 0 {
                 if errno == EINTR { continue }
                 break
             }
             if ready == 0 {
+                // The resolver that was asked has said nothing: the next one
+                // is asked, and when there is no next one, the question goes
+                // to the resolver of the network.
+                if let deadline = channelDeadline, Date() >= deadline {
+                    askNextResolver()
+                    continue
+                }
                 // a flow of udp is over when it is quiet
                 if idleTime() > GatewayUDPSession.idleTimeout { break }
                 continue
@@ -293,10 +354,15 @@ final class GatewayUDPSession {
     private func open() -> Bool {
         let host = GatewayDataPlane.text(of: clientAddress)
         let port = Int(UInt16(bigEndian: clientAddress.sin_port))
-        guard let plan = planner(host, port) else { return false }
+        // the question that is waiting: a query for a name says which name it
+        // is for, and that is what the dns of this app decides on
+        let question = pending.first
+        guard let plan = planner(host, port, question) else { return false }
 
         isDNS = GatewayDNS.isDNS(port: plan.target.port)
         flowID = plan.flow
+        directHost = plan.target.directHost
+        directPort = plan.target.port
 
         switch plan.upstream {
         case .blocked:
@@ -304,6 +370,33 @@ final class GatewayUDPSession {
             // flow is not opened
             return false
         case .direct:
+            // A query for a name is answered by the dns of this app.
+            //
+            // The question goes to the resolvers of the policy, and they are
+            // reached through the proxy: the network of this machine never
+            // sees the name. The answer comes back as it is, the name is
+            // remembered with the addresses it stood for, and the traffic that
+            // follows is matched against the name.
+            //
+            // When the proxy is not there, or does not answer, the question
+            // goes to the resolver the terminal asked: a network without our
+            // dns still has a dns.
+            if plan.answersWithDNS {
+                GatewayDNSChannel.say("A query of a terminal goes to the dns of this app")
+            }
+            if plan.answersWithDNS, let way = GatewayDNSChannel.open() {
+                upstreamSocket = way.association.socket
+                controlSocket = way.association.control
+                relayAddress = GatewayUDPSession.address(host: way.association.host, port: way.association.port)
+                carriesHeader = true
+                headers = way.headers
+                headerIndex = 0
+                oneAnswerOnly = true
+                awaitingAnswer = true
+                channelDeadline = Date().addingTimeInterval(GatewayDNSChannel.resolverWait)
+                channelQuestion = question
+                return true
+            }
             guard let socket = LocalProxySocket.connectUDP(host: plan.target.directHost,
                                                            port: plan.target.port) else {
                 return false
@@ -317,7 +410,7 @@ final class GatewayUDPSession {
             upstreamSocket = association.socket
             controlSocket = association.control
             relayAddress = GatewayUDPSession.address(host: association.host, port: association.port)
-            header = LocalProxyDialer.udpHeader(host: plan.target.proxyHost, port: plan.target.port)
+            headers = [LocalProxyDialer.udpHeader(host: plan.target.proxyHost, port: plan.target.port)]
             carriesHeader = true
             return true
         case .chain:
@@ -331,6 +424,41 @@ final class GatewayUDPSession {
             return true
         }
     }
+
+    // The channel gave up.
+    //
+    // None of the resolvers answered in time, so the question goes to the
+    // resolver the terminal asked, the way it went before. The question is
+    // sent again, because the answer that is waited for is the answer of the
+    // resolver of the network now.
+    private func giveUpChannel() {
+        guard channelDeadline != nil else { return }
+        channelDeadline = nil
+        channelQuestion = nil
+        oneAnswerOnly = false
+        headers = []
+        headerIndex = 0
+        carriesHeader = false
+        GatewayDNSChannel.say("The dns of this app did not answer in time: the question goes to the resolver of the network", "WARN")
+        if upstreamSocket >= 0 {
+            Darwin.close(upstreamSocket)
+            upstreamSocket = -1
+        }
+        if controlSocket >= 0 {
+            Darwin.close(controlSocket)
+            controlSocket = -1
+        }
+        guard !directHost.isEmpty else { return }
+        guard let socket = LocalProxySocket.connectUDP(host: directHost, port: directPort) else { return }
+        upstreamSocket = socket
+        // the question goes out again, to the resolver of the network
+        if let question = lastQuestion {
+            sendUpstream(question)
+        }
+    }
+
+    // the last question that went out, so that it can go again
+    private var lastQuestion: Data?
 
     // The datagrams that are waiting go out.
     private func sendPending() {
@@ -353,8 +481,17 @@ final class GatewayUDPSession {
     private func sendUpstream(_ payload: Data) {
         guard upstreamSocket >= 0 else { return }
         counter?(flowID, Int64(payload.count), 0)
+        lastQuestion = payload
         if carriesHeader {
-            var datagram = header
+            // The datagram goes out with the header of the destination that is
+            // being asked now.
+            //
+            // The flow that asks a name has a header for every resolver of the
+            // policy, and it uses one of them at a time: a proxy that gets two
+            // questions at once on one socket does not answer either of them.
+            let index = min(headerIndex, max(headers.count - 1, 0))
+            guard headers.indices.contains(index) else { return }
+            var datagram = headers[index]
             datagram.append(payload)
             var to = relayAddress
             datagram.withUnsafeBytes { raw in
@@ -366,11 +503,40 @@ final class GatewayUDPSession {
                     }
                 }
             }
+            // A question of the terminal is asked of the resolvers of the
+            // policy, and it is waited for: when the resolver that is asked
+            // now says nothing in time, the next one is asked, and when there
+            // is no next one, the question goes to the resolver the terminal
+            // asked.
+            if oneAnswerOnly {
+                awaitingAnswer = true
+                channelDeadline = Date().addingTimeInterval(GatewayDNSChannel.resolverWait)
+            }
         } else {
             payload.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 _ = Darwin.send(upstreamSocket, base, raw.count, 0)
             }
+        }
+    }
+
+    // The resolver that is asked now has said nothing.
+    //
+    // The next resolver of the policy is asked, and the question goes out
+    // again. When there is no next resolver, the channel gives up: the
+    // question goes to the resolver the terminal asked, the way it went
+    // before.
+    private func askNextResolver() {
+        guard channelDeadline != nil else { return }
+        guard headerIndex + 1 < headers.count else {
+            giveUpChannel()
+            return
+        }
+        headerIndex += 1
+        GatewayDNSChannel.say("The dns of this app asks the next resolver", "INFO")
+        // the question goes out again, to the resolver that is asked now
+        if let question = lastQuestion {
+            sendUpstream(question)
         }
     }
 
@@ -392,6 +558,16 @@ final class GatewayUDPSession {
                 return
             }
             payload = bare
+        }
+        // A question that was asked of several resolvers gets several answers,
+        // and the terminal asked one question: the answers that come after the
+        // first one are thrown away.
+        if oneAnswerOnly {
+            guard awaitingAnswer else { return }
+            awaitingAnswer = false
+            // The channel answered: there is nothing to fall back to, and the
+            // question is not asked again.
+            channelDeadline = nil
         }
         // The answer of a resolver is where the name and the address are said
         // together. The gateway mode remembers it, and the rules that name a

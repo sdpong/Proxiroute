@@ -161,12 +161,12 @@ final class GatewayDataPlane {
 
     // A connection opens a flow, and the flow is closed when it is over.
     private func openFlow(client: String, target: FlowTarget, upstream: RuleUpstream,
-                          transport: FlowProtocol = .tcp) -> UInt64 {
+                          transport: FlowProtocol = .tcp, label: String? = nil) -> UInt64 {
         let now = Date()
         trafficLock.lock()
         flowCounter += 1
         let id = flowCounter
-        let name = upstream.proxyName
+        let name = label ?? upstream.proxyName
         liveFlows[id] = GatewayFlow(id: id, client: client,
                                     protocolName: transport.rawValue,
                                     destination: target.proxyHost,
@@ -555,10 +555,11 @@ final class GatewayDataPlane {
         stateLock.unlock()
         guard fd >= 0 else { return nil }
 
-        let made = GatewayUDPSession(clientAddress: client, listenFD: fd) { [weak self] host, clientPort in
+        let made = GatewayUDPSession(clientAddress: client, listenFD: fd) { [weak self] host, clientPort, question in
             guard let self else { return nil }
             return self.planForDatagram(clientAddress: host, clientPort: clientPort,
-                                        redirectAddress: address, redirectPort: port)
+                                        redirectAddress: address, redirectPort: port,
+                                        question: question)
         }
         // the bytes of the flow go into the count of the terminal it came from
         made.counter = { [weak self] flow, up, down in
@@ -612,7 +613,8 @@ final class GatewayDataPlane {
     // The kernel is asked where the datagram was going before the filter
     // redirected it, and the rules of the app say where it goes now.
     private func planForDatagram(clientAddress: String, clientPort: Int,
-                                  redirectAddress: String, redirectPort: Int) -> GatewayUDPSession.Plan? {
+                                  redirectAddress: String, redirectPort: Int,
+                                  question: Data?) -> GatewayUDPSession.Plan? {
         let answer = askWhereItWasGoing(peer: (clientAddress, clientPort),
                                         local: (redirectAddress, redirectPort),
                                         transport: "UDP")
@@ -638,6 +640,17 @@ final class GatewayDataPlane {
         if let note = plan.note {
             log(note, level: "WARN")
         }
+        // A query for a name is answered by the dns of this app, when the
+        // policy says the names are resolved from somewhere else. The window
+        // says so, so that a person who wonders why the query of a terminal
+        // does not go to the resolver of the network can see where the answer
+        // came from.
+        let askedName = question.flatMap { DNSParser.questionName($0) }
+        let answersWithDNS = GatewayDNS.isDNS(port: originalPort)
+            && GatewayDNSChannel.answers(name: askedName)
+        log("A query of \(clientAddress) for \(askedName ?? "a name that is not in the question") on port \(originalPort): "
+            + (answersWithDNS ? "the dns of this app answers it" : "the question goes to the resolver of the network"),
+            level: "INFO")
         // A datagram flow that is blocked opens no flow: the window shows the
         // traffic that is carried, and a blocked flow carries nothing.
         var flow: UInt64? = nil
@@ -645,10 +658,12 @@ final class GatewayDataPlane {
             flow = nil
         } else {
             flow = openFlow(client: clientAddress, target: plan.target, upstream: plan.upstream,
-                            transport: .udp)
+                            transport: .udp,
+                            label: answersWithDNS ? GatewayDNSChannel.label : nil)
         }
         return GatewayUDPSession.Plan(target: plan.target, upstream: plan.upstream,
-                                      note: plan.note, flow: flow)
+                                      note: plan.note, flow: flow,
+                                      answersWithDNS: answersWithDNS)
     }
 
     // Where a query for a name really goes.

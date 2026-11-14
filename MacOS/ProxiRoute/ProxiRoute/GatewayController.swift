@@ -94,6 +94,14 @@ final class GatewayController: ObservableObject {
     var proxies: [ProxyEndpoint] = []
     var chains: [String: [String]] = [:]
 
+    // The dns policy of the window.
+    //
+    // The dns of this app answers the queries of the terminals of the network
+    // when the policy says the names are resolved from somewhere else. The
+    // policy is the one the window edits, and it is the same one the extension
+    // applies to the names of this machine.
+    var dnsPolicy: DNSPolicySettings = DNSPolicySettings()
+
     // The switches above the rules.
     //
     // They are the settings of the app: the global mode, the proxy the
@@ -129,8 +137,17 @@ final class GatewayController: ObservableObject {
         // the main thread, or the window would be written to from two
         // threads at once.
         dataPlane.logHandler = { [weak self] message, level in
+            // The unified log gets the line at once, on the thread the line
+            // was written on.
+            //
+            // The window is drawn on the main thread, and that part waits for
+            // it. The log of the machine does not: a line that waits for the
+            // main thread is a line that is lost when the app is busy, and the
+            // log of the gateway is the only place where a person can see
+            // what the traffic of the network went through.
+            AppLog.write(message, level: level)
             Task { @MainActor in
-                self?.log(message, level: level)
+                self?.showInWindow(message, level: level)
             }
         }
         // The names that were learned from the dns of the clients are said in
@@ -138,6 +155,10 @@ final class GatewayController: ObservableObject {
         // traffic of a phone has to see whether the name of the place was
         // ever learned at all.
         GatewayDNS.logHandler = dataPlane.logHandler
+        // The dns of this app says which way the questions of the terminals
+        // went: a question that was answered by the network and a question
+        // that was answered by the app have to be told apart.
+        GatewayDNSChannel.logHandler = dataPlane.logHandler
     }
 
     // The gateway is asked to start.
@@ -149,11 +170,26 @@ final class GatewayController: ObservableObject {
         // the rules of the app are the rules the traffic of the network goes
         // by, and they may have changed since the last time
         dataPlane.update(rules: rules, proxies: proxies, chains: chains, options: routeOptions)
+        // The dns of this app answers the queries of the terminals of the
+        // network when the policy says so. The policy and the servers that
+        // carry the question go with it.
+        GatewayDNSChannel.apply(policy: dnsPolicy, proxies: proxies)
         if isEnabled {
             start()
         } else {
             stop()
         }
+    }
+
+    // The dns policy changed.
+    //
+    // The dns of this app answers the queries of the terminals of the network
+    // when the policy says the names are resolved from somewhere else, so the
+    // change is given to it at once: a person who changes the policy expects
+    // the next name to be answered the new way.
+    func updateDNSPolicy(_ policy: DNSPolicySettings) {
+        dnsPolicy = policy
+        GatewayDNSChannel.apply(policy: policy, proxies: proxies)
     }
 
     // Turns the gateway on.
@@ -575,7 +611,18 @@ final class GatewayController: ObservableObject {
         pollTimer = nil
     }
 
+    // The line goes to the unified log and to the window.
     private func log(_ message: String, level: String) {
+        AppLog.write(message, level: level)
+        showInWindow(message, level: level)
+    }
+
+    // The line goes to the window only.
+    //
+    // The lines of the traffic of the network are written to the unified log
+    // by the data plane itself, so that they are there even when the window
+    // is busy.
+    private func showInWindow(_ message: String, level: String) {
         logHandler?(message, level)
     }
 }
