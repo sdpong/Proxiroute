@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -181,6 +182,58 @@ class TcpFlowTest {
     }
 
     /**
+     * A socket that is already closed must not take the flow down with it.
+     *
+     * The flow opens a socket and two pumps read and write it. When the
+     * socket is closed while the pumps are starting, the pumps throw
+     * "Socket is closed" — and an exception that leaves a coroutine ends
+     * the process, which would take the whole gateway down with it, for the
+     * most ordinary thing that can happen to a connection.
+     *
+     * The scope here has an exception handler that remembers, so the failure
+     * is visible instead of killing the test run.
+     */
+    @Test
+    fun aSocketThatIsAlreadyClosedDoesNotBringTheFlowDown() {
+        val escaped = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val scope = CoroutineScope(
+            Dispatchers.IO + kotlinx.coroutines.SupervisorJob() +
+                kotlinx.coroutines.CoroutineExceptionHandler { _, failure -> escaped.set(failure) }
+        )
+        val captured = ByteArrayOutputStream()
+        val flow = TcpFlow(
+            writer = TunnelWriter(captured),
+            clientAddress = client,
+            clientPort = CLIENT_PORT,
+            remoteAddress = remote,
+            remotePort = 9,
+            exit = Exit.Direct,
+            choice = EgressChoice(),
+            opener = ClosedSocketOpener(),
+            scope = scope
+        )
+
+        try {
+            flow.onPacket(
+                packetFromClient(
+                    sequence = 4000L,
+                    acknowledgment = 0L,
+                    flags = PacketBuilder.FLAG_SYN,
+                    remotePort = 9
+                )
+            )
+            // 给两个泵一点时间去撞上那个已经关掉的 socket
+            Thread.sleep(500)
+            assertNull(
+                "一条流死了却把整个 App 带走了：${escaped.get()}",
+                escaped.get()
+            )
+        } finally {
+            flow.close()
+        }
+    }
+
+    /**
      * The options a real client sends in its handshake.
      */
     private fun clientOptions(): ByteArray {
@@ -271,6 +324,32 @@ class TcpFlowTest {
                 socket.close()
                 throw failure
             }
+        }
+
+        override suspend fun openDatagram(
+            choice: EgressChoice,
+            host: String,
+            port: Int
+        ): Pair<java.net.DatagramSocket, InetAddress> {
+            val socket = java.net.DatagramSocket()
+            socket.connect(InetSocketAddress(InetAddress.getByName(host), port))
+            return socket to InetAddress.getByName(host)
+        }
+    }
+
+    /**
+     * The opener that hands back a socket that is already closed.
+     */
+    private class ClosedSocketOpener : FlowOpener {
+        override suspend fun open(
+            exit: Exit,
+            remote: InetAddress,
+            remotePort: Int,
+            choice: EgressChoice
+        ): Socket {
+            val socket = Socket()
+            socket.close()
+            return socket
         }
 
         override suspend fun openDatagram(

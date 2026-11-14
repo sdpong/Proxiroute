@@ -173,9 +173,12 @@ class TcpFlow(
 
     /** The bytes that come from the destination, on their way to the client. */
     private suspend fun pumpFromServer(opened: Socket) {
-        val input = opened.getInputStream()
-        val buffer = ByteArray(BUFFER_SIZE)
         try {
+            // 取流的动作也在 try 里面：socket 已经关掉的时候，
+            // getInputStream() 自己就会抛错，而那条错如果没人接，
+            // 整个 App 就没了 —— 一条流的死法不该带走别的流。
+            val input = opened.getInputStream()
+            val buffer = ByteArray(BUFFER_SIZE)
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
@@ -186,20 +189,24 @@ class TcpFlow(
             }
         } catch (failure: IOException) {
             // the socket died; the client is told below
+        } catch (failure: Throwable) {
+            // 别的一种死法：一条流怎么死的都有，没有一种值得让机器上
+            // 别的流陪葬
         }
         if (state != State.CLOSED) {
             state = State.CLOSING
             serverFinished = true
             // the other end closed: the client is told so
-            sendToClient(PacketBuilder.FLAG_FIN or PacketBuilder.FLAG_ACK, ByteArray(0))
+            runCatching { sendToClient(PacketBuilder.FLAG_FIN or PacketBuilder.FLAG_ACK, ByteArray(0)) }
         }
         if (clientFinished && serverFinished) close()
     }
 
     /** The bytes that come from the client, on their way to the destination. */
     private suspend fun pumpToServer(opened: Socket) {
-        val output = opened.getOutputStream()
         try {
+            // 同上：取流的动作也在 try 里面
+            val output = opened.getOutputStream()
             for (payload in toServer) {
                 if (payload.isEmpty()) {
                     opened.shutdownOutput()
@@ -210,6 +217,8 @@ class TcpFlow(
             }
         } catch (failure: IOException) {
             // the socket died
+        } catch (failure: Throwable) {
+            // 别的一种死法
         }
     }
 
