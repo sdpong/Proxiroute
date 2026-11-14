@@ -39,18 +39,42 @@ final class Socks5UDPRelay {
     private let lock = NSLock()
 
     private var controlSocket: Int32 = -1
-    private var udpSocket: Int32 = -1
+    // The sockets that talk to the relay of the server.
+    //
+    // There is more than one on purpose. A question that is waited for must
+    // not hold up the question that comes after it: a name that no resolver
+    // answers keeps the wait busy for a second and more, and every other
+    // name that is asked in that time would wait for it - the page of a web
+    // site that asks for six names at once would then wait for the slowest
+    // of them.
+    //
+    // The sockets are used one at a time and are given back afterwards, so
+    // the number of them does not grow with the number of questions. The
+    // server keeps a connection of its own for every address a datagram
+    // comes from, so the number of them is kept down on purpose.
+    private var udpSockets: [Int32] = []
+    // how many sockets are kept ready for the next question
+    private static let maxIdleSockets = 4
+    // how many sockets may be in use at the same time
+    private static let maxSockets = 6
+    // how many sockets are in use at this moment
+    private var busySockets = 0
+    // Which relay the sockets belong to.
+    //
+    // A relay that is closed and opened again gets a new address of the
+    // server, and a socket of the old one is of no use then. The number
+    // tells the two apart.
+    private var generation = 0
+    // Whether the relay was closed.
+    //
+    // A socket that is in use when the relay is closed is closed when it is
+    // given back. A socket that is closed while it is in use could be used by
+    // something else by the time it is given back, and the question would go
+    // to the wrong place.
+    private var closed = false
     // the address the relay of the server listens on
     private var relayAddress = sockaddr_storage()
     private var relayLength: socklen_t = 0
-
-    // when the relay was opened.
-    //
-    // The owner keeps a relay for every server it uses, and a profile may
-    // hold a lot of servers. The oldest relay is the one that is dropped
-    // when there are too many of them, so this is the one that says which
-    // one is the oldest.
-    private(set) var openedAt: TimeInterval = 0
 
     init(endpoint: Socks5RelayEndpoint) {
         self.endpoint = endpoint
@@ -64,7 +88,10 @@ final class Socks5UDPRelay {
     var isOpen: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return controlSocket >= 0 && udpSocket >= 0
+        // The relay is open as long as the control connection is there. The
+        // socket of a datagram is opened when it is needed, so it is not
+        // part of the answer.
+        return controlSocket >= 0 && !closed
     }
 
     // Opens the relay: a control connection that asks the server for its udp
@@ -73,7 +100,7 @@ final class Socks5UDPRelay {
     func open(timeout: TimeInterval = 2) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if controlSocket >= 0 && udpSocket >= 0 { return true }
+        if controlSocket >= 0 && !closed { return true }
         closeLocked()
 
         guard let control = Socks5UDPRelay.openTCP(host: endpoint.host,
@@ -83,7 +110,6 @@ final class Socks5UDPRelay {
             return false
         }
         controlSocket = control.socket
-        openedAt = ProcessInfo.processInfo.systemUptime
         let peerHost = control.peerHost
 
         // the greeting: the methods this client is able to do
@@ -177,53 +203,79 @@ final class Socks5UDPRelay {
             return false
         }
 
-        guard let udp = Socks5UDPRelay.openUDP(to: boundHost, port: boundPort, timeout: timeout) else {
+        guard let target = Socks5UDPRelay.resolve(host: boundHost, port: boundPort),
+              let udp = Socks5UDPRelay.openUDP(address: target.address, length: target.length) else {
             ProviderDiagnostics.note("Socks5 relay: cannot open the socket of the relay at \(boundHost):\(boundPort)")
             closeLocked()
             return false
         }
         ProviderDiagnostics.note("Socks5 relay: \(endpoint.label) gave the relay at \(boundHost):\(boundPort)")
-        udpSocket = udp.socket
-        relayAddress = udp.address
-        relayLength = udp.length
+        relayAddress = target.address
+        relayLength = target.length
+        udpSockets = [udp]
+        generation += 1
+        closed = false
         return true
     }
 
-    // Asks one question and waits for the answer.
+    // Asks the resolver and waits for the answer.
     //
     // The answer is the datagram of the relay without its header. The id of
     // the dns message has to be the one of the question, or the client will
     // not take it for its own.
-    func exchange(query: Data, destination: String, port: UInt16, timeout: TimeInterval = 3) -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard udpSocket >= 0 else { return nil }
+    //
+    // The answer is nil when there was none. The second value says whether
+    // the question got out at all: a server that did not get it is not there,
+    // while a server that got it and had no answer is there and knows the
+    // name but does not want to say. The two are told apart, because only the
+    // first one is a reason to leave the server alone for a while.
+    func exchange(query: Data, destination: String, port: UInt16, timeout: TimeInterval = 3) -> (answer: Data?, reached: Bool) {
         // the address of the resolver has to be a number: the datagram carries
         // no name. a resolver that is written as a name is resolved here, which
         // is the one lookup that goes out to the network of this machine
-        guard let target = Socks5UDPRelay.resolve(host: destination, port: port) else { return nil }
-        guard let header = Socks5UDPRelay.udpHeader(destination: target.text, port: port) else { return nil }
+        guard let target = Socks5UDPRelay.resolve(host: destination, port: port) else { return (nil, false) }
+        guard let header = Socks5UDPRelay.udpHeader(destination: target.text, port: port) else { return (nil, false) }
+        // A socket of its own for this question, taken from the ones that are
+        // ready. The question is then asked without holding on to the relay,
+        // so that a name nobody answers does not hold up the names that come
+        // after it.
+        let taken = takeSocket(timeout: min(timeout, 0.3))
+        let fd: Int32
+        switch taken {
+        case .taken(let socket, let number):
+            fd = socket
+            defer { giveBack(socket, generation: number) }
+        case .busy:
+            // Every socket of the relay is at work. The server is not known to
+            // be gone, so it is not left alone for it.
+            return (nil, true)
+        case .none:
+            // The relay is closed: the server is not there.
+            return (nil, false)
+        }
 
         var packet = header
         packet.append(query)
         let sent = packet.withUnsafeBytes { raw -> Int in
             guard let base = raw.baseAddress else { return 0 }
-            return send(udpSocket, base, packet.count, 0)
+            return send(fd, base, packet.count, 0)
         }
         guard sent == packet.count else {
             ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out")
-            return nil
+            return (nil, false)
         }
-        ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out")
+        ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out",
+                                 atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
 
         let deadline = Socks5UDPRelay.deadline(in: timeout)
         var buffer = [UInt8](repeating: 0, count: 4096)
         while ProcessInfo.processInfo.systemUptime < deadline {
-            guard Socks5UDPRelay.waitForRead(udpSocket, deadline: deadline) else {
-                ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time")
-                return nil
+            guard Socks5UDPRelay.waitForRead(fd, deadline: deadline) else {
+                ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time",
+                                         atMostEvery: 30, key: "none:\(endpoint.label):\(destination)")
+                return (nil, true)
             }
-            let received = recv(udpSocket, &buffer, buffer.count, 0)
+            let received = recv(fd, &buffer, buffer.count, 0)
             if received > 0 {
                 let data = Data(buffer[0..<received])
                 guard let payload = Socks5UDPRelay.stripUDPHeader(data) else { continue }
@@ -232,13 +284,74 @@ final class Socks5UDPRelay {
                    payload[0] != query[0] || payload[1] != query[1] {
                     continue
                 }
-                return payload
+                return (payload, true)
             }
-            if received == 0 { return nil }
+            if received == 0 { return (nil, true) }
             if errno == EINTR { continue }
-            return nil
+            return (nil, true)
         }
-        return nil
+        return (nil, true)
+    }
+
+    // A socket to ask with, and the socket is given back when the question is
+    // over.
+    //
+    // A socket that is ready is used first. When there is none, a new one is
+    // opened - unless there are already as many at work as there may be, in
+    // which case the question waits a little for one of them to come back.
+    //
+    // The three answers are kept apart: a relay that is not there and a relay
+    // that is busy are told apart, because only the first one is a reason to
+    // leave the server alone for a while.
+    private enum SocketTake {
+        case taken(socket: Int32, generation: Int)
+        case busy
+        case none
+    }
+
+    private func takeSocket(timeout: TimeInterval) -> SocketTake {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            lock.lock()
+            if closed || controlSocket < 0 {
+                lock.unlock()
+                return .none
+            }
+            if let fd = udpSockets.popLast() {
+                busySockets += 1
+                let number = generation
+                lock.unlock()
+                return .taken(socket: fd, generation: number)
+            }
+            if busySockets < Socks5UDPRelay.maxSockets {
+                if let fd = Socks5UDPRelay.openUDP(address: relayAddress, length: relayLength) {
+                    busySockets += 1
+                    let number = generation
+                    lock.unlock()
+                    return .taken(socket: fd, generation: number)
+                }
+                lock.unlock()
+                return .none
+            }
+            lock.unlock()
+            // every socket is at work: wait for one of them
+            if Date() >= deadline { return .busy }
+            usleep(2000)
+        }
+    }
+
+    // The socket of a question that is over. It is kept for the next question
+    // when the relay is still open, it is the same relay, and there is room
+    // for it.
+    private func giveBack(_ fd: Int32, generation number: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        busySockets = max(0, busySockets - 1)
+        if closed || number != generation || udpSockets.count >= Socks5UDPRelay.maxIdleSockets {
+            Darwin.close(fd)
+        } else {
+            udpSockets.append(fd)
+        }
     }
 
     // Closes the relay.
@@ -249,16 +362,17 @@ final class Socks5UDPRelay {
     }
 
     private func closeLocked() {
-        if udpSocket >= 0 {
-            Darwin.close(udpSocket)
-            udpSocket = -1
-        }
+        closed = true
+        // The sockets that are in use are closed when they are given back: a
+        // socket that is closed while it is in use could be used by something
+        // else by the time it is given back.
+        for fd in udpSockets { Darwin.close(fd) }
+        udpSockets.removeAll()
         if controlSocket >= 0 {
             Darwin.close(controlSocket)
             controlSocket = -1
         }
         relayLength = 0
-        openedAt = 0
     }
 
     // MARK: - the datagram header
@@ -380,18 +494,22 @@ final class Socks5UDPRelay {
         return OpenSocket(socket: fd, address: address, length: length, peerHost: target.text)
     }
 
-    // Opens the socket that talks to the relay of the server.
-    private static func openUDP(to host: String, port: UInt16, timeout: TimeInterval) -> OpenSocket? {
-        guard let target = Socks5UDPRelay.resolve(host: host, port: port) else { return nil }
-        let fd = socket(Int32(target.address.ss_family), SOCK_DGRAM, 0)
+    // Opens a socket that talks to the relay of the server.
+    //
+    // The socket is connected to the address of the relay, so that a datagram
+    // goes to that one place and the answer comes back to this socket and to
+    // no other. Every question can have a socket of its own this way, which
+    // is what keeps one question from holding up the next.
+    private static func openUDP(address: sockaddr_storage, length: socklen_t) -> Int32? {
+        let fd = socket(Int32(address.ss_family), SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
 
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        // the wait for an answer is done with poll, so this is only a net
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        var address = target.address
-        let length = target.length
-        let result = withUnsafePointer(to: &address) { pointer -> Int32 in
+        var target = address
+        let result = withUnsafePointer(to: &target) { pointer -> Int32 in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { rebound in
                 connect(fd, rebound, length)
             }
@@ -400,7 +518,7 @@ final class Socks5UDPRelay {
             Darwin.close(fd)
             return nil
         }
-        return OpenSocket(socket: fd, address: address, length: length, peerHost: target.text)
+        return fd
     }
 
     // The address of a host, as a number.

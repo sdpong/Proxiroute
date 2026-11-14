@@ -26,21 +26,31 @@ enum RemoteDNS {
     private static var relays: [Socks5RelayEndpoint: Socks5UDPRelay] = [:]
     // the server that answered last
     private static var preferred: Socks5RelayEndpoint?
+    // the servers whose relay could be opened.
+    //
+    // They are there: they are just not answering right now. They are asked
+    // before the ones that were never reached, because a server that is not
+    // there costs a timeout every single time.
+    private static var reachable: Set<Socks5RelayEndpoint> = []
     // a server that did not answer is not asked again for a while, so that a
     // dead proxy does not add a timeout to every query
     private static var pausedUntil: [Socks5RelayEndpoint: TimeInterval] = [:]
     private static let pause: TimeInterval = 30
 
-    // how many servers are asked at the same time
-    private static let parallel = 6
+    // how many servers are asked at the same time.
+    //
+    // The list of a profile holds every proxy it ever knew, and most of them
+    // are not there. Three rounds of eight are enough for the list of this
+    // machine, and every round that brings nothing is followed by the next
+    // one - so the server that works is found even when it is the last of
+    // them.
+    private static let parallel = 8
     // how long a server has to open its relay
     private static let openWait: TimeInterval = 0.8
     // how long the answer of a resolver is waited for
     private static let answerWait: TimeInterval = 1.2
     // how often the same thing is said in the log
     private static let sayInterval: TimeInterval = 30
-    // how many relays are kept open at the same time
-    private static let maxRelays = 64
 
     // The queue the servers are asked on.
     private static let queue = DispatchQueue(label: "com.sdpong.proxiroute.dns.relay", qos: .utility, attributes: .concurrent)
@@ -73,6 +83,29 @@ enum RemoteDNS {
         }
     }
 
+    // What happened to one server that was asked.
+    //
+    // Whether the question got out is told apart from whether there was an
+    // answer. A server that got the question and had no answer for it is
+    // there: it simply does not know the name. Only a server that did not get
+    // the question at all is one that is not there.
+    private final class ServerOutcome {
+        private let lock = NSLock()
+        private var reached = false
+
+        func markReached() {
+            lock.lock()
+            reached = true
+            lock.unlock()
+        }
+
+        var didReach: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return reached
+        }
+    }
+
     // Asks the name again and returns the answer of the resolver that was
     // reached through the proxy. nil when there is no way to ask.
     static func answer(query: Data, name: String, policy: DNSPolicy) -> Data? {
@@ -84,36 +117,80 @@ enum RemoteDNS {
             return nil
         }
 
-        // the server that answered last is asked first
-        lock.lock()
-        let last = preferred
-        lock.unlock()
-        var ordered = endpoints
-        if let last {
-            ordered = [last] + endpoints.filter { $0 != last }
-        }
-        let batch = Array(ordered.prefix(RemoteDNS.parallel))
-        // The line is not written every time: the names that no resolver
-        // answers are asked again and again, and a line for every attempt
-        // fills the log with the same sentence.
-        ProviderDiagnostics.note("DNS remote: asking \(name) through \(batch.map { $0.label }.joined(separator: ", "))",
-                                 atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
-
+        let (known, unknown) = order(endpoints)
         let box = AnswerBox()
-        let group = DispatchGroup()
-        for endpoint in batch {
-            group.enter()
-            queue.async {
-                defer { group.leave() }
-                guard let answer = RemoteDNS.ask(query: query, through: endpoint, resolvers: resolvers) else { return }
-                box.setFirst(answer, from: endpoint)
-            }
-        }
-        // the answer is waited for with a limit: the program that asked must
-        // not wait for ever
         let deadline = Date().addingTimeInterval(RemoteDNS.openWait + RemoteDNS.answerWait + 0.5)
-        while group.wait(timeout: .now() + 0.05) == .timedOut, Date() < deadline {
+
+        // The servers that are known to be there are asked first, and only
+        // they: a name that was answered a moment ago is answered again by
+        // the same server, and nothing else has to be opened.
+        //
+        // The servers that are not known yet are asked in rounds after that,
+        // until the list is gone or the time is up. A server that answers is
+        // remembered, so the next name does not have to go through the whole
+        // list again.
+        var rounds: [[Socks5RelayEndpoint]] = []
+        if !known.isEmpty { rounds.append(known) }
+        var index = 0
+        while index < unknown.count {
+            let end = min(index + RemoteDNS.parallel, unknown.count)
+            rounds.append(Array(unknown[index..<end]))
+            index = end
+        }
+
+        for batch in rounds {
+            // The line is not written every time: the names that no resolver
+            // answers are asked again and again, and a line for every attempt
+            // fills the log with the same sentence.
+            ProviderDiagnostics.note("DNS remote: asking \(name) through \(batch.map { $0.label }.joined(separator: ", "))",
+                                     atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
+            let group = DispatchGroup()
+            // what happened to every server of this round
+            var outcomes: [Socks5RelayEndpoint: ServerOutcome] = [:]
+            for endpoint in batch {
+                let outcome = ServerOutcome()
+                outcomes[endpoint] = outcome
+                // Every resolver of every server is asked at the same time.
+                //
+                // A resolver that is reached through a proxy does not always
+                // answer: one of them can be quiet for a second and more
+                // while the other has the answer ready. Asked one after the
+                // other, the name would wait for the quiet one, and the
+                // answer that was ready all along would come late.
+                for resolver in resolvers {
+                    group.enter()
+                    queue.async {
+                        defer { group.leave() }
+                        let result = RemoteDNS.ask(query: query,
+                                                    through: endpoint,
+                                                    resolver: resolver,
+                                                    deadline: deadline)
+                        if result.reached { outcome.markReached() }
+                        if let answer = result.answer {
+                            box.setFirst(answer, from: endpoint)
+                        }
+                    }
+                }
+            }
+            // the answer is waited for with a limit: the program that asked must
+            // not wait for ever
+            while group.wait(timeout: .now() + 0.05) == .timedOut, Date() < deadline {
+                if box.value != nil { break }
+            }
             if box.value != nil { break }
+            // The servers that did not get the question at all are left alone
+            // for a while, so that they do not add a timeout to every name.
+            //
+            // The servers that got the question and had no answer for it are
+            // not left alone: they are there, they simply do not know the
+            // name. Such a name is the usual answer for the names of a local
+            // network, and it must not cost the servers that do answer a
+            // timeout of their own.
+            for (endpoint, outcome) in outcomes where !outcome.didReach {
+                RemoteDNS.pause(endpoint)
+            }
+            // there is no time left for another round
+            if Date() >= deadline { break }
         }
         guard let answer = box.value else { return nil }
         if let server = box.server {
@@ -124,29 +201,89 @@ enum RemoteDNS {
         return answer
     }
 
-    // Asks one server. The relay is opened when it is not open yet.
-    private static func ask(query: Data, through endpoint: Socks5RelayEndpoint, resolvers: [(host: String, port: UInt16)]) -> Data? {
+    // The order the servers are asked in, and the ones that are known to be
+    // there apart from the ones that are not.
+    //
+    // The list of the servers comes out of a dictionary, and the order of a
+    // dictionary is the order of nothing: it is different from one run of the
+    // program to the next. The server that is asked first must not be a
+    // matter of luck - the list of a profile holds every proxy it ever knew,
+    // most of them are not there at all, and the one that is there can be the
+    // last of them.
+    //
+    // So the order is made here:
+    //
+    //   1. the server that answered last
+    //   2. the servers whose relay was opened before - they are there, they
+    //      are just not answering right now
+    //   3. the servers that are on this machine: they open at once, while a
+    //      server somewhere else takes a timeout to say that it is not there
+    //   4. the rest, in the same order every time
+    private static func order(_ endpoints: [Socks5RelayEndpoint]) -> (known: [Socks5RelayEndpoint], unknown: [Socks5RelayEndpoint]) {
+        lock.lock()
+        let last = preferred
+        let opened = reachable
+        lock.unlock()
+
+        var known: [Socks5RelayEndpoint] = []
+        var seen = Set<Socks5RelayEndpoint>()
+        if let last, endpoints.contains(last) {
+            known.append(last)
+            seen.insert(last)
+        }
+        for endpoint in endpoints.sorted(by: { $0.label < $1.label }) where opened.contains(endpoint) && !seen.contains(endpoint) {
+            known.append(endpoint)
+            seen.insert(endpoint)
+        }
+
+        let rest = endpoints
+            .filter { !seen.contains($0) }
+            .sorted { lhs, rhs in
+                let localLeft = RemoteDNS.isOnThisMachine(lhs.host)
+                let localRight = RemoteDNS.isOnThisMachine(rhs.host)
+                if localLeft != localRight { return localLeft && !localRight }
+                return lhs.label < rhs.label
+            }
+        return (known, rest)
+    }
+
+    // Whether a server is on this machine.
+    //
+    // A server on this machine opens at once. A server somewhere else has to
+    // be waited for until it says that it is not there, and that is a timeout
+    // that every question would pay for.
+    private static func isOnThisMachine(_ host: String) -> Bool {
+        let name = host.lowercased()
+        return name == "127.0.0.1" || name == "localhost" || name == "::1" || name == "0.0.0.0"
+    }
+
+    // Asks one server of one resolver. The relay is opened when it is not
+    // open yet.
+    //
+    // The deadline is the moment the whole question has to be over. It is
+    // passed in, because one question is asked of many servers at the same
+    // time and the last of them must not answer after the question is gone.
+    private static func ask(query: Data,
+                            through endpoint: Socks5RelayEndpoint,
+                            resolver: (host: String, port: UInt16),
+                            deadline: Date) -> (answer: Data?, reached: Bool) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         if let until = pausedUntil[endpoint], until > now {
             lock.unlock()
-            return nil
+            return (nil, false)
         }
         lock.unlock()
 
-        guard let relay = relay(for: endpoint) else { return nil }
-        for resolver in resolvers {
-            if let answer = relay.exchange(query: query,
-                                          destination: resolver.host,
-                                          port: resolver.port,
-                                          timeout: RemoteDNS.answerWait) {
-                return answer
-            }
-        }
-        // the server did not answer for any of the resolvers: it is not asked
-        // again for a while
-        pause(endpoint)
-        return nil
+        guard let relay = relay(for: endpoint) else { return (nil, false) }
+        // What is left of the time is what the answer is waited for: a
+        // question that is already too old is not waited for again.
+        let left = deadline.timeIntervalSinceNow
+        guard left > 0.05 else { return (nil, false) }
+        return relay.exchange(query: query,
+                              destination: resolver.host,
+                              port: resolver.port,
+                              timeout: min(RemoteDNS.answerWait, left))
     }
 
     // The relay of a server, opened when it is not open yet.
@@ -171,6 +308,9 @@ enum RemoteDNS {
             return nil
         }
         lock.lock()
+        // The relay was opened, so the server is there: it is remembered, and
+        // it is asked before the ones that were never reached.
+        reachable.insert(endpoint)
         // Two questions that are asked at the same time both open a relay for
         // the same server: the one that was open first is the one that is
         // kept, and the one that was made second is closed again.
@@ -183,14 +323,6 @@ enum RemoteDNS {
             fresh.close()
             return existing
         }
-        // The relays are kept within a bound: a profile may hold a lot of
-        // servers, and they must not all be opened at once and kept for ever.
-        if relays.count >= RemoteDNS.maxRelays {
-            if let oldest = relays.min(by: { $0.value.openedAt < $1.value.openedAt }) {
-                oldest.value.close()
-                relays.removeValue(forKey: oldest.key)
-            }
-        }
         relays[endpoint] = fresh
         lock.unlock()
         return fresh
@@ -201,6 +333,10 @@ enum RemoteDNS {
         lock.lock()
         defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
+        // a server that is already left alone is not left alone for longer:
+        // the round that failed to reach it asks about it again and again,
+        // and every one of those asks would push the moment back
+        if let until = pausedUntil[endpoint], until > now { return }
         pausedUntil[endpoint] = now + pause
         relays[endpoint]?.close()
         relays[endpoint] = nil
@@ -213,6 +349,7 @@ enum RemoteDNS {
         for relay in relays.values { relay.close() }
         relays.removeAll()
         pausedUntil.removeAll()
+        reachable.removeAll()
         preferred = nil
     }
 }

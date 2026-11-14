@@ -1,7 +1,8 @@
 // Socks5UDPRelay: the header of a datagram that carries a dns query through a
-// socks5 server, and the reading of an answer back. Compiled as main.swift by
-// run.sh.
+// socks5 server, the reading of an answer back, and the questions that go
+// through a relay that is really open. Compiled as main.swift by run.sh.
 import Foundation
+import Darwin
 
 var fails = 0
 func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
@@ -64,6 +65,297 @@ t("two servers are the same when they are the same",
   endpoint == Socks5RelayEndpoint(host: "127.0.0.1", port: 9991, username: "", password: ""))
 t("two servers are not the same when they are not",
   endpoint != Socks5RelayEndpoint(host: "127.0.0.1", port: 9992, username: "", password: ""))
+
+// MARK: - a relay that is really open
+
+// The port of the resolver decides how long the answer takes: one answers at
+// once, the other waits a moment.
+let fastPort: UInt16 = 5354
+let slowPort: UInt16 = 5353
+
+// a dns question for a name
+func question(_ id: UInt16, _ name: String) -> Data {
+    var bytes: [UInt8] = [
+        UInt8(id >> 8), UInt8(id & 0xFF),
+        0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    ]
+    for label in name.split(separator: ".") {
+        bytes.append(UInt8(label.count))
+        bytes.append(contentsOf: Array(label.utf8))
+    }
+    bytes.append(0)
+    bytes += [0x00, 0x01, 0x00, 0x01]     // QTYPE A, QCLASS IN
+    return Data(bytes)
+}
+
+// the answer to a question: the same id and one A record
+func answer(to query: Data) -> Data {
+    var bytes = [UInt8](query)
+    bytes[2] = 0x81
+    bytes[3] = 0x80
+    bytes[6] = 0x00
+    bytes[7] = 0x01                     // one answer
+    bytes += [0xC0, 0x0C,               // the name of the question
+              0x00, 0x01, 0x00, 0x01,   // TYPE A, CLASS IN
+              0x00, 0x00, 0x00, 0x3C,   // the time to live
+              0x00, 0x04,               // the length of the address
+              1, 2, 3, 4]               // the address
+    return Data(bytes)
+}
+
+// the port a socket is bound to
+func portOf(_ fd: Int32) -> UInt16 {
+    var address = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let ok = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(fd, $0, &length)
+        }
+    }
+    return ok == 0 ? UInt16(bigEndian: address.sin_port) : 0
+}
+
+// A socks5 server that can carry udp.
+//
+// It does the greeting and the request for a udp relay, and then it answers
+// the questions that come in as datagrams. How long it waits before the
+// answer is taken from the port of the resolver that is asked.
+final class FakeSocks5Server {
+    private(set) var tcpPort: UInt16 = 0
+    private(set) var udpPort: UInt16 = 0
+    private var listener: Int32 = -1
+    private var relaySocket: Int32 = -1
+    private var running = true
+    private let lock = NSLock()
+
+    func start() -> Bool {
+        listener = socket(AF_INET, SOCK_STREAM, 0)
+        guard listener >= 0 else { return false }
+        var yes: Int32 = 1
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listener, 8) == 0 else { return false }
+        tcpPort = portOf(listener)
+
+        relaySocket = socket(AF_INET, SOCK_DGRAM, 0)
+        guard relaySocket >= 0 else { return false }
+        var relayAddress = sockaddr_in()
+        relayAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        relayAddress.sin_family = sa_family_t(AF_INET)
+        relayAddress.sin_port = 0
+        relayAddress.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let relayBound = withUnsafePointer(to: &relayAddress) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(relaySocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard relayBound == 0 else { return false }
+        udpPort = portOf(relaySocket)
+
+        Thread.detachNewThread { [weak self] in
+            self?.acceptLoop()
+        }
+        Thread.detachNewThread { [weak self] in
+            self?.datagramLoop()
+        }
+        return true
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        lock.unlock()
+        if listener >= 0 { Darwin.close(listener); listener = -1 }
+        if relaySocket >= 0 { Darwin.close(relaySocket); relaySocket = -1 }
+    }
+
+    private var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    // The connections that come in. Each one is greeted on a thread of its
+    // own, so that a second connection can be taken while the first is open.
+    private func acceptLoop() {
+        while isRunning {
+            autoreleasepool {
+                guard listener >= 0 else { return }
+                let client = accept(listener, nil, nil)
+                guard client >= 0 else { return }
+                Thread.detachNewThread { [weak self] in
+                    self?.handle(client)
+                }
+            }
+        }
+    }
+
+    // the greeting and the request for a udp relay
+    private func handle(_ client: Int32) {
+        var greeting = [UInt8](repeating: 0, count: 2)
+        guard read(client, &greeting, 2) == 2 else { Darwin.close(client); return }
+        let methods = Int(greeting[1])
+        var offered = [UInt8](repeating: 0, count: methods)
+        guard read(client, &offered, methods) == methods else { Darwin.close(client); return }
+        var chosen: [UInt8] = [0x05, 0x00]
+        _ = write(client, &chosen, 2)
+
+        var request = [UInt8](repeating: 0, count: 10)
+        guard read(client, &request, 10) == 10 else { Darwin.close(client); return }
+        // the answer: the address the relay listens on
+        var reply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                              UInt8(udpPort >> 8), UInt8(udpPort & 0xFF)]
+        _ = write(client, &reply, reply.count)
+
+        // the connection stays open until the relay closes it
+        var scratch = [UInt8](repeating: 0, count: 64)
+        _ = Darwin.read(client, &scratch, scratch.count)
+        Darwin.close(client)
+    }
+
+    // The questions that come in as datagrams.
+    //
+    // Every question is answered on a thread of its own: a name that takes a
+    // moment must not hold up the names that come after it, or the test
+    // would measure the server of the test and not the relay.
+    private func datagramLoop() {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while isRunning {
+            autoreleasepool {
+                var from = sockaddr_storage()
+                var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let received = withUnsafeMutablePointer(to: &from) { pointer -> Int in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(relaySocket, &buffer, buffer.count, 0, $0, &length)
+                    }
+                }
+                guard received > 10 else { return }
+                // the header of a socks5 datagram: reserved, the kind of the
+                // address, the address, the port
+                let destinationPort = (UInt16(buffer[8]) << 8) | UInt16(buffer[9])
+                let payload = Data(buffer[10..<received])
+                var source = from
+                let sourceLength = length
+
+                DispatchQueue.global().async { [weak self] in
+                    guard let self, self.isRunning else { return }
+                    // a resolver that is not one of ours gets no answer at all
+                    guard destinationPort == fastPort || destinationPort == slowPort else { return }
+                    if destinationPort == slowPort {
+                        // a name that no resolver answers: the answer takes a moment
+                        Thread.sleep(forTimeInterval: 1.0)
+                    }
+                    guard self.isRunning else { return }
+                    var out = [UInt8]([0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                                       UInt8(destinationPort >> 8), UInt8(destinationPort & 0xFF)])
+                    out.append(contentsOf: answer(to: payload))
+                    withUnsafePointer(to: &source) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            _ = sendto(self.relaySocket, out, out.count, 0, $0, sourceLength)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func read(_ fd: Int32, _ bytes: inout [UInt8], _ count: Int) -> Int {
+        var got = 0
+        while got < count {
+            let read = Darwin.read(fd, &bytes[got], count - got)
+            if read > 0 { got += read; continue }
+            if read < 0 && errno == EINTR { continue }
+            return got
+        }
+        return got
+    }
+}
+
+let server = FakeSocks5Server()
+if server.start() {
+    defer { server.stop() }
+    let live = Socks5RelayEndpoint(host: "127.0.0.1", port: server.tcpPort, username: "", password: "")
+    let relay = Socks5UDPRelay(endpoint: live)
+
+    // the relay opens and gives the address of its own relay
+    t("the relay opens", relay.open(timeout: 2))
+    t("the relay is open", relay.isOpen)
+
+    // a question gets the answer of the server
+    let query = question(0x4321, "www.example.com")
+    let answered = relay.exchange(query: query, destination: "127.0.0.1", port: fastPort, timeout: 2)
+    t("the question is answered", answered.answer != nil)
+    t("the question got out", answered.reached)
+    if let payload = answered.answer {
+        t("the answer has the id of the question",
+          payload.count >= 2 && payload[payload.startIndex] == query[query.startIndex]
+          && payload[payload.startIndex + 1] == query[query.startIndex + 1])
+        t("the answer holds the address",
+          payload.count >= 4 && payload[payload.count - 4] == 1 && payload[payload.count - 3] == 2
+          && payload[payload.count - 2] == 3 && payload[payload.count - 1] == 4)
+    }
+
+    // A resolver that does not answer: the question got out, but there is no
+    // answer. The two are told apart, because only the first one is a reason
+    // to leave the server alone for a while.
+    let silent = relay.exchange(query: question(0x1111, "nothing.local"),
+                                 destination: "127.0.0.1", port: 5399, timeout: 0.5)
+    t("a question without an answer has none", silent.answer == nil)
+    t("a question without an answer still got out", silent.reached)
+
+    // A resolver that cannot be reached at all: the question never got out.
+    let missing = relay.exchange(query: question(0x2222, "www.example.com"),
+                                  destination: "no-such-host.invalid", port: fastPort, timeout: 1)
+    t("a resolver that is not there has no answer", missing.answer == nil)
+    t("a resolver that is not there did not get the question", !missing.reached)
+
+    // The heart of it: a question that is waited for must not hold up the
+    // question that comes after it.
+    let slowStarted = Date()
+    var slowFinished: Date?
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async {
+        _ = relay.exchange(query: question(0x3333, "slow.example.com"),
+                            destination: "127.0.0.1", port: slowPort, timeout: 3)
+        slowFinished = Date()
+        group.leave()
+    }
+    // the second question comes a moment later and has to be answered at once
+    Thread.sleep(forTimeInterval: 0.15)
+    let fastStarted = Date()
+    let fast = relay.exchange(query: question(0x4444, "fast.example.com"),
+                               destination: "127.0.0.1", port: fastPort, timeout: 3)
+    let fastElapsed = Date().timeIntervalSince(fastStarted)
+    group.wait()
+    let slowElapsed = slowFinished?.timeIntervalSince(slowStarted) ?? 0
+
+    t("the second question is answered", fast.answer != nil)
+    t("the second question is not held up by the first", fastElapsed < 0.6 && slowElapsed >= 0.9)
+    print(String(format: "  the second question took %.0f ms, the first took %.0f ms",
+                 fastElapsed * 1000, slowElapsed * 1000))
+
+    // a relay that is closed gives nothing, and it can be opened again
+    relay.close()
+    t("a closed relay is not open", !relay.isOpen)
+    let afterClose = relay.exchange(query: query, destination: "127.0.0.1", port: fastPort, timeout: 1)
+    t("a closed relay answers nothing", afterClose.answer == nil)
+    t("a closed relay does not say the question got out", !afterClose.reached)
+    t("the relay opens again", relay.open(timeout: 2))
+    let afterOpen = relay.exchange(query: query, destination: "127.0.0.1", port: fastPort, timeout: 2)
+    t("the relay answers again after it was opened again", afterOpen.answer != nil)
+} else {
+    t("the server of the test could be started", false)
+}
 
 print(fails == 0 ? "socks5 relay tests: ALL PASS" : "socks5 relay tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)
