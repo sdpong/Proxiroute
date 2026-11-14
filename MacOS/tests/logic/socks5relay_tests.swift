@@ -294,7 +294,7 @@ if server.start() {
     let query = question(0x4321, "www.example.com")
     let answered = relay.exchange(query: query, destination: "127.0.0.1", port: fastPort, timeout: 2)
     t("the question is answered", answered.answer != nil)
-    t("the question got out", answered.reached)
+    t("a server that answers is not gone", !answered.serverIsGone)
     if let payload = answered.answer {
         t("the answer has the id of the question",
           payload.count >= 2 && payload[payload.startIndex] == query[query.startIndex]
@@ -305,18 +305,19 @@ if server.start() {
     }
 
     // A resolver that does not answer: the question got out, but there is no
-    // answer. The two are told apart, because only the first one is a reason
-    // to leave the server alone for a while.
+    // answer. The server is there and does not know the name, and it must
+    // not be put aside because of it.
     let silent = relay.exchange(query: question(0x1111, "nothing.local"),
                                  destination: "127.0.0.1", port: 5399, timeout: 0.5)
     t("a question without an answer has none", silent.answer == nil)
-    t("a question without an answer still got out", silent.reached)
+    t("a question without an answer does not make the server go away", !silent.serverIsGone)
 
-    // A resolver that cannot be reached at all: the question never got out.
+    // A resolver that cannot be reached at all: the question never went out.
+    // That says nothing about the server either.
     let missing = relay.exchange(query: question(0x2222, "www.example.com"),
                                   destination: "no-such-host.invalid", port: fastPort, timeout: 1)
     t("a resolver that is not there has no answer", missing.answer == nil)
-    t("a resolver that is not there did not get the question", !missing.reached)
+    t("a resolver that is not there does not make the server go away", !missing.serverIsGone)
 
     // The heart of it: a question that is waited for must not hold up the
     // question that comes after it.
@@ -349,10 +350,32 @@ if server.start() {
     t("a closed relay is not open", !relay.isOpen)
     let afterClose = relay.exchange(query: query, destination: "127.0.0.1", port: fastPort, timeout: 1)
     t("a closed relay answers nothing", afterClose.answer == nil)
-    t("a closed relay does not say the question got out", !afterClose.reached)
+    // A relay that was closed under a question says nothing about the server.
+    // The tunnel is stopped and started again now and then, and a server that
+    // is put aside for that would be gone for a while for no reason at all.
+    t("a closed relay does not make the server go away", !afterClose.serverIsGone)
     t("the relay opens again", relay.open(timeout: 2))
     let afterOpen = relay.exchange(query: query, destination: "127.0.0.1", port: fastPort, timeout: 2)
     t("the relay answers again after it was opened again", afterOpen.answer != nil)
+
+    // The same thing when the relay is closed while the question waits: the
+    // question is left over, and the server is not to blame for it.
+    let closingRelay = Socks5UDPRelay(endpoint: live)
+    t("the second relay opens", closingRelay.open(timeout: 2))
+    var leftover: (answer: Data?, serverIsGone: Bool)?
+    let waiting = DispatchGroup()
+    waiting.enter()
+    DispatchQueue.global().async {
+        leftover = closingRelay.exchange(query: question(0x5555, "slow.example.com"),
+                                          destination: "127.0.0.1", port: slowPort, timeout: 3)
+        waiting.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+    closingRelay.close()
+    waiting.wait()
+    t("a question that was left over by a closed relay has no answer", leftover?.answer == nil)
+    t("a question that was left over by a closed relay does not make the server go away",
+      leftover?.serverIsGone == false)
 } else {
     t("the server of the test could be started", false)
 }

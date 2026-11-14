@@ -38,22 +38,23 @@ final class DNSRelayStore {
         cached = endpoints
         lastRead = ProcessInfo.processInfo.systemUptime
         lock.unlock()
+        ProviderDiagnostics.note("DNS relay list: \(endpoints.count) server(s) published")
 
         guard let url = DNSRelayStore.sharedURL,
               let data = try? JSONSerialization.data(withJSONObject: DNSRelayStore.wire(endpoints)) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
-    // Forgets the list. It is called when the tunnel stops, so that a stale
-    // address is not used the next time the tunnel comes up.
-    func clear() {
-        lock.lock()
-        cached = []
-        lastRead = ProcessInfo.processInfo.systemUptime
-        lock.unlock()
-        try? FileManager.default.removeItem(at: DNSRelayStore.sharedURL ?? URL(fileURLWithPath: "/dev/null"))
-    }
-
+    // The list is the list of the proxies of the profile, not a part of the
+    // tunnel: the dns proxy provider is a provider of its own that keeps
+    // running when the tunnel stops, and it needs the list to ask a resolver
+    // that is somewhere else.
+    //
+    // So the list is not thrown away when the tunnel stops. A name that the
+    // resolver of this machine cannot answer is asked again through the
+    // proxy, and a list that is empty is a list that cannot answer anything.
+    // The list is replaced when the profile is: that happens when the tunnel
+    // comes up, and the tunnel comes up with the profile.
     private func refreshIfStale() {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()

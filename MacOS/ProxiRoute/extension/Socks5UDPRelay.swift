@@ -225,11 +225,21 @@ final class Socks5UDPRelay {
     // not take it for its own.
     //
     // The answer is nil when there was none. The second value says whether
-    // the question got out at all: a server that did not get it is not there,
-    // while a server that got it and had no answer is there and knows the
-    // name but does not want to say. The two are told apart, because only the
-    // first one is a reason to leave the server alone for a while.
-    func exchange(query: Data, destination: String, port: UInt16, timeout: TimeInterval = 3) -> (answer: Data?, reached: Bool) {
+    // the server is known to be gone, and only that is a reason to leave the
+    // server alone for a while.
+    //
+    // The three things that are told apart here are:
+    //
+    //   - the server got the question and had no answer for it: the server
+    //     is there and does not know the name. That is the usual answer for
+    //     the names of a local network, and it says nothing about the server.
+    //   - the relay was closed while the question was waiting for a socket:
+    //     that happens when the tunnel is stopped and started again, and it
+    //     says nothing about the server either. A server that is put aside
+    //     for it would be gone for a while for no reason at all.
+    //   - the datagram did not go out: the relay is broken, and the server
+    //     behind it is very likely not there.
+    func exchange(query: Data, destination: String, port: UInt16, timeout: TimeInterval = 3) -> (answer: Data?, serverIsGone: Bool) {
         // the address of the resolver has to be a number: the datagram carries
         // no name. a resolver that is written as a name is resolved here, which
         // is the one lookup that goes out to the network of this machine
@@ -248,9 +258,10 @@ final class Socks5UDPRelay {
         case .busy:
             // Every socket of the relay is at work. The server is not known to
             // be gone, so it is not left alone for it.
-            return (nil, true)
+            return (nil, false)
         case .none:
-            // The relay is closed: the server is not there.
+            // The relay was closed while the question was waiting for a
+            // socket. That says nothing about the server.
             return (nil, false)
         }
 
@@ -262,7 +273,9 @@ final class Socks5UDPRelay {
         }
         guard sent == packet.count else {
             ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out")
-            return (nil, false)
+            // the datagram did not leave: the relay is broken, and the server
+            // behind it is very likely not there
+            return (nil, true)
         }
         ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out",
                                  atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
@@ -273,7 +286,12 @@ final class Socks5UDPRelay {
             guard Socks5UDPRelay.waitForRead(fd, deadline: deadline) else {
                 ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time",
                                          atMostEvery: 30, key: "none:\(endpoint.label):\(destination)")
-                return (nil, true)
+                // The question got out and the server had no answer for it, so
+                // the server is there. A relay whose control connection is
+                // gone is closed, though, so that the next question opens a
+                // new one.
+                if !controlIsAlive() { close() }
+                return (nil, false)
             }
             let received = recv(fd, &buffer, buffer.count, 0)
             if received > 0 {
@@ -284,13 +302,33 @@ final class Socks5UDPRelay {
                    payload[0] != query[0] || payload[1] != query[1] {
                     continue
                 }
-                return (payload, true)
+                return (payload, false)
             }
-            if received == 0 { return (nil, true) }
+            if received == 0 { return (nil, false) }
             if errno == EINTR { continue }
-            return (nil, true)
+            return (nil, false)
         }
-        return (nil, true)
+        if !controlIsAlive() { close() }
+        return (nil, false)
+    }
+
+    // Is the control connection of the relay still there?
+    //
+    // The server drops the udp relay when the control connection goes away,
+    // and a relay that is dead has to be opened again - otherwise the
+    // questions would go to it for ever and never be answered.
+    private func controlIsAlive() -> Bool {
+        lock.lock()
+        let fd = controlSocket
+        lock.unlock()
+        guard fd >= 0 else { return false }
+        var scratch = [UInt8](repeating: 0, count: 1)
+        // nothing is read: the peek only says whether the connection is still
+        // open, and a byte that is already there is left where it is
+        let got = recv(fd, &scratch, 1, Int32(MSG_PEEK))
+        if got == 0 { return false }
+        if got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { return false }
+        return true
     }
 
     // A socket to ask with, and the socket is given back when the question is

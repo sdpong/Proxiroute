@@ -701,8 +701,15 @@ class AppProxyProvider: NETransparentProxyProvider {
         tcpFlowIds.removeAll()
         flowDescriptors.removeAll()
         liveMapLock.unlock()
-        // the servers the dns proxy could use are gone with the tunnel
-        DNSRelayStore.shared.clear()
+        // The servers the dns proxy could use are not gone with the tunnel:
+        // they are the proxies of the profile, and the dns proxy is a
+        // provider of its own that keeps running when the tunnel stops.
+        //
+        // Only the relays that are open are closed. The list of the servers
+        // is left alone, or a name that the resolver of this machine cannot
+        // answer could not be asked again through the proxy - not while the
+        // tunnel is down, and not in the gateway mode, where the tunnel is
+        // stopped and started again and again.
         RemoteDNS.reset()
         completionHandler()
     }

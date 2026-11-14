@@ -85,24 +85,25 @@ enum RemoteDNS {
 
     // What happened to one server that was asked.
     //
-    // Whether the question got out is told apart from whether there was an
-    // answer. A server that got the question and had no answer for it is
-    // there: it simply does not know the name. Only a server that did not get
-    // the question at all is one that is not there.
+    // Whether the server is known to be gone is told apart from whether there
+    // was an answer. A server that got the question and had no answer for it
+    // is there: it simply does not know the name. Only a server that could
+    // not be reached at all is one that is gone, and only a gone server is
+    // left alone for a while.
     private final class ServerOutcome {
         private let lock = NSLock()
-        private var reached = false
+        private var gone = false
 
-        func markReached() {
+        func markGone() {
             lock.lock()
-            reached = true
+            gone = true
             lock.unlock()
         }
 
-        var didReach: Bool {
+        var isGone: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return reached
+            return gone
         }
     }
 
@@ -165,7 +166,7 @@ enum RemoteDNS {
                                                     through: endpoint,
                                                     resolver: resolver,
                                                     deadline: deadline)
-                        if result.reached { outcome.markReached() }
+                        if result.serverIsGone { outcome.markGone() }
                         if let answer = result.answer {
                             box.setFirst(answer, from: endpoint)
                         }
@@ -178,15 +179,15 @@ enum RemoteDNS {
                 if box.value != nil { break }
             }
             if box.value != nil { break }
-            // The servers that did not get the question at all are left alone
-            // for a while, so that they do not add a timeout to every name.
+            // The servers that could not be reached at all are left alone for
+            // a while, so that they do not add a timeout to every name.
             //
             // The servers that got the question and had no answer for it are
             // not left alone: they are there, they simply do not know the
             // name. Such a name is the usual answer for the names of a local
             // network, and it must not cost the servers that do answer a
             // timeout of their own.
-            for (endpoint, outcome) in outcomes where !outcome.didReach {
+            for (endpoint, outcome) in outcomes where outcome.isGone {
                 RemoteDNS.pause(endpoint)
             }
             // there is no time left for another round
@@ -266,16 +267,19 @@ enum RemoteDNS {
     private static func ask(query: Data,
                             through endpoint: Socks5RelayEndpoint,
                             resolver: (host: String, port: UInt16),
-                            deadline: Date) -> (answer: Data?, reached: Bool) {
+                            deadline: Date) -> (answer: Data?, serverIsGone: Bool) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         if let until = pausedUntil[endpoint], until > now {
             lock.unlock()
+            // the server is already left alone: it is not left alone for
+            // longer because of this
             return (nil, false)
         }
         lock.unlock()
 
-        guard let relay = relay(for: endpoint) else { return (nil, false) }
+        // the relay could not be opened: the server is not there
+        guard let relay = relay(for: endpoint) else { return (nil, true) }
         // What is left of the time is what the answer is waited for: a
         // question that is already too old is not waited for again.
         let left = deadline.timeIntervalSinceNow
