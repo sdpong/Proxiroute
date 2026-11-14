@@ -8,10 +8,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import com.sdpong.proxiroute.core.AppCards
 import com.sdpong.proxiroute.core.CardNetworks
 import com.sdpong.proxiroute.core.GatewaySettings
 import com.sdpong.proxiroute.core.GatewayTunnelService
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,6 +61,8 @@ class ProbeCommandReceiver : BroadcastReceiver() {
             ACTION_EXPORT -> export(context)
             ACTION_GATEWAY -> startGateway(context)
             ACTION_SET_CARD -> setCard(context, intent)
+            ACTION_SET_APP_CARD -> setAppCard(context, intent)
+            ACTION_RUN_SUB_REQUEST -> runSubRequest(context, intent)
             ACTION_GATEWAY_STOP -> stopGateway(context)
             ACTION_CONNECT -> connectOut(intent)
             else -> ProbeRepository.note("不认识的命令：$action")
@@ -72,7 +76,7 @@ class ProbeCommandReceiver : BroadcastReceiver() {
         // runs on its own. What it finds has to be written down as it goes:
         // a receiver whose process is gone when the work is done says nothing.
         ProbeLog.i("命令：测出口")
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + handler).launch {
             try {
                 val inventory = NetworkInventory(context)
                 inventory.sims().forEach { card ->
@@ -115,13 +119,15 @@ class ProbeCommandReceiver : BroadcastReceiver() {
     private fun runCardEgress(context: Context) {
         val pending = goAsync()
         ProbeLog.i("命令：测卡出口")
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + handler).launch {
             val cards = CardNetworks(context) { text -> ProbeLog.i(text) }
             try {
                 val inventory = NetworkInventory(context)
                 val probe = EgressProbe()
                 inventory.sims().forEach { card ->
-                    val network = cards.await(card.subscriptionId)
+                    // 等的时间要短：一次广播的时限是六十秒，四张卡各等二十秒
+                    // 就是一次超时，机器会把 App 杀掉，答案也就没了
+                    val network = cards.await(card.subscriptionId, 6_000)
                     if (network == null) {
                         ProbeLog.i(
                             "卡${card.slotIndex + 1} 订阅${card.subscriptionId} " +
@@ -157,7 +163,7 @@ class ProbeCommandReceiver : BroadcastReceiver() {
     private fun runRequestTest(context: Context) {
         val pending = goAsync()
         ProbeLog.i("命令：试要网")
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + handler).launch {
             val manager = context.getSystemService(ConnectivityManager::class.java)
             try {
                 val tests = listOf(
@@ -248,7 +254,7 @@ class ProbeCommandReceiver : BroadcastReceiver() {
     /** Write down everything that was seen. */
     private fun export(context: Context) {
         val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + handler).launch {
             try {
                 val inventory = NetworkInventory(context)
                 val file = ReportWriter.write(
@@ -309,6 +315,62 @@ class ProbeCommandReceiver : BroadcastReceiver() {
         ProbeLog.i("命令：直连走卡 ${direct ?: "机器自己用的那张"}，代理走卡 ${proxy ?: "同直连"}")
     }
 
+    /**
+     * Say which card the traffic of a program leaves by.
+     *
+     * The setting is written down as well, so the window shows the same
+     * thing the next time it is opened.
+     */
+    private fun setAppCard(context: Context, intent: Intent) {
+        val pkg = intent.getStringExtra(EXTRA_PACKAGE)?.trim()
+        val card = intent.getStringExtra(EXTRA_CARD)?.toIntOrNull()
+        if (pkg.isNullOrEmpty() || card == null) {
+            ProbeLog.i("命令：指定程序的卡 要包名和卡号")
+            return
+        }
+        val config = GatewaySettings.config.value
+        val cards = LinkedHashMap(config.appCards)
+        cards[pkg] = card
+        GatewaySettings.setConfig(config.copy(appCards = cards))
+        // 写进窗口读的那份设置里：下次打开窗口看到的是同一件事
+        context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+            .putString("app_cards", AppCards.write(cards).joinToString("\n"))
+            .apply()
+        ProbeLog.i("命令：${pkg} 的流量走卡 $card")
+    }
+
+    /**
+     * Ask the machine for the network of one card, in every way it can be
+     * asked for.
+     *
+     * The answer is what tells us whether the second card is a card we may
+     * use or a card we may only look at.
+     *
+     * One shape per broadcast: a broadcast that runs for a minute and a half
+     * is a broadcast the machine kills the app for, and then there is no
+     * answer at all. The shape is picked with `--es shape N`, and without it
+     * all of them are tried, which is only safe in the app itself.
+     */
+    private fun runSubRequest(context: Context, intent: Intent) {
+        val pending = goAsync()
+        val subscription = intent.getStringExtra(EXTRA_SUBSCRIPTION)?.toIntOrNull() ?: 3
+        val shape = intent.getStringExtra(EXTRA_SHAPE)?.toIntOrNull() ?: -1
+        ProbeLog.i("命令：试要订阅 $subscription 的网${if (shape >= 0) "（姿势 $shape）" else ""}")
+        CoroutineScope(Dispatchers.IO + handler).launch {
+            try {
+                val probe = SubRequestProbe(context)
+                probe.run(subscription, shape).forEach { attempt ->
+                    ProbeLog.i("订阅 $subscription 「${attempt.name}」→ ${attempt.answer}")
+                }
+                ProbeLog.i("命令：试要网 跑完")
+            } catch (failure: Throwable) {
+                ProbeLog.i("命令：试要网 出错了：${failure.javaClass.simpleName} ${failure.message}")
+            } finally {
+                runCatching { pending.finish() }
+            }
+        }
+    }
+
     /** Open the gateway. */
     private fun startGateway(context: Context) {
         if (VpnService.prepare(context) != null) {
@@ -332,6 +394,14 @@ class ProbeCommandReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        /**
+         * 探针的活干砸了也不能把 App 打死：探针是来看机器的，
+         * 不是来看自己崩的。
+         */
+        private val handler = CoroutineExceptionHandler { _, failure ->
+            ProbeLog.i("探针里出了一件事：${failure.javaClass.simpleName} ${failure.message ?: ""}")
+        }
+
         /** The platform has a way of naming the card in a request from Android 15. */
         private val setSubscriptionIds: java.lang.reflect.Method? by lazy {
             runCatching {
@@ -349,7 +419,12 @@ class ProbeCommandReceiver : BroadcastReceiver() {
         const val ACTION_EXPORT = "com.sdpong.proxiroute.probe.EXPORT"
         const val ACTION_GATEWAY = "com.sdpong.proxiroute.probe.GATEWAY"
         const val ACTION_SET_CARD = "com.sdpong.proxiroute.probe.SET_CARD"
+        const val ACTION_SET_APP_CARD = "com.sdpong.proxiroute.probe.SET_APP_CARD"
+        const val ACTION_RUN_SUB_REQUEST = "com.sdpong.proxiroute.probe.RUN_SUB_REQUEST"
         const val EXTRA_CARD = "card"
+        const val EXTRA_PACKAGE = "pkg"
+        const val EXTRA_SUBSCRIPTION = "sub"
+        const val EXTRA_SHAPE = "shape"
         const val EXTRA_PROXY_CARD = "proxyCard"
         const val ACTION_GATEWAY_STOP = "com.sdpong.proxiroute.probe.GATEWAY_STOP"
         const val ACTION_CONNECT = "com.sdpong.proxiroute.probe.CONNECT"

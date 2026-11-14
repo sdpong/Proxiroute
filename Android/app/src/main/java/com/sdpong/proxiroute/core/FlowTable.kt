@@ -20,6 +20,8 @@ data class FlowRecord(
     val transport: String,
     val exit: String,
     val owner: String,
+    /** The card this flow leaves by, when it is known. */
+    val card: String,
     val startedAt: Long
 )
 
@@ -42,7 +44,7 @@ class FlowTable(
     /** Who opened the connection, as the machine says. */
     private val ownerOf: (IpPacket) -> OwnerAnswer,
     /** Where the flow goes, as the rules say. */
-    private val decide: (IpPacket, OwnerAnswer) -> Exit,
+    private val decide: (IpPacket, OwnerAnswer) -> FlowPlan,
     /** Which card each way out goes by. */
     private val choiceOf: () -> EgressChoice,
     /** Where the names are asked, when the gateway has its own. */
@@ -85,7 +87,10 @@ class FlowTable(
         scope.launch {
             try {
                 val owner = ownerOf(packet)
-                val exit = decide(packet, owner)
+                val plan = decide(packet, owner)
+                val exit = plan.exit
+                // 程序被指了卡，这条流就从那张卡出去：直连和代理都是。
+                val choice = choiceOf().forCard(plan.card)
                 when (exit) {
                     is Exit.Blocked -> {
                         onNote(
@@ -105,7 +110,7 @@ class FlowTable(
                             remoteAddress = packet.destinationAddress,
                             remotePort = packet.destinationPort,
                             exit = exit,
-                            choice = choiceOf(),
+                            choice = choice,
                             opener = opener,
                             scope = scope,
                             onNote = onNote
@@ -119,7 +124,7 @@ class FlowTable(
                             clientPort = packet.sourcePort,
                             remoteAddress = packet.destinationAddress,
                             remotePort = packet.destinationPort,
-                            choice = choiceOf(),
+                            choice = choice,
                             opener = opener,
                             scope = scope,
                             nameserver = nameserverOf(),
@@ -128,7 +133,7 @@ class FlowTable(
                     )
                 }
                 flows[key] = flow
-                publish(key, packet, exit, owner)
+                publish(key, packet, plan, owner)
 
                 when (flow) {
                     is Flow.Tcp -> flow.flow.onPacket(packet)
@@ -141,7 +146,7 @@ class FlowTable(
     }
 
     /** Write down a flow, so the window can show it. */
-    private fun publish(key: String, packet: IpPacket, exit: Exit, owner: OwnerAnswer) {
+    private fun publish(key: String, packet: IpPacket, plan: FlowPlan, owner: OwnerAnswer) {
         val who = when (owner) {
             is OwnerAnswer.Known -> owner.packages.joinToString(",")
             else -> "不知道"
@@ -151,8 +156,9 @@ class FlowTable(
             remote = packet.destinationAddress.hostAddress ?: "",
             port = packet.destinationPort,
             transport = if (packet.isTcp) "TCP" else "UDP",
-            exit = exit.label,
+            exit = plan.exit.label,
             owner = who,
+            card = plan.card?.toString() ?: "默认",
             startedAt = System.currentTimeMillis()
         )
         _records.value = (_records.value + record).takeLast(MAX_RECORDS)

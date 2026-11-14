@@ -24,6 +24,7 @@ import com.sdpong.proxiroute.packet.IpPacket
 import com.sdpong.proxiroute.probe.NetworkId
 import com.sdpong.proxiroute.probe.OwnerAnswer
 import com.sdpong.proxiroute.probe.UidResolver
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,15 +75,37 @@ class GatewayTunnelService : VpnService() {
         private const val PROTOCOL_UDP = 17
         private const val SWEEP_MILLIS = 15_000L
 
-        /** How many times a card is asked for before the flow gives up on it. */
-        private const val CARD_MISSES_BEFORE_FALLBACK = 3
+        /**
+         * How long the flow waits for the network of a card before it goes
+         * out by the network the machine uses on its own.
+         *
+         * The machine hands the network of a card over late: with the tunnel
+         * up, a request that is answered at once while no tunnel is running
+         * takes twenty seconds to be answered with one. Counting the tries
+         * instead of the time fell back three tries too early — the network
+         * of the card was on its way and the flow had already given up on it.
+         */
+        private const val CARD_WAIT_MS = 45_000L
 
         @Volatile
         var running: Boolean = false
             private set
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * Where the work of the gateway happens.
+     *
+     * The exception handler is the important part: a failure inside a flow
+     * is the failure of that flow and nobody else's. Without a handler the
+     * failure of a coroutine ends the process, and the gateway goes down
+     * with the machine's whole traffic on it — for one closed socket, which
+     * is the most ordinary thing that can happen to a connection.
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, failure ->
+        GatewaySettings.note(
+            "网关里出了一件事：${failure.javaClass.simpleName} ${failure.message ?: ""}"
+        )
+    })
     private var reader: Job? = null
     private var tunnel: ParcelFileDescriptor? = null
     private var table: FlowTable? = null
@@ -96,8 +119,28 @@ class GatewayTunnelService : VpnService() {
     /** The networks of the cards, asked for by the card they belong to. */
     private val cards by lazy { CardNetworks(this) { text -> GatewaySettings.note(text) } }
 
-    /** How many times a card was asked for and did not come. */
-    private val cardMisses = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+    /** When the network of a card was asked for, so the wait can be counted. */
+    private val cardAskedAt = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+
+    /** The cards whose network has already been asked for. */
+    private val cardAsked = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    /**
+     * Ask for the network of a card, and wait for it.
+     *
+     * Asking once is enough: the request stays alive, and the machine calls
+     * back when the network comes.
+     */
+    private fun askForCard(card: Int) {
+        if (!cardAsked.add(card)) return
+        cardAskedAt.putIfAbsent(card, System.currentTimeMillis())
+        scope.launch {
+            val network = cards.await(card, CARD_WAIT_MS)
+            GatewaySettings.note(
+                if (network == null) "卡 $card 的网还没起来" else "卡 $card 的网拿到了"
+            )
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -181,15 +224,13 @@ class GatewayTunnelService : VpnService() {
             .onFailure { GatewaySettings.note("说不了隧道下面是哪些网：${it.message}") }
         GatewaySettings.note("隧道下面：${under.map { NetworkId.of(it) }.joinToString(",")}")
 
-        // the cards the person has named are asked for right away: the
-        // network of a card takes a moment to come, and the traffic that
-        // leaves by that card has to find it waiting
-        GatewaySettings.config.value.cards.forEach { card ->
-            scope.launch {
-                val network = cards.networkFor(card)
-                GatewaySettings.note(
-                    if (network == null) "卡 $card 的网还没起来" else "卡 $card 的网拿到了"
-                )
+        // 网关开着的时候，人随时可能给一个程序指一张卡。
+        //
+        // 指到的卡要马上去要：那张网要一会儿才来（隧道开着的时候尤其慢），
+        // 等它来了再走这条流，比让流在那儿干等着强。
+        scope.launch {
+            GatewaySettings.config.collect { config ->
+                config.cards.forEach { card -> askForCard(card) }
             }
         }
 
@@ -267,14 +308,24 @@ class GatewayTunnelService : VpnService() {
     }
 
     /**
-     * Where the flow goes, as the rules say.
+     * Where the flow goes, as the rules say, and which card it leaves by.
      *
      * The rules are read by the engine that is the same one the macOS
      * version reads, so a rule means one thing in both.
+     *
+     * The card is a separate answer: a program that has been given a card
+     * leaves by that card, whatever the rules say about the way out. The
+     * card of the program is asked for before the rules are read, because
+     * it does not change the way out, only the card it goes out by.
      */
-    private fun decide(packet: IpPacket, owner: OwnerAnswer): Exit {
+    private fun decide(packet: IpPacket, owner: OwnerAnswer): FlowPlan {
         val config = GatewaySettings.config.value
-        if (config.globalDirect) return Exit.Direct
+        val packages = when (owner) {
+            is OwnerAnswer.Known -> owner.packages
+            else -> emptyList()
+        }
+        val card = AppCards.cardFor(config.appCards, packages)
+        if (config.globalDirect) return FlowPlan(Exit.Direct, card)
 
         val target = FlowTarget(
             address = packet.destinationAddress.hostAddress,
@@ -289,7 +340,7 @@ class GatewayTunnelService : VpnService() {
         val upstream = decision.upstream
         decision.note?.let { GatewaySettings.note(it) }
 
-        return when (upstream) {
+        val exit = when (upstream) {
             is RuleUpstream.Direct -> Exit.Direct
             is RuleUpstream.Blocked -> Exit.Blocked
             is RuleUpstream.Proxy -> {
@@ -326,6 +377,10 @@ class GatewayTunnelService : VpnService() {
                 }
             }
         }
+        if (card != null) {
+            GatewaySettings.note("这条流走卡 $card（程序 ${packages.joinToString(",")}）")
+        }
+        return FlowPlan(exit, card)
     }
 
     /**
@@ -361,17 +416,22 @@ class GatewayTunnelService : VpnService() {
                 // 这张卡的网络是问机器要来的：要来的那张才是这个 App 能绑的
                 val asked = cards.networkFor(card)
                 if (asked != null) {
-                    cardMisses.remove(card)
+                    cardAskedAt.remove(card)
                     return asked
                 }
                 // 要不来：机器不给这个 App 用这张卡的网（受限的网是别人的，
-                // 绑上去会被机器拒绝）。等几次，等不来就改走机器自己用的
-                // 那张网，并把这件事说清楚 —— 悄悄换一张卡是最糟的做法。
-                val misses = (cardMisses[card] ?: 0) + 1
-                cardMisses[card] = misses
-                if (misses < CARD_MISSES_BEFORE_FALLBACK) return null
-                if (cardMisses.remove(card) != null) {
-                    GatewaySettings.note("卡 $card 的网机器不给这个 App 用（受限），改走机器自己用的那张网")
+                // 绑上去会被机器拒绝），或者它只是来得慢。
+                //
+                // 等多久算数，不数试了几次：机器把一张卡的网络交出来是慢的，
+                // 隧道开着的时候尤其慢。数次数会在它来的路上就放弃。
+                val since = cardAskedAt.getOrPut(card) { System.currentTimeMillis() }
+                val waited = System.currentTimeMillis() - since
+                if (waited < CARD_WAIT_MS) return null
+                if (cardAskedAt.remove(card) != null) {
+                    GatewaySettings.note(
+                        "卡 $card 的网等了 ${waited / 1000} 秒还没起来" +
+                            "（这台机器不给这个 App 用这张卡），改走机器自己用的那张网"
+                    )
                 }
             }
             // 机器自己用的那张网：开隧道之前记下的那张。

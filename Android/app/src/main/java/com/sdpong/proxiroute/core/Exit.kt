@@ -62,4 +62,32 @@ data class EgressChoice(
         is Exit.Proxy -> proxyCard
         else -> directCard
     }
+
+    /**
+     * This choice with the card of one flow put first.
+     *
+     * A program that has been given a card leaves by that card, whichever
+     * way out it takes: a flow that goes through a proxy still has to reach
+     * the proxy by the card its program was given, or the two halves of the
+     * product would leave by two different cards without anyone asking.
+     *
+     * Null means nobody has given this flow a card of its own, and the
+     * choice stays as it was.
+     */
+    fun forCard(card: Int?): EgressChoice =
+        if (card == null) this else copy(directCard = card, proxyCard = card)
 }
+
+/**
+ * What a flow does, and which card it leaves by.
+ *
+ * The rules say what a flow does; the program behind it may say which card
+ * it leaves by. The two answers travel together, because the data plane
+ * opens one socket and that socket has to be on one card.
+ */
+data class FlowPlan(
+    /** The way out of this flow. */
+    val exit: Exit,
+    /** The card this flow leaves by, when its program has been given one. */
+    val card: Int? = null
+)

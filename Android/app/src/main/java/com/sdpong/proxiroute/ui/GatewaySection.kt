@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sdpong.proxiroute.core.AppCards
 import com.sdpong.proxiroute.core.GatewayConfig
 import com.sdpong.proxiroute.core.RuleText
 import com.sdpong.proxiroute.engine.ProxyEndpoint
@@ -45,6 +46,15 @@ class GatewayForm(private val context: Context) {
     var proxyPassword by mutableStateOf("")
     var rules by mutableStateOf("")
 
+    /**
+     * The card the traffic of a program leaves by.
+     *
+     * One line per program: the name of the package and the subscription of
+     * the card, separated by an equals sign. A name may end with a star and
+     * then it covers the tree under it.
+     */
+    var appCards by mutableStateOf("")
+
     /** The name of the proxy the rules point at. */
     val proxyId = PROXY_ID
 
@@ -67,6 +77,7 @@ class GatewayForm(private val context: Context) {
         return GatewayConfig(
             directCard = directCard,
             proxyCard = proxyCard,
+            appCards = AppCards.parse(appCards.lines()),
             globalDirect = globalDirect,
             rules = RuleText.parse(rules.lines()),
             proxies = proxies
@@ -84,6 +95,7 @@ class GatewayForm(private val context: Context) {
         proxyUser = prefs.getString(KEY_PROXY_USER, "").orEmpty()
         proxyPassword = prefs.getString(KEY_PROXY_PASSWORD, "").orEmpty()
         rules = prefs.getString(KEY_RULES, "").orEmpty()
+        appCards = prefs.getString(KEY_APP_CARDS, "").orEmpty()
     }
 
     fun save() {
@@ -98,6 +110,7 @@ class GatewayForm(private val context: Context) {
             .putString(KEY_PROXY_USER, proxyUser)
             .putString(KEY_PROXY_PASSWORD, proxyPassword)
             .putString(KEY_RULES, rules)
+            .putString(KEY_APP_CARDS, appCards)
             .apply()
     }
 
@@ -113,6 +126,7 @@ class GatewayForm(private val context: Context) {
         private const val KEY_PROXY_USER = "proxy_user"
         private const val KEY_PROXY_PASSWORD = "proxy_password"
         private const val KEY_RULES = "rules"
+        private const val KEY_APP_CARDS = "app_cards"
     }
 }
 
@@ -209,6 +223,21 @@ fun GatewaySection(
                     "代理出口：${form.proxyCard?.let { "卡$it" } ?: "同直连"}",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Text(text = "按程序指定卡", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+            Text(
+                text = "一行一条：包名=订阅号。留空就是都不指定。" +
+                    "名字后面可以加星号，那样管的是它底下的整棵树。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = form.appCards,
+                onValueChange = { form.appCards = it; form.save() },
+                label = { Text("按程序指定卡") },
+                placeholder = { Text("com.tencent.mm=3\ncom.facebook.katana=4") },
+                modifier = Modifier.fillMaxWidth()
             )
 
             Text(text = "代理服务器", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)

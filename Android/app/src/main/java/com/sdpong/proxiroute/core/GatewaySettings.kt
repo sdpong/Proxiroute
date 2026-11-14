@@ -19,6 +19,14 @@ data class GatewayConfig(
     val directCard: Int? = null,
     /** The card the traffic that goes through the proxy leaves by. */
     val proxyCard: Int? = null,
+    /**
+     * The card the traffic of a program leaves by.
+     *
+     * A program named here leaves by the card written next to it, whatever
+     * the rules say about the way out. This is the part of the second axis
+     * that belongs to the program instead of to the flow.
+     */
+    val appCards: Map<String, Int> = emptyMap(),
     /** Where the names are asked, when the gateway has its own. */
     val nameserver: String? = null,
     /** When this is on, the rules are not read and everything goes straight out. */
@@ -30,9 +38,15 @@ data class GatewayConfig(
     /** The cards the two ways out leave by. */
     val choice: EgressChoice get() = EgressChoice(directCard, proxyCard)
 
-    /** The cards this gateway uses, the ones the person has named. */
+    /**
+     * The cards this gateway uses, the ones the person has named.
+     *
+     * The cards that programs have been given are in here too: the network
+     * of a card takes a moment to come, and the traffic that leaves by that
+     * card has to find it waiting.
+     */
     val cards: List<Int>
-        get() = listOfNotNull(directCard, proxyCard).distinct()
+        get() = (listOfNotNull(directCard, proxyCard) + appCards.values).distinct()
 }
 
 /**
