@@ -407,24 +407,32 @@ enum GatewayFilter {
         }
 
         // the file is checked before it is loaded
-        let check = ToolRunner.run("/sbin/pfctl", ["-n", "-f", gatewayRulesPath])
-        if let check, check.wasRefused {
+        //
+        // A tool that could not be started at all is a refusal as well: the
+        // rules would not be in the filter, and the helper would say that the
+        // gateway is on.
+        guard let check = ToolRunner.run("/sbin/pfctl", ["-n", "-f", gatewayRulesPath]) else {
+            return .failure(Failure("The filter could not be asked whether it would take these rules."))
+        }
+        if check.wasRefused {
             return .failure(Failure("The filter would not take these rules: \(check.text)"))
         }
 
         // the rules go in
-        let load = ToolRunner.run("/sbin/pfctl", ["-f", gatewayRulesPath])
-        if let load, load.wasRefused {
+        guard let load = ToolRunner.run("/sbin/pfctl", ["-f", gatewayRulesPath]) else {
+            return .failure(Failure("The filter could not be asked to take these rules."))
+        }
+        if load.wasRefused {
             return .failure(Failure("The filter refused these rules: \(load.text)"))
         }
 
         // the filter has to be on for the rules to do anything
         if !filterEnabled() {
             let enableFilter = ToolRunner.run("/sbin/pfctl", ["-E"])
-            if let enableFilter, enableFilter.wasRefused {
+            if enableFilter?.wasRefused ?? true {
                 // the filter could not be turned on: the rules are in place
                 // but nothing is going through them
-                return .failure(Failure("The filter could not be turned on: \(enableFilter.text)"))
+                return .failure(Failure("The filter could not be turned on: \(enableFilter?.text ?? "the filter could not be asked.")"))
             }
             // the gateway mode turned the filter on, so it is the one that has
             // to turn it off again
@@ -433,11 +441,11 @@ enum GatewayFilter {
 
         // and the machine has to forward
         let forward = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=1"])
-        if let forward, forward.wasRefused {
+        if forward?.wasRefused ?? true {
             // the rules are in place and the traffic of the network is
             // taken in, but it is not forwarded anywhere: the machine is
             // not a router, so the traffic goes nowhere
-            return .failure(Failure("The forwarding of the machine could not be turned on: \(forward.text)"))
+            return .failure(Failure("The forwarding of the machine could not be turned on: \(forward?.text ?? "the machine could not be asked.")"))
         }
 
         return .success("The gateway is on.")
@@ -497,8 +505,28 @@ enum GatewayFilter {
 // descriptors within the hour - and a helper that cannot open a file cannot
 // write the rules of the gateway.
 extension ToolRunner.Answer {
+    // Whether the tool refused to do what it was asked.
+    //
+    // The exit code is the first thing that is looked at: pfctl returns 1
+    // when it refuses a file of rules, and says the reason on the error
+    // output. Before, only the words were looked at, and a reason that was
+    // not one of the four words below was **not a refusal** -
+    // the helper then said that the gateway was on while the filter had
+    // refused the rules and the traffic of the network was going straight to
+    // the router of the network.
+    //
+    // The words are looked at as well, because pfctl returns 0 when it cannot
+    // read the filter at all: "pfctl: /dev/pf: Permission denied" is said and
+    // the code is 0 all the same.
+    //
+    // The words are looked for in the case the tool says them in: the reason
+    // of a rule that cannot be read is said in small letters
+    // ("syntax error"), and a helper that only looked for "Syntax error"
+    // would not see it.
     var wasRefused: Bool {
+        if !succeeded { return true }
         return text.contains("pf rules not loaded")
+            || text.contains("syntax error")
             || text.contains("Syntax error")
             || text.contains("Permission denied")
             || text.contains("Operation not permitted")

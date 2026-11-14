@@ -154,6 +154,40 @@ if let web, let again = line("no rdr on en0 to 192.168.1.134"),
     check("the traffic of the clients is taken in before that rule", indexWeb < indexAgain)
 }
 
+
+// ---------------------------------------------------------------------------
+// Did the filter take the rules, or did it refuse them?
+//
+// pfctl returns 1 when it refuses a file of rules, and says the reason on the
+// error output. Before, only the words were looked at, and a reason that was
+// not one of the four words was not a refusal at all: the helper then said
+// that the gateway was on while the filter had refused the rules.
+//
+// The reasons are the ones pfctl really says. The reason of a rule that
+// cannot be read is said in small letters.
+// ---------------------------------------------------------------------------
+
+check("a filter that says the rules were not loaded is a refusal",
+      ToolRunner.Answer(status: 0, text: "pf rules not loaded").wasRefused)
+
+check("a rule that cannot be read is a refusal",
+      ToolRunner.Answer(status: 0, text: "/var/run/x.pf:2: syntax error").wasRefused)
+
+check("a filter that cannot be read is a refusal",
+      ToolRunner.Answer(status: 0, text: "pfctl: /dev/pf: Permission denied").wasRefused)
+
+check("a tool that was not allowed to do it is a refusal",
+      ToolRunner.Answer(status: 0, text: "pfctl: Operation not permitted").wasRefused)
+
+check("a tool that returned an error is a refusal, whatever it said",
+      ToolRunner.Answer(status: 1, text: "Rules must be in order: options, normalization, queueing, translation, filtering").wasRefused)
+
+check("a tool that said nothing and failed is a refusal",
+      ToolRunner.Answer(status: 1, text: "").wasRefused)
+
+check("a tool that did its work is not a refusal",
+      !ToolRunner.Answer(status: 0, text: "rdr pass on en0 proto udp from 192.168.1.0/24 to any port 53 -> 192.168.1.134 port 18081").wasRefused)
+
 if fails > 0 {
     print("\(fails) check(s) failed")
     exit(1)
