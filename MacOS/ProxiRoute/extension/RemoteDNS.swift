@@ -35,6 +35,8 @@ enum RemoteDNS {
     // a server that did not answer is not asked again for a while, so that a
     // dead proxy does not add a timeout to every query
     private static var pausedUntil: [Socks5RelayEndpoint: TimeInterval] = [:]
+    // how many times in a row a server was not reached
+    private static var failures: [Socks5RelayEndpoint: Int] = [:]
     private static let pause: TimeInterval = 30
 
     // how many servers are asked at the same time.
@@ -111,10 +113,26 @@ enum RemoteDNS {
     // reached through the proxy. nil when there is no way to ask.
     static func answer(query: Data, name: String, policy: DNSPolicy) -> Data? {
         let resolvers = policy.remoteResolverAddresses
-        guard !resolvers.isEmpty else { return nil }
+        guard !resolvers.isEmpty else {
+            // A name that cannot be asked is not the same as a name that was
+            // asked and got no answer. Before, this was silent.
+            ProviderDiagnostics.note("DNS remote: no resolver is configured to ask \(name)",
+                                     atMostEvery: RemoteDNS.sayInterval, key: "noresolver:\(name)")
+            return nil
+        }
         let endpoints = DNSRelayStore.shared.endpoints
         guard !endpoints.isEmpty else {
             ProviderDiagnostics.note("DNS remote: no server can carry the question")
+            return nil
+        }
+        // Every server that is left alone for a moment cannot be asked. When
+        // that is all of them, the name is not asked at all, and the answer of
+        // the network is what the program gets. It is worth saying, because
+        // the wait is the reason and the wait is short now.
+        let asked = endpoints.filter { !RemoteDNS.isPaused($0) }
+        guard !asked.isEmpty else {
+            ProviderDiagnostics.note("DNS remote: every server is left alone for a moment, \(name) was not asked",
+                                     atMostEvery: RemoteDNS.sayInterval, key: "allpaused:\(name)")
             return nil
         }
 
@@ -198,6 +216,10 @@ enum RemoteDNS {
             lock.lock()
             preferred = server
             lock.unlock()
+            // the server answered: it is there, and the next failure is a new
+            // one. The wait of the last failure is over, and the count of the
+            // failures starts again.
+            RemoteDNS.forgive(server)
         }
         return answer
     }
@@ -307,7 +329,7 @@ enum RemoteDNS {
         let fresh = Socks5UDPRelay(endpoint: endpoint)
         guard fresh.open(timeout: RemoteDNS.openWait) else {
             lock.lock()
-            pausedUntil[endpoint] = now + pause
+            pausedUntil[endpoint] = now + pauseFor(endpoint: endpoint)
             lock.unlock()
             return nil
         }
@@ -333,6 +355,34 @@ enum RemoteDNS {
     }
 
     // A server that did not answer is not asked again for a while.
+    //
+    // The first wait is short, and it grows with every failure.
+    //
+    // A server that is not there yet is the normal case right after the tunnel
+    // comes up: the proxy server of the profile is often still starting, and
+    // the relay cannot be opened. With one flat wait of thirty seconds, that
+    // single failure costs every name of the machine half a minute of
+    // resolution: the names are answered by the resolver of the network, which
+    // does not know them, and the browser says that the sites do not exist.
+    // That is the difference between "the site is down" and "the app gave up
+    // on the site for half a minute", and it is why the wait starts small.
+    private static func pauseFor(endpoint: Socks5RelayEndpoint) -> TimeInterval {
+        let count = (failures[endpoint] ?? 0) + 1
+        failures[endpoint] = count
+        switch count {
+        case 1: return 3
+        case 2: return 10
+        default: return RemoteDNS.pause
+        }
+    }
+
+    // A server that did not answer is not asked again for a while, so that it
+    // does not add a timeout to every name.
+    //
+    // The server that got the question and had no answer for it is not left
+    // alone: it is there, it simply does not know the name. Such a name is
+    // the usual answer for the names of a local network, and it must not cost
+    // the servers that do answer a timeout of their own.
     private static func pause(_ endpoint: Socks5RelayEndpoint) {
         lock.lock()
         defer { lock.unlock() }
@@ -341,9 +391,27 @@ enum RemoteDNS {
         // the round that failed to reach it asks about it again and again,
         // and every one of those asks would push the moment back
         if let until = pausedUntil[endpoint], until > now { return }
-        pausedUntil[endpoint] = now + pause
+        pausedUntil[endpoint] = now + pauseFor(endpoint: endpoint)
         relays[endpoint]?.close()
         relays[endpoint] = nil
+    }
+
+    // A server that answered is there, and the next failure is a new one: the
+    // count of the failures is forgotten and the wait is over.
+    private static func forgive(_ endpoint: Socks5RelayEndpoint) {
+        lock.lock()
+        pausedUntil[endpoint] = nil
+        failures[endpoint] = nil
+        lock.unlock()
+    }
+
+    // Is this server left alone for a moment?
+    private static func isPaused(_ endpoint: Socks5RelayEndpoint) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let until = pausedUntil[endpoint] else { return false }
+        return until > now
     }
 
     // Forgets everything. It is called when the tunnel stops.
@@ -353,6 +421,7 @@ enum RemoteDNS {
         for relay in relays.values { relay.close() }
         relays.removeAll()
         pausedUntil.removeAll()
+        failures.removeAll()
         reachable.removeAll()
         preferred = nil
     }

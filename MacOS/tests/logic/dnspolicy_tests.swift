@@ -249,5 +249,43 @@ do {
       DNSPolicySettings.formatList(["a.test", "*.b.test"]) == "a.test\n*.b.test")
 }
 
+// Why the empty answer of the resolver of the machine is not used, and the name
+// is not asked again.
+//
+// This is the decision that was silent: the name was not asked again and
+// nothing was written anywhere, so the browser said that the site does not
+// exist and the log said nothing at all. A reason that can be read is worth
+// more than a boolean that cannot.
+var fallback = DNSPolicy()
+fallback.mode = .remote
+fallback.excludedDomains = ["localhost", "*.local"]
+t("a name that is not excluded is asked again",
+  fallback.remoteFallbackReason(name: "www.okx.com", excluded: false) == nil)
+t("an excluded name is not asked again",
+  fallback.remoteFallbackReason(name: "www.okx.com", excluded: true) != nil)
+t("a name on the exclusion list is not asked again",
+  fallback.remoteFallbackReason(name: "printer.local", excluded: false) != nil)
+t("an answer without a name is not asked again",
+  fallback.remoteFallbackReason(name: nil, excluded: false) != nil)
+t("an answer with an empty name is not asked again",
+  fallback.remoteFallbackReason(name: "", excluded: false) != nil)
+
+// the modes that do not resolve names remotely say so
+fallback.mode = .system
+t("the system mode does not ask again",
+  fallback.remoteFallbackReason(name: "www.okx.com", excluded: false) != nil)
+fallback.mode = .local
+t("the local mode does not ask again",
+  fallback.remoteFallbackReason(name: "www.okx.com", excluded: false) != nil)
+
+// the reason is the one that matters: the mode is what was wrong
+fallback.mode = .system
+let reason = fallback.remoteFallbackReason(name: "www.okx.com", excluded: false) ?? ""
+t("the reason names the mode", reason.contains("remotely"))
+fallback.mode = .remote
+fallback.excludedDomains = ["*.local"]
+let excludedReason = fallback.remoteFallbackReason(name: "printer.local", excluded: false) ?? ""
+t("the reason names the exclusion list", excludedReason.contains("exclusion"))
+
 print(fails == 0 ? "dns policy tests: ALL PASS" : "dns policy tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

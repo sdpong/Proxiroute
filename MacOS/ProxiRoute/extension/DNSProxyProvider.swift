@@ -78,8 +78,29 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // start with a clean map so old browsing domains don't linger on disk
         DNSMapStore.shared.clear()
         ProviderDiagnostics.note("DNS proxy starting")
+        // what the policy of this provider really is.
+        //
+        // The policy reaches the extension in a way that depends on the build:
+        // the app can send it in a message, and it can be written in a file that
+        // both processes read. A build that is not signed by a developer can use
+        // neither of them, and then the extension works with the default policy
+        // - and the default policy does not resolve names remotely.
+        //
+        // The difference between the two is worth a line of its own: it is the
+        // difference between "the resolver of the network does not know this
+        // name" and "the name was never asked".
+        ProviderDiagnostics.note(DNSProxyProvider.policySummary())
         writeStatus(running: true)
         completionHandler(nil)
+    }
+
+    // The policy of this provider, in one line, for the log.
+    private static func policySummary() -> String {
+        let policy = DNSPolicyStore.shared.policy
+        let resolvers = policy.remoteResolverAddresses.map { $0.host }.joined(separator: ", ")
+        let servers = DNSRelayStore.shared.endpoints.map { $0.label }.joined(separator: ", ")
+        return "DNS policy: mode \(policy.mode.rawValue), remote resolvers [\(resolvers)], "
+            + "\(policy.excludedDomains.count) excluded name(s), servers [\(servers)]"
     }
 
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -254,14 +275,33 @@ class DNSProxyProvider: NEDNSProxyProvider {
                         // reached through the proxy.
                         needsRemote = true
                     }
-                    if needsRemote, self?.asksRemotely(response: response, excluded: excluded) == true {
-                        // The question goes out to the other side of the world
-                        // and the answer is waited for with a limit: the
-                        // program that asked must not wait for ever, and the
-                        // answer of this Mac is written when there is none.
-                        let answered = self?.answerRemotely(response: response, excluded: excluded)
-                        flow.writeDatagrams([answered ?? response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
-                        continue
+                    if needsRemote {
+                        // The answer of the resolver of this machine is empty, so the
+                        // name has to be asked again from a resolver that is reached
+                        // through the proxy.
+                        //
+                        // When it is not asked again, the reason is said out loud.
+                        // Before, nothing was written: the empty answer of the
+                        // network was handed to the program that asked, and the
+                        // browser said that the site does not exist - with no
+                        // trace anywhere of the fact that the name was never
+                        // asked a second time. That is the hardest kind of fault
+                        // to find, so it is written down now.
+                        let name = DNSParser.questionName(response)
+                        let reason = DNSPolicyStore.shared.policy.remoteFallbackReason(name: name, excluded: excluded)
+                        if let reason {
+                            ProviderDiagnostics.note("DNS: \(name ?? "a name") is not asked again: \(reason)",
+                                                     atMostEvery: DNSProxyProvider.sayInterval,
+                                                     key: "skip:\(name ?? "-")")
+                        } else {
+                            // The question goes out to the other side of the world
+                            // and the answer is waited for with a limit: the
+                            // program that asked must not wait for ever, and the
+                            // answer of this Mac is written when there is none.
+                            let answered = self?.answerRemotely(response: response, excluded: excluded)
+                            flow.writeDatagrams([answered ?? response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                            continue
+                        }
                     }
                     flow.writeDatagrams([response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
                 }
@@ -300,16 +340,6 @@ class DNSProxyProvider: NEDNSProxyProvider {
             defer { lock.unlock() }
             return stored
         }
-    }
-
-    // Is this a name that has to be asked somewhere else?
-    private func asksRemotely(response: Data, excluded: Bool) -> Bool {
-        guard !excluded else { return false }
-        let policy = DNSPolicyStore.shared.policy
-        guard policy.resolvesRemotely, let name = DNSParser.questionName(response) else { return false }
-        // the exclusion list is about names, not about the query that carried
-        // them: the name of this answer is the one that decides
-        return !policy.isExcluded(name)
     }
 
     // Asks a name again, this time from a resolver that is reached through the

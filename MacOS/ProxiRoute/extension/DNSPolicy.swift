@@ -96,6 +96,32 @@ struct DNSPolicy {
         return mode == .remote
     }
 
+    // Why the answer of the resolver of this machine is not used, when it is not.
+    //
+    // nil means the name is asked again from a resolver that is reached through
+    // the proxy. The reason is spelled out when it is not.
+    //
+    // It matters because an answer that is empty and is not asked again is the
+    // thing that is the hardest to find afterwards: the person sees a name that
+    // does not resolve, and the log says nothing at all. The resolver of the
+    // network answers "no such name" or an empty answer for every name it
+    // does not know, and those names have to be asked again from somewhere
+    // else - otherwise the browser says that the site does not exist, and the
+    // app cannot say why.
+    func remoteFallbackReason(name: String?, excluded: Bool) -> String? {
+        // an excluded name is never asked again: no proxy server may learn it
+        if excluded { return "the name is on the exclusion list" }
+        // the remote mode is the one that says the proxy server resolves names.
+        // the other two modes say that the resolver of this machine answers,
+        // and an answer it cannot give is the answer of the network.
+        guard resolvesRemotely else { return "the policy does not resolve names remotely" }
+        // the answer has to say which name it is about, or it cannot be asked
+        // again: the question is built out of the question of the answer
+        guard let name, !name.isEmpty else { return "the answer carries no name" }
+        if isExcluded(name) { return "the name is on the exclusion list" }
+        return nil
+    }
+
     // does this name match the exclusion list?
     func isExcluded(_ domain: String) -> Bool {
         let name = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
