@@ -94,4 +94,22 @@ expect(LocalAddress.ipv6Bytes("::ffff:192.168.0.1")?.prefix(10) == [0, 0, 0, 0, 
 expect(LocalAddress.ipv6Bytes("12345::") == nil, "a group of five digits is not an address")
 expect(LocalAddress.ipv6Bytes("1::2::3") == nil, "two :: are not an address")
 
+// Whether a proxy can carry the traffic to a destination.
+//
+// The resolver of this network is the case that decides: a proxy on this
+// machine can ask it (and answers the dns of the machine itself), a proxy on
+// the internet cannot.
+expect(LocalAddress.proxyCanReach(destination: "192.168.254.254", port: 53, proxyHost: "127.0.0.1"),
+       "a proxy on this machine can carry the dns to the router")
+expect(!LocalAddress.proxyCanReach(destination: "fd46:f2b5:48cc::1", port: 53, proxyHost: "127.0.0.1"),
+       "a proxy on this machine cannot carry the dns to the resolver of the app")
+expect(!LocalAddress.proxyCanReach(destination: "192.168.254.254", port: 53, proxyHost: "1.2.3.4"),
+       "a proxy on the internet cannot carry the dns to the router")
+expect(LocalAddress.proxyCanReach(destination: "192.168.254.254", port: 53, proxyHost: "192.168.1.9"),
+       "a proxy in the network can carry the dns to the router")
+expect(LocalAddress.proxyCanReach(destination: "104.18.43.174", port: 443, proxyHost: "1.2.3.4"),
+       "a proxy on the internet carries the traffic of the internet")
+expect(!LocalAddress.proxyCanReach(destination: "127.0.0.1", port: 8080, proxyHost: "127.0.0.1"),
+       "the loopback never goes to a proxy")
+
 print("local address tests: ALL PASS")

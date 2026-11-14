@@ -132,6 +132,35 @@ enum LocalAddress {
         return false
     }
 
+    // Whether a proxy at that address can carry the traffic to that
+    // destination.
+    //
+    // Two cases are refused:
+    //
+    //   - the destination is an address that only this machine can reach: the
+    //     answer would have to come back through the proxy, and there is no
+    //     such path;
+    //   - the destination is the resolver of this network (port 53) and the
+    //     proxy is not in this network: a proxy on the internet cannot ask
+    //     the resolver of the router, so the query waits for ever.
+    //
+    // A proxy that runs on this machine or in this network can reach both, and
+    // such a proxy is also the one that answers the dns of the machine itself:
+    // a query that goes through it is answered by the resolver of the proxy,
+    // which is the answer the person wants. A proxy on the internet would
+    // leave the query to the resolver of the router, and that resolver may
+    // answer with a lie - which is why the dns of a program whose rule names
+    // such a proxy goes out directly, where the name is at least remembered
+    // and the proxy is given the name to resolve.
+    static func proxyCanReach(destination: String, port: UInt16, proxyHost: String) -> Bool {
+        if isLocalOnly(destination) { return false }
+        if port == 53 && isLocal(destination) {
+            // the proxy has to be able to ask the resolver of this network
+            return isLocal(proxyHost) || isLocalOnly(proxyHost)
+        }
+        return true
+    }
+
     // 192.168.0.1 -> [192, 168, 0, 1]
     static func ipv4Bytes(_ text: String) -> [UInt8]? {
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)

@@ -219,6 +219,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
             fresh.setReadHandler({ [weak self] responses, _ in
                 guard let responses = responses else { return }
                 for response in responses {
+                    var needsRemote = false
                     if let parsed = DNSParser.parse(response) {
                         // an excluded name must not become a proxy destination, so
                         // it is not recorded at all
@@ -229,12 +230,125 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                 ProviderDiagnostics.note("DNS answer: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
                             }
                         }
+                        // An address that only means something on this machine
+                        // cannot be the address the proxy connects to.
+                        //
+                        // Some resolvers answer a name with such an address: a
+                        // resolver inside China answers some names of the sites
+                        // that are served from abroad with a link-local address
+                        // that leads nowhere. The traffic would never arrive,
+                        // so the name is asked again from a resolver that is
+                        // reached through the proxy.
+                        needsRemote = !parsed.ips.isEmpty
+                            && parsed.ips.allSatisfy { LocalAddress.isLocalOnly($0) }
+                    } else {
+                        // The resolver of this Mac has nothing to say about this
+                        // name.
+                        //
+                        // Many resolvers only answer for the names they know: a
+                        // resolver inside China answers "no such name" for a name
+                        // that a resolver outside can see, and the app gives up
+                        // before it ever opens a connection. The remote mode says
+                        // that the proxy server is the one that resolves the name,
+                        // so the name is asked again from a resolver that is
+                        // reached through the proxy.
+                        needsRemote = true
                     }
+                    if needsRemote, self?.asksRemotely(response: response, excluded: excluded) == true {
+                        // The question goes out to the other side of the world
+                        // and the answer is waited for with a limit: the
+                        // program that asked must not wait for ever, and the
+                        // answer of this Mac is written when there is none.
+                        let answered = self?.answerRemotely(response: response, excluded: excluded)
+                        flow.writeDatagrams([answered ?? response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                        continue
+                    }
+                    flow.writeDatagrams([response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
                 }
-                flow.writeDatagrams(responses, sentBy: [NWEndpoint](repeating: server, count: responses.count)) { _ in }
                 self?.writeStatus(running: true)
             }, maxDatagrams: 16)
         })
         session?.writeDatagram(query) { _ in }
+    }
+
+    // The queue the questions that go to the other side of the world are asked
+    // on. It takes many at the same time: one slow answer must not hold up
+    // the questions of the other programs.
+    private static let remoteQueue = DispatchQueue(label: "com.sdpong.proxiroute.dns.remote",
+                                                   qos: .utility,
+                                                   attributes: .concurrent)
+
+    // How long the answer of the other side of the world is waited for.
+    private static let remoteWait: TimeInterval = 3
+
+    // An answer that is on its way. It is written by the thread that asked,
+    // and read by the thread that waits for it.
+    private final class AnswerBox {
+        private let lock = NSLock()
+        private var stored: Data?
+
+        func set(_ data: Data?) {
+            lock.lock()
+            stored = data
+            lock.unlock()
+        }
+
+        var value: Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+    }
+
+    // Is this a name that has to be asked somewhere else?
+    private func asksRemotely(response: Data, excluded: Bool) -> Bool {
+        guard !excluded else { return false }
+        let policy = DNSPolicyStore.shared.policy
+        guard policy.resolvesRemotely, let name = DNSParser.questionName(response) else { return false }
+        // the exclusion list is about names, not about the query that carried
+        // them: the name of this answer is the one that decides
+        return !policy.isExcluded(name)
+    }
+
+    // Asks a name again, this time from a resolver that is reached through the
+    // proxy. The answer of that resolver is what the app gets.
+    //
+    // It is the answer of the proxy's side of the world: the query travels
+    // through the proxy, so the network of this machine never sees it, and the
+    // resolver that answers is one that knows the name.
+    private func answerRemotely(response: Data, excluded: Bool) -> Data? {
+        guard !excluded else { return nil }
+        let policy = DNSPolicyStore.shared.policy
+        guard policy.resolvesRemotely, let name = DNSParser.questionName(response) else { return nil }
+        // the exclusion list is about names, not about the query that carried
+        // them: the name of this answer is the one that decides
+        guard !policy.isExcluded(name) else { return nil }
+        // the question of the answer is the question to ask again
+        guard let query = DNSParser.query(from: response) else { return nil }
+
+        ProviderDiagnostics.note("DNS remote: asking \(name) again from a resolver that is reached through the proxy")
+        let box = AnswerBox()
+        let group = DispatchGroup()
+        DNSProxyProvider.remoteQueue.async(group: group) { [weak self] in
+            box.set(RemoteDNS.answer(query: query, name: name, policy: policy))
+            self?.writeStatus(running: true)
+        }
+        // the answer is waited for with a limit: the program that asked must
+        // not wait for ever
+        let waited = group.wait(timeout: .now() + DNSProxyProvider.remoteWait)
+        guard waited == .success else {
+            ProviderDiagnostics.note("DNS remote: no answer for \(name) in time")
+            return nil
+        }
+        guard let answer = box.value else {
+            ProviderDiagnostics.note("DNS remote: no answer for \(name)")
+            return nil
+        }
+        // the answer has to be about the name that was asked for
+        guard let parsed = DNSParser.parse(answer) else { return nil }
+        DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
+        counters.countAnswer(name: parsed.domain, addresses: parsed.ips)
+        ProviderDiagnostics.note("DNS answer from the proxy: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
+        return answer
     }
 }

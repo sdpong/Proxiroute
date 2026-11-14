@@ -65,6 +65,50 @@ enum DNSParser {
         return qname.lowercased()
     }
 
+    // The code of a response: 0 is no error, 2 is "the server failed", 3 is
+    // "no such name", 5 is "the server refuses to answer".
+    //
+    // It is what tells an empty answer apart from a wrong one. A resolver
+    // that does not know a name answers with code 0 and no records at all,
+    // and that is not the same as a resolver that says the name does not
+    // exist.
+    static func responseCode(_ data: Data) -> Int? {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return nil }
+        return Int(b[3]) & 0x0F
+    }
+
+    // Does the answer carry an address of any kind?
+    static func hasAddress(_ data: Data) -> Bool {
+        return parse(data) != nil
+    }
+
+    // The query that a response answers.
+    //
+    // A response that carries no answer still has the question in it, and the
+    // question is what has to be asked again somewhere else when the resolver
+    // of this Mac has nothing to say. The id has to stay the same, or the
+    // client will not recognize the answer that comes back.
+    static func query(from response: Data) -> Data? {
+        let b = [UInt8](response)
+        guard b.count >= 12 else { return nil }
+        let qdCount = Int(b[4]) << 8 | Int(b[5])
+        guard qdCount >= 1 else { return nil }
+
+        var i = 12
+        guard skipName(b, &i), i + 4 <= b.count else { return nil }
+        i += 4
+
+        var out = [UInt8](b[0..<12])
+        out[2] = 0x01                 // recursion desired
+        out[3] = 0x00                 // no error
+        out[6] = 0; out[7] = 0       // no answers
+        out[8] = 0; out[9] = 0       // no records of the authority
+        out[10] = 0; out[11] = 0     // no additional records
+        out.append(contentsOf: b[12..<i])
+        return Data(out)
+    }
+
     // An answer in which every address points at one place.
     //
     // The gateway mode gives the clients of the network the address of this

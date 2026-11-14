@@ -55,6 +55,9 @@ struct DNSPolicySettings: Equatable {
     var autoDetectUpstream: Bool = true
     // the proxy server always gets the name, whatever its own setting says
     var leakProtection: Bool = false
+    // the resolvers that are asked when a name has to be resolved from
+    // somewhere else. they are reached through the proxy
+    var remoteResolvers: [String] = ["1.1.1.1", "8.8.8.8"]
 
     func toDictionary() -> [String: Any] {
         return [
@@ -62,7 +65,8 @@ struct DNSPolicySettings: Equatable {
             "excludedDomains": excludedDomains,
             "upstreamResolvers": upstreamResolvers,
             "autoDetectUpstream": autoDetectUpstream,
-            "leakProtection": leakProtection
+            "leakProtection": leakProtection,
+            "remoteResolvers": remoteResolvers
         ]
     }
 
@@ -82,6 +86,9 @@ struct DNSPolicySettings: Equatable {
         }
         if let flag = dict["leakProtection"] as? Bool {
             settings.leakProtection = flag
+        }
+        if let list = dict["remoteResolvers"] as? [String] {
+            settings.remoteResolvers = list
         }
         return settings
     }
@@ -106,6 +113,9 @@ struct DNSPolicySettings: Equatable {
             parts.append(L10n.f("resolvers %@", upstreamResolvers.joined(separator: ", ")))
         } else {
             parts.append(L10n.t("the resolver of the system"))
+        }
+        if mode == .remote && !remoteResolvers.isEmpty {
+            parts.append(L10n.f("remote resolvers %@", remoteResolvers.joined(separator: ", ")))
         }
         if !excludedDomains.isEmpty {
             parts.append(L10n.f("%@ excluded name(s)", "\(excludedDomains.count)"))

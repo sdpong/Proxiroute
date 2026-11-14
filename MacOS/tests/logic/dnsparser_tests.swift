@@ -78,5 +78,35 @@ t("a response without answers is not parsed", DNSParser.parse(response("example.
 // a query is not an answer
 t("a query has no answers", DNSParser.parse(query("example.com")) == nil)
 
+// the code of a response
+t("a normal response has the code no error", DNSParser.responseCode(response("example.com", ipv4: "1.2.3.4", ipv6: nil)) == 0)
+t("a short buffer has no code", DNSParser.responseCode(Data([0x01])) == nil)
+
+// an answer that carries no record at all: the resolver knows the question but
+// has nothing to say about the name
+var empty = header(id: 0x1234, flags: 0x8180, qd: 1, an: 0)
+empty += wireName("www.okx.com")
+empty += [0x00, 0x01, 0x00, 0x01]
+t("an empty answer has no address", !DNSParser.hasAddress(Data(empty)))
+t("an answer with a record has an address", DNSParser.hasAddress(response("example.com", ipv4: "1.2.3.4", ipv6: nil)))
+
+// the query of a response: it is what has to be asked again somewhere else
+if let rebuilt = DNSParser.query(from: Data(empty)) {
+    t("the rebuilt query keeps the id", Array(rebuilt[0..<2]) == [0x12, 0x34])
+    t("the rebuilt query asks for recursion", Array(rebuilt[2..<4]) == [0x01, 0x00])
+    t("the rebuilt query has no answers", Array(rebuilt[6..<8]) == [0x00, 0x00])
+    t("the rebuilt query asks the same name", DNSParser.questionName(rebuilt) == "www.okx.com")
+    t("the rebuilt query is a question, not an answer", DNSParser.parse(rebuilt) == nil)
+    t("the rebuilt query asks for the same kind", Array(rebuilt.suffix(4)) == [0x00, 0x01, 0x00, 0x01])
+} else {
+    t("the query of a response is rebuilt", false)
+}
+t("a short buffer has no query", DNSParser.query(from: Data([0x01, 0x02])) == nil)
+if let rebuilt = DNSParser.query(from: query("example.com")) {
+    t("a question can be rebuilt into itself", DNSParser.questionName(rebuilt) == "example.com")
+} else {
+    t("a question can be rebuilt into itself", false)
+}
+
 print(fails == 0 ? "dns parser tests: ALL PASS" : "dns parser tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

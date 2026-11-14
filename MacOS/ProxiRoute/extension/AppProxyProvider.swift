@@ -701,6 +701,9 @@ class AppProxyProvider: NETransparentProxyProvider {
         tcpFlowIds.removeAll()
         flowDescriptors.removeAll()
         liveMapLock.unlock()
+        // the servers the dns proxy could use are gone with the tunnel
+        DNSRelayStore.shared.clear()
+        RemoteDNS.reset()
         completionHandler()
     }
     
@@ -811,6 +814,11 @@ class AppProxyProvider: NETransparentProxyProvider {
         var loggedLocalDestinations = Set<String>()
         // the sockets that talk to a local address without a proxy
         var directSessions: [UDPAssociation.HostPort: DirectUDPSession] = [:]
+        // the address of the proxy that carries this socket. whether it can
+        // reach the destination is decided per datagram, because the
+        // destination of a udp flow is only known once its first datagram
+        // arrives.
+        var proxyHost = ""
         private var lastActivity = Date()
         private let activityLock = NSLock()
 
@@ -1446,10 +1454,20 @@ class AppProxyProvider: NETransparentProxyProvider {
         // whether a socks5 proxy is there at all: a udp flow asks for it every
         // time, and walking the list every time is work for nothing
         hasSocks5Proxy = storedProxyConfigs.values.contains { $0.type.lowercased() == "socks5" }
+        // the servers that can carry a dns query to a resolver somewhere else.
+        // the dns proxy provider cannot be sent a message, so the list is
+        // written where it can be read back
+        let relayEndpoints = storedProxyConfigs.values
+            .filter { $0.type.lowercased() == "socks5" }
+            .map { Socks5RelayEndpoint(host: $0.host,
+                                       port: UInt16(clamping: $0.port),
+                                       username: $0.username ?? "",
+                                       password: $0.password ?? "") }
         // a proxy that was pointed somewhere else is probed again right away: the
         // old answer says nothing about the new place
         let moved = movedProxies(previous: previousConfigs)
         proxyLock.unlock()
+        DNSRelayStore.shared.publish(relayEndpoints)
         if !moved.isEmpty {
             chainHealthLock.lock()
             for id in moved {
@@ -1821,30 +1839,6 @@ class AppProxyProvider: NETransparentProxyProvider {
         // is ProxiRoute's own.
         let ruleHasProcessFilter = matched?.matcher.hasProcessFilter ?? false
 
-        // The traffic to an address that only this machine can reach never
-        // goes to a proxy.
-        //
-        // The proxy is somewhere else, and the answer would have to come
-        // back through it: there is no such path, so the connection would
-        // wait for ever. The resolver of this machine is one of those
-        // addresses, and that is the case that bites: a program whose rule
-        // sends everything to a proxy sends its dns there as well, and every
-        // name it looks up times out.
-        //
-        // The dns of a program is not the traffic of that program: a query
-        // for a resolver of this network goes out directly as well, because
-        // a proxy on the internet cannot answer for the resolver of the
-        // router.
-        //
-        // This is not the setting of the local network: the addresses of the
-        // network (192.168 and the like) can be reached by a proxy that is on
-        // the same network, and whether they go out directly is a choice.
-        if LocalAddress.isLocalOnly(destination)
-            || (portNum == 53 && LocalAddress.isLocal(destination)) {
-            sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct")
-            return false
-        }
-
         // The traffic of the local network is not part of the global mode: a
         // proxy on the internet cannot answer for a server on this network.
         // The rules still decide - a rule that names a program says where that
@@ -1898,6 +1892,28 @@ class AppProxyProvider: NETransparentProxyProvider {
                     }
                 }
                 proxyLock.unlock()
+
+                // The traffic that the proxy cannot reach goes out directly.
+                //
+                // A proxy that is somewhere else cannot deliver a packet to
+                // an address that only this machine can reach: the answer
+                // would have to come back through the proxy, and there is no
+                // such path. The same is true of the resolver of this
+                // network and of a proxy on the internet, which cannot ask
+                // the resolver of the router.
+                //
+                // A proxy that runs on this machine (Clash Meta on
+                // 127.0.0.1, for example) can reach both, and it is also the
+                // one that answers the dns of the machine itself: a query that
+                // goes through it is answered by the resolver of the proxy,
+                // and not by the resolver of the router, which may answer
+                // with a lie.
+                let carryingProxyHost = hops.last?.config.host ?? config?.host ?? ""
+                if !carryingProxyHost.isEmpty,
+                   !LocalAddress.proxyCanReach(destination: destination, port: portNum, proxyHost: carryingProxyHost) {
+                    sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct", rule: decidingRuleId)
+                    return false
+                }
 
                 if ChainAction.isChain(action) {
                     guard !hops.isEmpty else {
@@ -2147,6 +2163,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         let key = udpPoolKey(programKey: programKey, socksHost: socksHost, socksPort: socksPort, username: username)
         let client = UDPClient(flow: clientFlow, displayName: displayName, programKey: programKey)
         client.directIfLocal = directIfLocal
+        // the proxy that carries this socket
+        client.proxyHost = socksHost
         // the rule that took this socket. it is kept on the socket so that the
         // line about the destination can name the rule as well
         client.ruleId = ruleId
@@ -2806,31 +2824,24 @@ class AppProxyProvider: NETransparentProxyProvider {
                     return
                 }
 
-                // The traffic to an address that only this machine can reach
-                // never goes to a proxy.
+                // The traffic that the proxy cannot reach goes out directly.
                 //
-                // The proxy is somewhere else, and the answer would have to
-                // come back through it: there is no such path, so the program
-                // that asked would wait for an answer that never comes.
+                // A proxy that is somewhere else cannot deliver a packet to
+                // an address that only this machine can reach: the answer
+                // would have to come back through the proxy, and there is no
+                // such path. The same is true of the resolver of this
+                // network and of a proxy on the internet, which cannot ask
+                // the resolver of the router - the query would wait for ever
+                // and the program that asked would look up nothing.
                 //
-                // The resolver of this machine is one of those addresses, and
-                // that is the case that bites: a program whose rule sends
-                // everything to a proxy sends its dns there as well - and the
-                // names it looks up never come back, so the program cannot
-                // reach anything at all.
-                //
-                // The dns of a program is not the traffic of that program. A
-                // rule that names a program and leaves the domain empty sends
-                // everything of that program to a proxy, and a resolver of
-                // this network is not something a proxy on the internet can
-                // answer for. So a query for a resolver of this network goes
-                // out directly as well. A resolver somewhere else - one that
-                // the person configured - is not local, and it goes by the
-                // rules like any other traffic: that is what keeps the dns of
-                // the program inside the proxy when that is what the person
-                // wants.
-                if LocalAddress.isLocalOnly(destHost)
-                    || (destPort == 53 && LocalAddress.isLocal(destHost)) {
+                // A proxy that runs on this machine (Clash Meta on
+                // 127.0.0.1, for example) can reach both, and it is also the
+                // one that answers the dns of the machine itself: a query
+                // that goes through it is answered by the resolver of the
+                // proxy, and not by the resolver of the router, which may
+                // answer with a lie. That is the difference between a site
+                // that opens and a site that says the name does not exist.
+                if !LocalAddress.proxyCanReach(destination: destHost, port: destPort, proxyHost: client.proxyHost) {
                     // the local traffic is written about once per destination
                     if !client.loggedLocalDestinations.contains(destHost) {
                         if client.loggedLocalDestinations.count < 64 {

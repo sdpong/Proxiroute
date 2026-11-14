@@ -123,6 +123,24 @@ t("an empty resolver is nothing", DNSPolicy.normalizeResolver("  ") == nil)
 t("a broken port is nothing", DNSPolicy.normalizeResolver("1.1.1.1:abc") == nil)
 t("a port of zero is nothing", DNSPolicy.normalizeResolver("1.1.1.1:0") == nil)
 
+// the remote mode is the one that resolves a name from somewhere else
+policy = DNSPolicy()
+t("the system mode does not resolve remotely", !policy.resolvesRemotely)
+policy.mode = .local
+t("the local mode does not resolve remotely", !policy.resolvesRemotely)
+policy.mode = .remote
+t("the remote mode resolves remotely", policy.resolvesRemotely)
+t("there are remote resolvers by default", policy.remoteResolvers == ["1.1.1.1", "8.8.8.8"])
+t("the remote resolvers are a host and a port",
+  policy.remoteResolverAddresses.count == 2
+  && policy.remoteResolverAddresses[0].host == "1.1.1.1"
+  && policy.remoteResolverAddresses[0].port == 53)
+
+// a remote resolver that cannot be read is skipped, the next one is used
+policy.remoteResolvers = ["9.9.9.9:5353", "1.1.1.1:abc"]
+t("a broken remote resolver is skipped",
+  policy.remoteResolverAddresses.count == 1 && policy.remoteResolverAddresses[0].port == 5353)
+
 // the wire form keeps everything
 policy = DNSPolicy()
 policy.mode = .remote
@@ -130,6 +148,7 @@ policy.excludedDomains = ["a.test", "*.b.test"]
 policy.upstreamResolvers = ["9.9.9.9"]
 policy.autoDetectUpstream = false
 policy.leakProtection = true
+policy.remoteResolvers = ["1.0.0.1"]
 let wire = policy.toDictionary()
 let back = DNSPolicy.fromDictionary(wire)
 t("the mode survives the wire", back.mode == .remote)
@@ -137,12 +156,14 @@ t("the exclusion list survives the wire", back.excludedDomains == ["a.test", "*.
 t("the resolvers survive the wire", back.upstreamResolvers == ["9.9.9.9"])
 t("auto detect survives the wire", back.autoDetectUpstream == false)
 t("leak protection survives the wire", back.leakProtection == true)
+t("the remote resolvers survive the wire", back.remoteResolvers == ["1.0.0.1"])
 
 // an old app sends nothing: the extension keeps the defaults
 let empty = DNSPolicy.fromDictionary([:])
 t("an empty message keeps the default mode", empty.mode == .system)
 t("an empty message keeps auto detect on", empty.autoDetectUpstream == true)
 t("an empty message keeps leak protection off", empty.leakProtection == false)
+t("an empty message keeps the default remote resolvers", empty.remoteResolvers == ["1.1.1.1", "8.8.8.8"])
 
 // an unknown mode is ignored rather than crashing the extension
 let odd = DNSPolicy.fromDictionary(["mode": "sideways"])
@@ -159,6 +180,7 @@ do {
     app.upstreamResolvers = ["9.9.9.9"]
     app.autoDetectUpstream = false
     app.leakProtection = true
+    app.remoteResolvers = ["1.0.0.1"]
 
     var ext = DNSPolicy()
     ext.mode = .remote
@@ -166,6 +188,7 @@ do {
     ext.upstreamResolvers = ["9.9.9.9"]
     ext.autoDetectUpstream = false
     ext.leakProtection = true
+    ext.remoteResolvers = ["1.0.0.1"]
 
     let appWire = app.toDictionary()
     let extWire = ext.toDictionary()
@@ -180,6 +203,8 @@ do {
       (appWire["autoDetectUpstream"] as? Bool) == (extWire["autoDetectUpstream"] as? Bool))
     t("the app and the extension write the same leak protection flag",
       (appWire["leakProtection"] as? Bool) == (extWire["leakProtection"] as? Bool))
+    t("the app and the extension write the same remote resolvers",
+      (appWire["remoteResolvers"] as? [String]) == (extWire["remoteResolvers"] as? [String]))
 
     // what the app writes is what the extension reads back
     let back = DNSPolicy.fromDictionary(appWire)
@@ -188,6 +213,7 @@ do {
     t("the extension reads the resolvers the app wrote", back.upstreamResolvers == ["9.9.9.9"])
     t("the extension reads the auto detect flag the app wrote", back.autoDetectUpstream == false)
     t("the extension reads the leak protection flag the app wrote", back.leakProtection == true)
+    t("the extension reads the remote resolvers the app wrote", back.remoteResolvers == ["1.0.0.1"])
 
     // every mode and flag combination must survive the trip
     for modeName in ["system", "local", "remote"] {

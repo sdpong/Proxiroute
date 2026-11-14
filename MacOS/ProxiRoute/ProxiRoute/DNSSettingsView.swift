@@ -19,6 +19,7 @@ struct DNSSettingsView: View {
     @State private var mode: DNSPolicySettings.Mode = .system
     @State private var excludedText = ""
     @State private var resolversText = ""
+    @State private var remoteResolversText = ""
     @State private var autoDetect = true
     @State private var leakProtection = false
     @State private var status: DNSStatus?
@@ -95,6 +96,27 @@ struct DNSSettingsView: View {
                     Text(L10n.t("With this off and no resolver listed above, the resolver of this Mac answers. With this on, the resolver of this Mac is used when the list above is empty. It does not decide whether DNS is watched: the DNS proxy always takes the queries, so that the names of the addresses are known."))
                         .font(.caption)
                         .foregroundColor(.secondary)
+                }
+
+                // The remote mode is the one that needs a resolver somewhere
+                // else, so the list is only shown when it means something.
+                if mode == .remote {
+                    Section {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("Remote resolvers")).fontWeight(.medium)
+                            Text(L10n.t("One per line, for example 1.1.1.1. A name that the resolver of this Mac cannot answer is asked again from one of these, and that question travels through the proxy. A SOCKS5 proxy is needed for it: an HTTP proxy cannot carry a datagram."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            TextEditor(text: $remoteResolversText)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(height: 60)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(Color.secondary.opacity(0.3))
+                                )
+                        }
+                        .padding(.vertical, 4)
+                    }
                 }
 
                 Section {
@@ -227,6 +249,7 @@ struct DNSSettingsView: View {
         mode = policy.mode
         excludedText = DNSPolicySettings.formatList(policy.excludedDomains)
         resolversText = DNSPolicySettings.formatList(policy.upstreamResolvers)
+        remoteResolversText = DNSPolicySettings.formatList(policy.remoteResolvers)
         autoDetect = policy.autoDetectUpstream
         leakProtection = policy.leakProtection
         refreshStatus()
@@ -244,6 +267,7 @@ struct DNSSettingsView: View {
         policy.mode = mode
         policy.excludedDomains = DNSPolicySettings.parseList(excludedText)
         policy.upstreamResolvers = DNSPolicySettings.parseList(resolversText)
+        policy.remoteResolvers = DNSPolicySettings.parseList(remoteResolversText)
         policy.autoDetectUpstream = autoDetect
         policy.leakProtection = leakProtection
         viewModel.updateDNSPolicy(policy)

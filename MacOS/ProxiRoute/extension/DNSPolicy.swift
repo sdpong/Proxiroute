@@ -53,11 +53,30 @@ struct DNSPolicy {
     // names that are looked up from the network - it is a way to make sure the
     // proxy server is the one that resolves them
     var leakProtection: Bool = false
+    // the resolvers that are asked when a name has to be resolved from
+    // somewhere else. they are reached through the proxy, so the network of
+    // this machine never sees the query
+    var remoteResolvers: [String] = ["1.1.1.1", "8.8.8.8"]
 
     // the resolver to ask, nil means the one the system handed us. a resolver
     // that cannot be read is skipped, the next one in the list is used
     var preferredResolver: String? {
         upstreamResolvers.first { DNSPolicy.normalizeResolver($0) != nil }
+    }
+
+    // Does a name have to be asked from somewhere else?
+    //
+    // The remote mode says that the proxy server is the one that resolves the
+    // name. The resolver of this Mac often cannot: it knows the names of its
+    // own network and answers "no such name" for everything else. Those names
+    // are asked again from a resolver that is reached through the proxy.
+    var resolvesRemotely: Bool {
+        return mode == .remote
+    }
+
+    // The resolvers to ask from somewhere else, as a host and a port.
+    var remoteResolverAddresses: [(host: String, port: UInt16)] {
+        return remoteResolvers.compactMap { DNSPolicy.normalizeResolver($0) }
     }
 
     // does this name match the exclusion list?
@@ -129,7 +148,8 @@ struct DNSPolicy {
             "excludedDomains": excludedDomains,
             "upstreamResolvers": upstreamResolvers,
             "autoDetectUpstream": autoDetectUpstream,
-            "leakProtection": leakProtection
+            "leakProtection": leakProtection,
+            "remoteResolvers": remoteResolvers
         ]
     }
 
@@ -151,6 +171,9 @@ struct DNSPolicy {
         }
         if let flag = dict["leakProtection"] as? Bool {
             policy.leakProtection = flag
+        }
+        if let list = dict["remoteResolvers"] as? [String] {
+            policy.remoteResolvers = list
         }
         return policy
     }
