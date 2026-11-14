@@ -114,13 +114,30 @@ adb shell pm grant com.sdpong.proxiroute android.permission.READ_PHONE_STATE
 
 adb shell am broadcast -n $R -a $A.DUMP                          # 网络与卡
 adb shell am broadcast -n $R -a $A.RUN_EGRESS                     # 每张网测一次出口
+adb shell am broadcast -n $R -a $A.RUN_CARD_EGRESS                # 按卡要网，测每张卡的出口
+adb shell am broadcast -n $R -a $A.RUN_SUB_REQUEST --es sub 4 --es shape 2   # 试要某张卡的网（姿势 0-4）
 adb shell am broadcast -n $R -a $A.RUN_TUNNEL --es target all     # 开隧道抓全部
 adb shell am broadcast -n $R -a $A.SELF_TEST --es target 1.1.1.1  # 自测连接
 adb shell am broadcast -n $R -a $A.STOP_TUNNEL
 adb shell am broadcast -n $R -a $A.EXPORT                         # 写报告文件
 
+# 网关：指定卡、指定程序的卡
+adb shell am broadcast -n $R -a $A.GATEWAY                        # 开网关
+adb shell am broadcast -n $R -a $A.GATEWAY_STOP                   # 关网关
+adb shell am broadcast -n $R -a $A.SET_CARD --es card 3           # 直连走卡 3
+adb shell am broadcast -n $R -a $A.SET_APP_CARD --es pkg com.tencent.mm --es card 3  # 微信走卡 3
+
 adb logcat -d -s ProxiRouteProbe                                 # 探针说的话
 ```
+
+两条真机上踩出来的规矩：
+
+- **广播要带 `--include-stopped-packages`**：App 被强停（比如刚装过）的时候，
+  不带这个参数的广播进不去。
+- **刚 `install -r` 之后先开一次界面**（`am start`）：装完的 App 是强停状态，
+  广播要等它被叫醒才收得到。
+- **一次广播别做太久**：超过 60 秒，系统会以「广播 ANR」把 App 杀掉，
+  答案也就没了。所以 `RUN_SUB_REQUEST` 一次只试一种姿势（`--es shape 0..4`）。
 
 Release 版没有这个接收器：外面没法让这个 App 做什么事。
 
@@ -153,6 +170,22 @@ proxy|api.github.com|443|
 
 动作：`direct`（直连）、`proxy`（走代理，代理 id 固定 `p1`）、`chain`（链式，只走第一跳）、
 `block`（拦截）。
+
+### 按程序指定卡
+
+规则说的是「走哪条路」，**按程序指定卡说的是「从哪张卡出去」**：
+一行一条 `包名=订阅号`，包名后面可以加星号（`com.example.*` 是它底下的整棵树）。
+
+```
+com.tencent.mm=3
+com.facebook.*=4
+```
+
+程序被指了卡，它的流量就从那张卡出去，**走直连还是走代理都一样** ——
+半路从另一张卡出去，是没人要求过的事。
+拿不到那张卡的时候，流量改走机器自己用的那张网，并且把这件事写在界面和日志里。
+
+卡号写的是**订阅号**（`subId`），不是网卡名：网络会换、会受限、会重建，卡不会。
 
 ### 规则引擎和 macOS 版是同一份
 
