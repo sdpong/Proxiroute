@@ -45,6 +45,27 @@ final class DNSRelayStore {
         try? data.write(to: url, options: .atomic)
     }
 
+    // Takes the list as it comes with the configuration of the dns proxy.
+    //
+    // The dns proxy is a provider of its own: it is not part of the tunnel
+    // and it does not live in the same process as it, not always. The system
+    // hands the configuration of the dns proxy to the provider when it
+    // starts, and the list of the servers goes with it - so the provider
+    // knows the servers even when it shares no process with the tunnel.
+    //
+    // An empty list is not taken: a list that is empty is a list that cannot
+    // answer anything, and the list that is already there is better than
+    // none.
+    func set(_ wire: [[String: Any]]) {
+        let loaded = DNSRelayStore.decode(wire)
+        guard !loaded.isEmpty else { return }
+        lock.lock()
+        cached = loaded
+        lastRead = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+        ProviderDiagnostics.note("DNS relay list: \(loaded.count) server(s) from the configuration")
+    }
+
     // The list is the list of the proxies of the profile, not a part of the
     // tunnel: the dns proxy provider is a provider of its own that keeps
     // running when the tunnel stops, and it needs the list to ask a resolver
@@ -92,8 +113,17 @@ final class DNSRelayStore {
         guard let url = sharedURL,
               let data = try? Data(contentsOf: url),
               let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        return DNSRelayStore.decode(list)
+    }
+
+    // Reads the wire form back into endpoints.
+    //
+    // A server that cannot be read is left out: the list is a list of the
+    // servers that can carry a query, and a server that is not there is not
+    // one of them.
+    static func decode(_ wire: [[String: Any]]) -> [Socks5RelayEndpoint] {
         var out: [Socks5RelayEndpoint] = []
-        for item in list {
+        for item in wire {
             guard let host = item["host"] as? String, !host.isEmpty,
                   let port = item["port"] as? Int, port > 0, port <= 65535 else { continue }
             out.append(Socks5RelayEndpoint(

@@ -1,6 +1,13 @@
 // DNSMapStore: lookups, newest-first, the 5 minute name age, caps, hostname safety. Compiled as main.swift by run.sh.
 import Foundation
 
+// The map is mirrored to a file so that the two providers can share it even
+// when they are in two processes. The tests use a file of their own, so that
+// they never touch the one the extension is using.
+let mirrorFile = NSTemporaryDirectory() + "proxiroute-dnsmap-tests-\(ProcessInfo.processInfo.processIdentifier).json"
+setenv("PROXIRoute_DNSMAP_FILE", mirrorFile, 1)
+defer { try? FileManager.default.removeItem(atPath: mirrorFile) }
+
 var fails = 0
 func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
 let s = DNSMapStore.shared
@@ -63,6 +70,50 @@ for w in 0..<8 {
     }
 }
 group.wait()
+
+// Two stores that stand for the two processes the providers can end up in.
+//
+// They share the file and nothing else, and that is the whole point: the dns
+// proxy fills its map, the transparent proxy reads the map of the dns proxy,
+// and a rule that names a host only matches when the two can see each other.
+let writer = DNSMapStore()
+let reader = DNSMapStore()
+writer.record(domain: "www.okx.com", ips: ["104.18.43.174"], now: 1000)
+
+// the file is written from another thread, so it is waited for
+var waited = 0
+while !FileManager.default.fileExists(atPath: mirrorFile) && waited < 40 {
+    Thread.sleep(forTimeInterval: 0.05)
+    waited += 1
+}
+t("the map is written to the file", FileManager.default.fileExists(atPath: mirrorFile))
+
+Thread.sleep(forTimeInterval: 0.1)
+let seen = reader.domains(forIP: "104.18.43.174")
+t("the other process sees the name", seen == ["www.okx.com"])
+t("the other process sees the age too",
+  reader.latestDomain(forIP: "104.18.43.174", maxAge: 300, now: 1100) == "www.okx.com")
+t("the other process knows when the name is old",
+  reader.latestDomain(forIP: "104.18.43.174", maxAge: 300, now: 1400) == nil)
+
+// the two maps are merged, not replaced: what the reader saw is still there
+reader.record(domain: "reader.example.com", ips: ["104.18.43.174"], now: 1050)
+writer.record(domain: "writer.example.com", ips: ["104.18.43.174"], now: 1060)
+Thread.sleep(forTimeInterval: 1.2)
+let merged = reader.domains(forIP: "104.18.43.174")
+t("what the reader saw is kept", merged.contains("reader.example.com"))
+t("what the writer saw arrives too", merged.contains("www.okx.com"))
+
+// an address that only the writer knows is found by the reader
+writer.record(domain: "only-writer.example.com", ips: ["203.0.113.7"], now: 1070)
+Thread.sleep(forTimeInterval: 1.2)
+t("the other process finds an address it never saw",
+  reader.domains(forIP: "203.0.113.7").contains("only-writer.example.com"))
+
+// the file is removed when the map is wiped: it holds the names of the sites
+// that were visited
+reader.clear()
+t("clearing removes the file", !FileManager.default.fileExists(atPath: mirrorFile))
 
 print(fails == 0 ? "dns map tests: ALL PASS" : "dns map tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

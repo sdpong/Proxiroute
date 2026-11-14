@@ -74,21 +74,69 @@ class DNSProxyProvider: NEDNSProxyProvider {
     private let statesLock = NSLock()
     private let counters = Counters()
 
+    // What the provider saw of the queries.
+    //
+    // The question that matters is whether a query arrived at all. A query
+    // that did not arrive is answered by the resolver of the network, and the
+    // person sees a name that does not resolve - with nothing in the log.
+    //
+    // The numbers say where it was lost: a flow that came in and was not
+    // opened, a flow that was opened and never carried a query, a flow that
+    // was not a datagram flow at all.
+    private final class Arrivals {
+        private let lock = NSLock()
+        private var flows = 0
+        private var opened = 0
+        private var failed = 0
+        private var refused = 0
+        private var queries = 0
+
+        func countFlow() { lock.lock(); flows += 1; lock.unlock() }
+        func countOpened() { lock.lock(); opened += 1; lock.unlock() }
+        func countFailed() { lock.lock(); failed += 1; lock.unlock() }
+        func countRefused() { lock.lock(); refused += 1; lock.unlock() }
+        func countQuery() { lock.lock(); queries += 1; lock.unlock() }
+
+        // The numbers so far, and the count starts again.
+        func take() -> (flows: Int, opened: Int, failed: Int, refused: Int, queries: Int) {
+            lock.lock(); defer { lock.unlock() }
+            let out = (flows, opened, failed, refused, queries)
+            flows = 0; opened = 0; failed = 0; refused = 0; queries = 0
+            return out
+        }
+    }
+
+    private let arrivals = Arrivals()
+
     override func startProxy(options: [String: Any]?, completionHandler: @escaping (Error?) -> Void) {
         // start with a clean map so old browsing domains don't linger on disk
         DNSMapStore.shared.clear()
         ProviderDiagnostics.note("DNS proxy starting")
+        // The configuration of the dns proxy is handed to the provider when it
+        // starts.
+        //
+        // The policy and the list of the servers come with it. Before, they
+        // came through the shared container of the app group, and a build
+        // that is not signed by a developer has no such container: the
+        // provider worked with the default policy, which does not resolve
+        // names remotely, and every name the resolver of the network did not
+        // know stayed unanswered.
+        //
+        // The configuration is the system's own way of telling a provider how
+        // it is to work. It is used here instead of hoping that the provider
+        // shares a process with the tunnel.
+        if let raw = options?["dnsPolicy"] as? [String: Any] {
+            DNSPolicyStore.shared.set(DNSPolicy.fromDictionary(raw))
+        }
+        if let raw = options?["dnsRelays"] as? [[String: Any]] {
+            DNSRelayStore.shared.set(raw)
+        }
         // what the policy of this provider really is.
         //
-        // The policy reaches the extension in a way that depends on the build:
-        // the app can send it in a message, and it can be written in a file that
-        // both processes read. A build that is not signed by a developer can use
-        // neither of them, and then the extension works with the default policy
-        // - and the default policy does not resolve names remotely.
-        //
-        // The difference between the two is worth a line of its own: it is the
-        // difference between "the resolver of the network does not know this
-        // name" and "the name was never asked".
+        // The difference between "the resolver of the network does not know
+        // this name" and "the name was never asked" is worth a line of its
+        // own: it is the difference between a site that is down and a site
+        // that the app gave up on.
         ProviderDiagnostics.note(DNSProxyProvider.policySummary())
         writeStatus(running: true)
         completionHandler(nil)
@@ -120,7 +168,16 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // transparent proxy provider publishes it there and this one reads it back.
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
         // only proxy udp dns, let tcp dns (large responses) pass through untouched
-        guard let udp = flow as? NEAppProxyUDPFlow else { return false }
+        guard let udp = flow as? NEAppProxyUDPFlow else {
+            // A flow that is not a datagram flow is let through, and the
+            // resolver of the machine answers it. It is counted, because a
+            // count that is not zero means that queries are going past the
+            // proxy - and a query that goes past it is answered by the
+            // resolver of the network.
+            arrivals.countRefused()
+            return false
+        }
+        arrivals.countFlow()
 
         // The DNS proxy takes every query.
         //
@@ -146,10 +203,19 @@ class DNSProxyProvider: NEDNSProxyProvider {
         }
         udp.open(withLocalEndpoint: nil) { [weak self] error in
             guard error == nil, let self = self else {
+                // The flow could not be opened. The query is not answered by
+                // the proxy then, and the resolver of the machine answers it.
+                // It used to happen without a word.
+                self?.arrivals.countFailed()
+                ProviderDiagnostics.note("DNS: a flow could not be opened: \(error?.localizedDescription ?? "unknown")",
+                                         error: true,
+                                         atMostEvery: DNSProxyProvider.sayInterval,
+                                         key: "openfailed")
                 udp.closeReadWithError(error)
                 udp.closeWriteWithError(error)
                 return
             }
+            self.arrivals.countOpened()
             let state = FlowSessions()
             self.statesLock.lock()
             self.flowStates[ObjectIdentifier(udp)] = state
@@ -180,6 +246,16 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                                    names: snapshot.names,
                                                    lastName: snapshot.lastName,
                                                    lastAddresses: snapshot.lastAddresses))
+        // what the provider saw of the queries.
+        //
+        // A flow that came in and was not opened, or a flow that was opened
+        // and carried no query, is where a query was lost. The numbers are
+        // written here, because a query that never arrives leaves no trace at
+        // all: the resolver of the machine answers it, and the person sees a
+        // name that does not resolve.
+        let seen = arrivals.take()
+        ProviderDiagnostics.note("DNS arrivals: \(seen.flows) flow(s), \(seen.opened) opened, "
+            + "\(seen.failed) failed, \(seen.refused) refused, \(seen.queries) query(s)")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
@@ -196,6 +272,16 @@ class DNSProxyProvider: NEDNSProxyProvider {
             guard let self = self else { return }
 
             guard error == nil, let datagrams = datagrams, let endpoints = endpoints, !datagrams.isEmpty else {
+                if let error {
+                    // The flow was opened and then could not be read. The
+                    // query in it is lost, and the resolver of the machine
+                    // answers it. It used to happen without a word.
+                    self.arrivals.countFailed()
+                    ProviderDiagnostics.note("DNS: a flow could not be read: \(error.localizedDescription)",
+                                             error: true,
+                                             atMostEvery: DNSProxyProvider.sayInterval,
+                                             key: "readfailed")
+                }
                 self.finish(flow, state)
                 return
             }
@@ -212,6 +298,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // forward one query to its resolver over the flow's shared session
     private func forward(query: Data, to server: NWHostEndpoint, on flow: NEAppProxyUDPFlow, state: FlowSessions) {
         counters.countQuery()
+        arrivals.countQuery()
 
         // the name the query asks for. it decides where the query goes and
         // whether the answer may become a proxy destination

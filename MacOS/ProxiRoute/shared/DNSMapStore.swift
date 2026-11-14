@@ -9,9 +9,21 @@ import Network
 // were visited sitting on disk.
 //
 // The file lives in the shared folder because the gateway mode of the app needs
-// the same two things: the map itself, and the parser that fills it. Each
-// process keeps a map of its own - the two do not share memory - and each one
-// fills its own map with the answers it saw.
+// the same two things: the map itself, and the parser that fills it.
+//
+// The two providers are not always in the same process.
+//
+// macOS starts the providers of an extension as it sees fit, and after an
+// upgrade the dns proxy and the transparent proxy can end up in two processes.
+// The map is then two maps: the dns proxy fills its own, the transparent proxy
+// reads an empty one, and a rule that names a host never matches. The traffic
+// goes out directly, and a site that is only reachable through a proxy is out
+// of reach - without anything in the log that says so.
+//
+// So the map is mirrored to a file that both processes can read. The extension
+// runs as root and writes the file in /var/run, which everybody may read; the
+// gateway mode of the app reads it as well. The file holds the names of the
+// sites that were visited, and it is removed when the map is cleared.
 final class DNSMapStore {
     static let shared = DNSMapStore()
 
@@ -26,7 +38,35 @@ final class DNSMapStore {
     private let maxEntries = 1024
     private let maxDomainsPerIP = 8             // a cdn address can serve many names
 
-    private init() {}
+    // The file the map is mirrored to.
+    //
+    // The path can be given in the environment, so that the tests can use a
+    // folder of their own instead of the place the system keeps its files.
+    static var mirrorURL: URL? = {
+        if let given = ProcessInfo.processInfo.environment["PROXIRoute_DNSMAP_FILE"], !given.isEmpty {
+            return URL(fileURLWithPath: given)
+        }
+        return URL(fileURLWithPath: "/var/run/com.sdpong.proxiroute.dnsmap.json")
+    }()
+
+    // How often the file is written. The map changes with every name that is
+    // looked up, and a write for every one of them would be a write on every
+    // answer.
+    private static let mirrorInterval: TimeInterval = 1
+    // How often the file is read. Every connection asks the map for a name, so
+    // the file is read from time to time and not for every connection.
+    private static let mirrorReadInterval: TimeInterval = 2
+
+    private let mirrorQueue = DispatchQueue(label: "com.sdpong.proxiroute.dnsmap.mirror")
+    private let mirrorLock = NSLock()
+    private var mirrorWrittenAt: TimeInterval = 0
+    private var mirrorReadAt: TimeInterval = 0
+
+    // A store of its own.
+    //
+    // The tests need two of them: they stand for the two processes the
+    // providers can end up in, and they share the file and nothing else.
+    init() {}
 
     // wipe the map. called on start/stop. it also removes the file older versions
     // wrote, so an upgrade doesn't leave that browsing history behind.
@@ -36,6 +76,7 @@ final class DNSMapStore {
         order.removeAll()
         lock.unlock()
         removeLegacyFile()
+        removeMirrorFile()
     }
 
     // DNS proxy: remember that these IPs resolved for this domain
@@ -66,10 +107,12 @@ final class DNSMapStore {
             map[ip] = domains
         }
         lock.unlock()
+        mirror()
     }
 
     // transparent proxy: domains that resolved to this ip, newest first
     func domains(forIP ip: String) -> [String] {
+        readMirrorIfStale()
         lock.lock()
         defer { lock.unlock() }
         guard let domains = map[DNSMapStore.canonicalAddress(ip)] else { return [] }
@@ -81,6 +124,7 @@ final class DNSMapStore {
     // seconds (the windows app uses the same 5 minutes), and only if it is a
     // plain host name that is safe to put in a CONNECT line
     func latestDomain(forIP ip: String, maxAge: TimeInterval, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
+        readMirrorIfStale()
         lock.lock()
         defer { lock.unlock() }
         guard let newest = map[DNSMapStore.canonicalAddress(ip)]?.last, now - newest.seen <= maxAge,
@@ -121,6 +165,98 @@ final class DNSMapStore {
         guard let url = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: "group.com.sdpong.ProxiRoute")?
             .appendingPathComponent("dnsmap.json") else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    // MARK: - the file that carries the map between the processes
+
+    // Writes the map to the file.
+    //
+    // It is written whole, and not as a line per name: the file is read by the
+    // other process from time to time, and a file that is read whole is a file
+    // that is never half written.
+    //
+    // The wait is checked before the work is queued, so that a burst of names
+    // does not queue a burst of writes.
+    private func mirror() {
+        let now = ProcessInfo.processInfo.systemUptime
+        mirrorLock.lock()
+        let due = now - mirrorWrittenAt > DNSMapStore.mirrorInterval
+        if due { mirrorWrittenAt = now }
+        mirrorLock.unlock()
+        guard due else { return }
+        mirrorQueue.async { [weak self] in
+            self?.writeMirror()
+        }
+    }
+
+    private func writeMirror() {
+        guard let url = DNSMapStore.mirrorURL else { return }
+
+        lock.lock()
+        var entries: [String: [[Any]]] = [:]
+        for (ip, domains) in map {
+            entries[ip] = domains.map { [$0.name, $0.seen] as [Any] }
+        }
+        lock.unlock()
+
+        let payload: [String: Any] = ["version": 1, "entries": entries]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    // Reads the file and merges it into the map.
+    //
+    // The file holds what the other process saw, and the memory holds what
+    // this process saw. Neither is complete, and the merge is the sum of the
+    // two. The names that were seen last win: the one in the memory is the
+    // one this process saw, and it is the newer of the two.
+    private func readMirrorIfStale() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - mirrorReadAt > DNSMapStore.mirrorReadInterval else { return }
+        mirrorReadAt = now
+        guard let url = DNSMapStore.mirrorURL,
+              let data = try? Data(contentsOf: url),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = payload["entries"] as? [String: Any] else { return }
+
+        lock.lock()
+        for (ip, value) in entries {
+            guard let list = value as? [[Any]] else { continue }
+            var domains = map[ip] ?? []
+            for item in list {
+                guard item.count == 2,
+                      let name = item[0] as? String, !name.isEmpty,
+                      let seen = item[1] as? Double else { continue }
+                // the name is already known and it is newer: nothing to do
+                if let existing = domains.first(where: { $0.name == name }), existing.seen >= seen { continue }
+                if let existing = domains.firstIndex(where: { $0.name == name }) {
+                    domains.remove(at: existing)
+                }
+                domains.append(Entry(name: name, seen: seen))
+            }
+            if domains.count > maxDomainsPerIP {
+                domains.removeFirst(domains.count - maxDomainsPerIP)
+            }
+            if !domains.isEmpty {
+                if map[ip] == nil {
+                    order.append(ip)
+                    if order.count > maxEntries {
+                        let overflow = order.count - maxEntries + 64
+                        for evicted in order.prefix(overflow) { map[evicted] = nil }
+                        order.removeFirst(min(overflow, order.count))
+                    }
+                }
+                map[ip] = domains
+            }
+        }
+        lock.unlock()
+    }
+
+    // the file is removed when the map is wiped: it holds the names of the
+    // sites that were visited, and it is of no use after the tunnel stops
+    private func removeMirrorFile() {
+        guard let url = DNSMapStore.mirrorURL else { return }
         try? FileManager.default.removeItem(at: url)
     }
 }

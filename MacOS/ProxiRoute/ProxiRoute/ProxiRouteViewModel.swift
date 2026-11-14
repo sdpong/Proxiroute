@@ -1970,6 +1970,23 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             if enable {
                 let proto = NEDNSProxyProviderProtocol()
                 proto.providerBundleIdentifier = self.extensionIdentifier
+                // The policy and the list of servers go with the configuration
+                // of the dns proxy itself.
+                //
+                // The dns proxy is a provider of its own: it does not live in
+                // the tunnel and it is not restarted when the tunnel comes up.
+                // The policy used to reach it through the shared container of
+                // the app group, and when the two providers were not in the
+                // same process it never arrived: the dns proxy worked with the
+                // default policy, which does not resolve names remotely, and
+                // every name the resolver of the network did not know stayed
+                // unanswered.
+                //
+                // The system hands the configuration of a dns proxy to the
+                // provider when it starts. The policy goes there: the provider
+                // gets its own configuration from the system, and does not
+                // have to hope that it shares a process with the tunnel.
+                proto.providerConfiguration = self.dnsProviderConfiguration()
                 manager.providerProtocol = proto
                 manager.localizedDescription = "ProxiRoute DNS"
                 manager.isEnabled = true
@@ -2033,6 +2050,40 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    // The configuration that goes with the dns proxy.
+    //
+    // It holds the policy of the dns and the servers that can carry a query
+    // to a resolver that is somewhere else. Both are needed by the dns proxy
+    // provider itself, and the provider gets them from here when it starts.
+    private func dnsProviderConfiguration() -> [String: Any] {
+        var configuration: [String: Any] = [:]
+        let policy = dnsPolicy.toDictionary()
+        if !policy.isEmpty { configuration["dnsPolicy"] = policy }
+        let relays = dnsRelayEndpoints()
+        if !relays.isEmpty { configuration["dnsRelays"] = relays }
+        return configuration
+    }
+
+    // The servers that can carry a dns query to a resolver that is somewhere
+    // else.
+    //
+    // Only a socks5 server can: an http proxy has no way to carry a
+    // datagram, so it is of no use for a query that goes out as one. The
+    // extension builds the same list when the tunnel comes up - this one is
+    // the list the dns proxy provider starts with.
+    private func dnsRelayEndpoints() -> [[String: Any]] {
+        return proxyConfigs
+            .filter { $0.type.lowercased() == "socks5" }
+            .map { config in
+                [
+                    "host": config.host,
+                    "port": Int(config.port),
+                    "username": config.username ?? "",
+                    "password": config.password ?? ""
+                ]
+            }
     }
 
     // macOS can turn the DNS proxy entry off by itself.
