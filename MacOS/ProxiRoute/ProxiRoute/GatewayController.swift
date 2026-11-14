@@ -427,9 +427,27 @@ final class GatewayController: ObservableObject {
     // put in place again now and then, and not on every question.
     private var lastReapply = Date.distantPast
 
+    // Until when the answer of the filter is not believed.
+    //
+    // The rules are put in place again, and the filter is asked again at once.
+    // When the filter still says that the rules are not in it, although they
+    // have just been put there, the **question** is the one that is wrong -
+    // and a question that is wrong must not put the rules back over and over:
+    // putting them back reads the rules of the filter again, and the filter
+    // forgets the connections that are open when it does.
+    //
+    // The rules are asked about again after this time: the machine may really
+    // take them back by then.
+    private var rulesDistrustedUntil = Date.distantPast
+
+    // How long the answer of the filter is not believed after it has lied.
+    static let rulesDistrustFor: TimeInterval = 1800
+
     private func reapplyRules() {
         let now = Date()
         guard now.timeIntervalSince(lastReapply) > 10 else { return }
+        // the answer of the filter is not believed for now
+        guard now >= rulesDistrustedUntil else { return }
         lastReapply = now
 
         let name = interface.trimmingCharacters(in: .whitespaces)
@@ -439,6 +457,17 @@ final class GatewayController: ObservableObject {
         let result = enableHelper(redirectAddress: redirectAddress)
         if result.ok {
             log("The rules of the gateway were put in place again", level: "INFO")
+            // The filter is asked again at once. A filter that says that the
+            // rules are not in it although they have just been put there is a
+            // filter that cannot be asked: it is not asked again for a while.
+            let answer = GatewayHelperClient.status()
+            let inPlace = answer.ok ? (answer.response.rulesInPlace ?? true) : true
+            rulesDistrustedUntil = inPlace
+                ? Date.distantPast
+                : now.addingTimeInterval(GatewayController.rulesDistrustFor)
+            if !inPlace {
+                log("The filter does not say that the rules of the gateway are in it, although they have just been put in place. It is not asked again for a while.", level: "WARN")
+            }
         } else {
             log("The rules of the gateway could not be put in place again: \(result.message)", level: "ERROR")
         }

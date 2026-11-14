@@ -52,6 +52,21 @@ final class GatewayHelper {
     // How many times in a row the port had nobody on it.
     private var watchdogMisses = 0
 
+    // The rules of the gateway, as they were when the gateway was turned on.
+    //
+    // The helper keeps them so that it can put them back on its own: the
+    // machine takes its own rules back when the network comes and goes, and
+    // the traffic of the clients is not redirected any more until they are
+    // put back. The app asks the helper every three seconds, but the app is
+    // not always there - and the helper is.
+    private var armedRules: GatewayFilter.Rules?
+
+    // What to do with the answer of the filter.
+    //
+    // The keeper is the part that decides, and it is a value of its own so that
+    // it can be tried without a filter and without a root.
+    private var rulesKeeper = RulesKeeper()
+
     // The version of the helper, which is in every answer.
     static let version = "1"
 
@@ -389,6 +404,10 @@ final class GatewayHelper {
             self.interface = interface
             redirectPort = port
             self.redirectAddress = redirectAddress
+            // the rules are kept: the machine may take them back, and the
+            // helper has to be able to put them there again on its own
+            armedRules = rules
+            rulesKeeper = RulesKeeper()
             // the watchdog starts here: from now on the port is watched, and
             // the gateway is taken back if nobody is waiting on it
             startWatchdogLocked()
@@ -427,6 +446,9 @@ final class GatewayHelper {
             interface = nil
             redirectPort = nil
             redirectAddress = nil
+            // there are no rules to put back now: the gateway is off
+            armedRules = nil
+            rulesKeeper = RulesKeeper()
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = false
             return answer
@@ -599,6 +621,14 @@ final class GatewayHelper {
             stateLock.lock()
             watchdogMisses = 0
             stateLock.unlock()
+            // The app is there and takes the traffic in, but the rules of the
+            // filter may have gone with the network: the machine takes its own
+            // rules back when the network comes and goes, and the traffic of
+            // the clients then goes straight to the router of the network.
+            //
+            // The question is asked of the filter itself, and the keeper
+            // decides what is done with the answer.
+            keepTheRulesInPlace(address: address, port: port)
         case .some(false):
             stateLock.lock()
             watchdogMisses += 1
@@ -615,13 +645,58 @@ final class GatewayHelper {
         }
     }
 
+    // Are the rules of the gateway really in the filter?
+    //
+    // The helper remembers that it put them there, and the machine may have
+    // taken them back: a network that comes and goes makes macOS read its own
+    // rules again, and the rules of the gateway go with them. The traffic of
+    // the clients is then not redirected any more, and it goes straight to
+    // the router of the network - which is the one thing the gateway mode is
+    // there to stop.
+    //
+    // The question is asked of the filter itself, and the keeper decides what
+    // is done with the answer. The keeper is the one that is careful: the
+    // rules are only put back when they are really gone, and putting them
+    // back reads the rules of the filter again - which drops the connections
+    // that are open.
+    private func keepTheRulesInPlace(address: String, port: Int) {
+        let inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+
+        stateLock.lock()
+        let decision = rulesKeeper.decide(rulesInPlace: inPlace, now: Date())
+        stateLock.unlock()
+
+        guard decision == .putBack else { return }
+
+        // the rules that are put back are the ones the gateway was turned on
+        // with: the network of the clients is read again by the app, and the
+        // app turns the gateway off and on when it changes
+        stateLock.lock()
+        let rules = armedRules
+        stateLock.unlock()
+        guard let rules else { return }
+
+        switch GatewayFilter.enable(rules: rules) {
+        case .success:
+            log("The rules of the gateway were put in place again: the machine had taken them back.")
+            // The question is asked again at once: a question that still says
+            // that the rules are gone after they have just been put there by
+            // this very helper is a question that cannot be believed.
+            let afterwards = GatewayFilter.rulesInPlace(address: address, port: port)
+            stateLock.lock()
+            rulesKeeper.noteTheRulesWerePutBack(rulesInPlaceAfterwards: afterwards, now: Date())
+            stateLock.unlock()
+        case .failure(let failure):
+            log("The rules of the gateway could not be put in place again: \(failure.reason)")
+        }
+    }
+
     // The gateway is taken back.
     //
     // The same way is used as when the app asks for it, so that the machine
     // is put back the way it was: the rules of the filter go, the forwarding
     // goes, and the helper forgets that it had them.
-    private func takeTheGatewayBack() {
-        stateLock.lock()
+    private func takeTheGatewayBack() {        stateLock.lock()
         defer { stateLock.unlock() }
         guard gatewayEnabled else { return }
         // the address and the port are read before the way back puts them
