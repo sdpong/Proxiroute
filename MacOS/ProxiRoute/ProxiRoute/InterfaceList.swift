@@ -30,16 +30,37 @@ final class InterfaceList: ObservableObject {
     // its listener to one of them.
     var onChange: (([(kind: String, name: String)]) -> Void)?
 
+    // who wants to know when the network came and went.
+    //
+    // The path of the machine is what says it: a network that comes and goes
+    // takes the rules of the filter with it - macOS reads its own rules again
+    // when the network changes - and the rules of the gateway are gone with
+    // them. The traffic of the clients then goes straight to the router of
+    // the network, and the gateway mode is not doing anything at all.
+    var onPathChange: (() -> Void)?
+
+    // the last state of the path, so that a change is told apart from a
+    // moment that says the same thing again
+    private var lastStatus: NWPath.Status?
+
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.sdpong.proxiroute.app.interfaces")
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             let list = InterfaceList.entries(from: path.availableInterfaces)
+            let status = path.status
             DispatchQueue.main.async {
-                self?.entries = list
+                guard let self else { return }
+                self.entries = list
                 // the proxy server binds its listener to one of them
-                self?.onChange?(list.map { (kind: $0.kind, name: $0.name) })
+                self.onChange?(list.map { (kind: $0.kind, name: $0.name) })
+                // the network came and went: the rules of the filter may have
+                // gone with it
+                if self.lastStatus != status {
+                    self.lastStatus = status
+                    self.onPathChange?()
+                }
             }
         }
         monitor.start(queue: queue)

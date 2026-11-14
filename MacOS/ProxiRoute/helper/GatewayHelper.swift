@@ -274,6 +274,15 @@ final class GatewayHelper {
         answer.gatewayEnabled = enabled
         answer.filterEnabled = GatewayFilter.filterEnabled()
         answer.forwardingEnabled = GatewayFilter.forwardingEnabled()
+        // the rules of the gateway may be gone while the helper still
+        // remembers that it put them there: the machine takes its own rules
+        // back when the network comes and goes.
+        //
+        // The question is only asked when the gateway is on: a gateway that is
+        // off has no rules to be in place, and the filter is asked nothing.
+        if enabled, let address = currentAddress, let port = currentPort {
+            answer.rulesInPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+        }
         answer.interface = currentInterface
         answer.redirectPort = currentPort
         answer.redirectAddress = currentAddress

@@ -403,7 +403,17 @@ final class GatewayController: ObservableObject {
         // it, and the connections that are open are not dropped.
         let filterOn = result.response.filterEnabled ?? true
         let forwardingOn = result.response.forwardingEnabled ?? true
-        if isEnabled, !enabled || !filterOn || !forwardingOn {
+        // The rules may be gone while the filter is on and the forwarding is
+        // on: the machine takes its own rules back when the network comes and
+        // goes, and the helper still remembers that it put the rules of the
+        // gateway there. The traffic of the clients then goes straight to the
+        // router of the network, which is the one thing the gateway mode is
+        // there to stop.
+        //
+        // The helper is asked whether the rules are really in the filter, and
+        // the rules are put in place again when they are not.
+        let rulesOn = result.response.rulesInPlace ?? true
+        if isEnabled, !enabled || !filterOn || !forwardingOn || !rulesOn {
             reapplyRules()
         }
         // what the traffic of the network has carried so far
@@ -432,6 +442,28 @@ final class GatewayController: ObservableObject {
         } else {
             log("The rules of the gateway could not be put in place again: \(result.message)", level: "ERROR")
         }
+    }
+
+    // The network of the machine came and went.
+    //
+    // macOS reads its own rules of the filter again when the network
+    // changes, and the rules of the gateway go with them: the helper still
+    // says that the gateway is on, the filter is still on, and the forwarding
+    // is still on - but the traffic of the clients is not redirected any
+    // more, and it goes straight to the router of the network.
+    //
+    // The rules are put in place again. The connections that are open are
+    // dropped by the filter when the rules go in, and the clients open them
+    // again - which they would have done anyway, the network having changed.
+    func networkChanged() {
+        guard isEnabled, isRunning else { return }
+        // the rules are not put in place again on every change: the filter
+        // forgets the connections that are open when it reads its rules
+        // again, and a machine whose network flutters would drop them over
+        // and over
+        let now = Date()
+        guard now.timeIntervalSince(lastReapply) > 30 else { return }
+        reapplyRules()
     }
 
     // How often the helper is asked.

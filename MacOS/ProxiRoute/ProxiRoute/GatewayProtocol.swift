@@ -157,6 +157,13 @@ enum GatewayProtocol {
         var filterEnabled: Bool?
         // is the forwarding of the machine on
         var forwardingEnabled: Bool?
+        // are the rules of the gateway in the filter right now
+        //
+        // The helper remembers that it put them there, and the machine may
+        // have taken them back: the filter is then on with the rules of the
+        // machine alone, and the traffic of the clients goes straight to the
+        // router of the network.
+        var rulesInPlace: Bool?
         // the interface the traffic comes in through
         var interface: String?
         // the port the redirected traffic is taken in on

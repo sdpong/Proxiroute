@@ -102,6 +102,44 @@ guard let refusalData = GatewayProtocol.encode(refusal),
 check(!refusalBack.ok, "a refusal does not say it worked")
 check(refusalBack.message == "The filter refused these rules.", "the reason of a refusal is kept")
 
+// The answer says whether the rules of the gateway are in the filter.
+//
+// The helper remembers that it put them there, and the machine may have taken
+// them back: the filter is then on with the rules of the machine alone, and
+// the traffic of the clients goes straight to the router of the network.
+var withRules = GatewayProtocol.Response.success(version: "1")
+withRules.rulesInPlace = false
+guard let withRulesData = GatewayProtocol.encode(withRules),
+      let withRulesBack = GatewayProtocol.decodeResponse(withRulesData) else {
+    print("  FAIL the answer about the rules could not be written")
+    exit(1)
+}
+check(withRulesBack.rulesInPlace == false,
+      "the answer says that the rules are not in the filter")
+
+// The rules are looked for in what the filter says about itself.
+let filterSays = """
+TRANSLATION RULES:
+rdr-anchor "com.apple/*" all
+rdr pass on en0 inet proto udp from 192.168.254.0/24 to any port = 53 -> 192.168.254.205 port 18081
+rdr pass on en0 inet proto tcp from 192.168.254.0/24 to any -> 192.168.254.205 port 18081
+"""
+check(GatewayFilter.rulesInPlace(text: filterSays, address: "192.168.254.205", port: 18081),
+      "the rule of the gateway is found in the rules of the filter")
+check(!GatewayFilter.rulesInPlace(text: filterSays, address: "192.168.254.205", port: 18080),
+      "a rule for another port is not the rule of the gateway")
+check(!GatewayFilter.rulesInPlace(text: filterSays, address: "192.168.254.999", port: 18081),
+      "a rule for another address is not the rule of the gateway")
+let machineRulesOnly = """
+TRANSLATION RULES:
+rdr-anchor "com.apple/*" all
+nat on en0 inet from 192.168.254.0/24 to any -> (en0) round-robin
+"""
+check(!GatewayFilter.rulesInPlace(text: machineRulesOnly, address: "192.168.254.205", port: 18081),
+      "the rules of the machine alone are not the rules of the gateway")
+check(!GatewayFilter.rulesInPlace(text: "", address: "192.168.254.205", port: 18081),
+      "a filter that says nothing has no rules of the gateway")
+
 // something that is not a question is not read as one
 check(GatewayProtocol.decodeRequest(Data("not json at all".utf8)) == nil,
       "something that is not a question is not read as one")

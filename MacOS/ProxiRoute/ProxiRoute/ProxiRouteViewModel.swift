@@ -835,6 +835,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         InterfaceList.shared.onChange = { list in
             LocalProxyServer.setInterfaces(list)
         }
+        // The rules of the filter belong to the machine, and the machine takes
+        // its own rules back when the network comes and goes. The rules of the
+        // gateway go with them, and the traffic of the clients goes straight
+        // to the router of the network.
+        InterfaceList.shared.onPathChange = { [weak self] in
+            self?.gateway.networkChanged()
+        }
         LocalProxyServer.setInterfaces(InterfaceList.shared.entries.map { (kind: $0.kind, name: $0.name) })
     }
 

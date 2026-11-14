@@ -67,8 +67,6 @@ final class GatewayUDPSession {
     // in time, the next one is asked; when there is no next one, the question
     // goes to the resolver the terminal asked, the way it went before.
     private var channelDeadline: Date?
-    // the question that went to the channel, so that it can go again
-    private var channelQuestion: Data?
     // where the question goes when the channel gives up
     private var directHost: String = ""
     private var directPort: Int = 0
@@ -394,7 +392,6 @@ final class GatewayUDPSession {
                 oneAnswerOnly = true
                 awaitingAnswer = true
                 channelDeadline = Date().addingTimeInterval(GatewayDNSChannel.resolverWait)
-                channelQuestion = question
                 return true
             }
             guard let socket = LocalProxySocket.connectUDP(host: plan.target.directHost,
@@ -434,7 +431,6 @@ final class GatewayUDPSession {
     private func giveUpChannel() {
         guard channelDeadline != nil else { return }
         channelDeadline = nil
-        channelQuestion = nil
         oneAnswerOnly = false
         headers = []
         headerIndex = 0

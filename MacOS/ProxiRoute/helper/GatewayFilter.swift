@@ -352,6 +352,37 @@ enum GatewayFilter {
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
+    // Are the rules of the gateway in the filter right now?
+    //
+    // The helper remembers that it put them there, and the filter may be
+    // taken over by the machine: a network that comes and goes makes macOS
+    // read its own rules again, and the rules of the gateway are then gone
+    // while the filter is still on and the forwarding is still on.
+    //
+    // A helper that only remembered what it had done would say that the
+    // gateway is on, and the traffic of the clients would go straight to the
+    // router of the network - which is the one thing the gateway mode is
+    // there to stop.
+    //
+    // The question is asked of the filter itself: the rule that takes the
+    // traffic of the clients in is the one that says where the traffic was
+    // going, and it is the rule that is looked for.
+    static func rulesInPlace(address: String, port: Int) -> Bool {
+        guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "all"]) else { return false }
+        return rulesInPlace(text: result.text, address: address, port: port)
+    }
+
+    // Are the rules of the gateway in the text of the filter?
+    //
+    // The text is what the filter says about itself, and the rule of the
+    // gateway is the one that points at the address and the port of this
+    // machine: "-> 192.168.254.205 port 18081".
+    static func rulesInPlace(text: String, address: String, port: Int) -> Bool {
+        guard !address.isEmpty, port > 0 else { return false }
+        let needle = "-> \(address) port \(port)"
+        return text.contains(needle)
+    }
+
     // Put the rules of the gateway in place and turn the forwarding on.
     //
     // The file is checked before it is loaded: pfctl reads the file without
