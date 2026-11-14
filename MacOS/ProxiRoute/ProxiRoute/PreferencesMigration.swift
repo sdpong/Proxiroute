@@ -44,7 +44,7 @@ enum PreferencesMigration {
         defaults.synchronize()
 
         if moved > 0 {
-            NSLog("ProxiRoute: moved %d setting(s) out of the old container.", moved)
+            AppLog.write("moved \(moved) setting(s) out of the old container.")
         }
     }
 }

@@ -741,7 +741,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // through the agent: the app can be started by the login item of
         // macOS as well, and then the agent does not know anything about it.
         let how = origin.description
-        NSLog("[ProxiRoute] the app is starting (\(how))")
+        AppLog.write("the app is starting (\(how))")
         UpstreamWait.appendLoginLog("the app is starting (\(how))")
         // The app is up now. An "open" event that came in the middle of the
         // start is answered now, and not before: the window of swiftui has to
@@ -972,7 +972,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         window.center()
         AppDelegate.mainWindow = window
         window.makeKeyAndOrderFront(nil)
-        NSLog("[ProxiRoute] the window of the app was made here: the scene of swiftui did not come up")
+        AppLog.write("the window of the app was made here: the scene of swiftui did not come up", level: "ERROR")
     }
 
     // A window that is not on the screen is put in the middle of the screen.

@@ -222,7 +222,7 @@ enum StandardMenuLocalizer {
         let titles = menu.items.filter { !$0.isHidden }.map { $0.title }.joined(separator: " | ")
         if titles != lastTitles {
             lastTitles = titles
-            NSLog("[ProxiRoute] the menu bar: %@", titles)
+            AppLog.write("the menu bar: \(titles)")
         }
 
         // And what the window menu holds at the moment. It is only looked
@@ -246,7 +246,7 @@ enum StandardMenuLocalizer {
         let line = "the window menu holds \(noise.count) item(s) that do not belong to this app: \(noise.joined(separator: " | "))"
         if lastNoise != line {
             lastNoise = line
-            NSLog("[ProxiRoute] %@", line)
+            AppLog.write(line)
             log(line)
         }
     }
@@ -453,7 +453,7 @@ enum StandardMenuLocalizer {
         // replaced.
         if menuBarObservation == nil {
             menuBarObservation = NSApp.observe(\.mainMenu, options: [.new]) { _, _ in
-                NSLog("[ProxiRoute] the menu bar was built again")
+                AppLog.write("the menu bar was built again")
                 log("the menu bar was built again")
                 applySoon()
             }

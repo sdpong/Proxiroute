@@ -403,6 +403,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // and it is written down right away, so that the next start reads the
         // mode and not the old settings it was made of
         RuntimeModeStore.save(runtimeMode)
+        // The lines the app writes itself go through the sink, so that they
+        // are put on the screen on the main thread.
+        activitySink.onLine = { [weak self] level, message in
+            self?.appendActivityLine(level, message)
+        }
         // the proxy server of the app needs to know the interfaces
         startLocalProxyInterfaceWatch()
         // and it starts when the mode says so
@@ -448,7 +453,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             installAndStartProxy()
             return
         }
-        NSLog("[ProxiRoute] the network of the machine is not there yet, the proxy waits for it")
+        AppLog.write("the network of the machine is not there yet, the proxy waits for it")
         let deadline = Date().addingTimeInterval(NetworkReadiness.waitLimit)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
@@ -540,6 +545,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // how many clients of the network are connected right now
     @Published private(set) var localProxyClients = 0
     private let localProxyServer = LocalProxyServer()
+
+    // The lines of the activity log that the app writes itself.
+    //
+    // The proxy server and the gateway helper write their lines from their own
+    // threads, and the sink hands them over on the main thread.
+    private let activitySink = ActivityLogSink()
 
     // The gateway mode: this machine is the gateway of the network, and the
     // traffic of the other terminals comes in through it.
@@ -716,7 +727,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     func startGateway() {
         gateway.logHandler = { [weak self] message, level in
             self?.addLog(level, message)
-            NSLog("[ProxiRoute] %@: %@", level, message)
+            AppLog.write(message, level: level)
         }
         // the rules and the proxies of the app are what the traffic of the
         // network goes by
@@ -847,7 +858,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // the unified log as well: the activity log of the app is only
             // there while the window is open, and the server has to be
             // readable when it is not
-            NSLog("[ProxiRoute] %@: %@", level, message)
+            AppLog.write(message, level: level)
         }
         localProxyServer.start(settings: localProxySettings) { [weak self] result in
             DispatchQueue.main.async {
@@ -1566,7 +1577,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // same file: the agent starts the app at the login, and what the
         // person sees in it is when the app was there and when the traffic
         // of the machine was taken over.
-        NSLog("[ProxiRoute] the proxy is starting")
+        AppLog.write("the proxy is starting")
         UpstreamWait.appendLoginLog("the proxy is starting")
         // The extension is asked for on every start, as it always was.
         //
@@ -2009,10 +2020,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                             // and not only into the log of the window: the app
                             // can come up without a window, and then the log of
                             // the window is nowhere to be seen.
-                            NSLog("[ProxiRoute] the DNS proxy could not be written: \(error.localizedDescription)")
+                            AppLog.write("the DNS proxy could not be written: \(error.localizedDescription)", level: "ERROR")
                             self.addLog("ERROR", L10n.f("DNS proxy setup failed: %@. Host name rules and send hostname will not work.", error.localizedDescription))
                         } else {
-                            NSLog("[ProxiRoute] the DNS proxy is written")
+                            AppLog.write("the DNS proxy is written")
                             self.addLog("INFO", L10n.t("DNS proxy enabled"))
                             // Writing the entry can take the tunnel down with it.
                             //
@@ -2172,7 +2183,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // app are the same file, and the agent starts the app at the
                 // login. What the person sees in it is when the app was
                 // there and when the traffic of the machine was taken over.
-                NSLog("[ProxiRoute] the tunnel is up, the traffic of the machine is proxied")
+                AppLog.write("the tunnel is up, the traffic of the machine is proxied")
                 UpstreamWait.appendLoginLog("the tunnel is up, the traffic of the machine is proxied")
                 // The DNS proxy entry is looked at here, and it is not written
                 // again unless it is off or it points at another extension.
@@ -3575,9 +3586,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // were written before the log was cleared, and putting them on the
         // screen now would bring them back
         pendingActivity.removeAll()
+        activitySink.clear()
     }
     
+    // A line of the activity log that the app writes itself.
+    //
+    // The proxy server and the gateway helper write their lines from their own
+    // threads, and the window of the app is drawn on the main thread only. So
+    // the line goes through the sink, which hands it over on the main thread,
+    // and it goes on the screen with the other lines that are waiting.
     private func addLog(_ level: String, _ message: String) {
+        activitySink.write(level, message)
+    }
+
+    // The line, on the main thread.
+    private func appendActivityLine(_ level: String, _ message: String) {
         activityIdCounter &+= 1
         let log = ActivityLog(
             id: activityIdCounter,
@@ -3585,7 +3608,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             level: level,
             message: message
         )
-        appendActivity([log])
+        pendingActivity.append(log)
+        scheduleActivityFlush()
     }
     
     private func getCurrentTimestamp() -> String {

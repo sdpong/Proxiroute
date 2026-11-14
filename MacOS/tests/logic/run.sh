@@ -32,6 +32,8 @@ run_test udprule_tests.swift "$EXT/AppProxyProvider.swift" "$EXT/DNSRelayStore.s
 run_test dnsmap_tests.swift "$SHARED/DNSMapStore.swift"
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift"
 run_test dnsparser_tests.swift "$SHARED/DNSParser.swift"
+run_test activitylogsink_tests.swift "$APP/ActivityLogSink.swift"
+run_test applog_tests.swift "$APP/AppLog.swift"
 run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
 run_test dnsrelaystore_tests.swift "$EXT/DNSRelayStore.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
 run_test dnsstatus_tests.swift "$EXT/DNSStatusWriter.swift" "$APP/DNSStatusLine.swift" "$APP/ExtensionLogReader.swift" "$APP/ToolRunner.swift" "$APP/L10n.swift"

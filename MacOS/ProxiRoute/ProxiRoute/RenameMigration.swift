@@ -42,7 +42,7 @@ enum RenameMigration {
         removeOldPlaces()
 
         if moved > 0 {
-            NSLog("ProxiRoute: moved %d setting(s) from the old name.", moved)
+            AppLog.write("moved \(moved) setting(s) from the old name.")
         }
     }
 
