@@ -57,7 +57,17 @@ struct DNSPolicySettings: Equatable {
     var leakProtection: Bool = false
     // the resolvers that are asked when a name has to be resolved from
     // somewhere else. they are reached through the proxy
-    var remoteResolvers: [String] = ["1.1.1.1", "8.8.8.8"]
+    var remoteResolvers: [String] = DNSPolicySettings.defaultRemoteResolvers
+
+    // The resolvers that are asked when a name has to be resolved from
+    // somewhere else.
+    //
+    // More than one on purpose: a resolver that is reached through a proxy
+    // does not answer every question, and a name that was asked of one
+    // resolver that stayed quiet has no answer at all. The name is asked of
+    // all of them at the same time and the first answer is used, so one
+    // resolver that is quiet costs nothing as long as another one answers.
+    static let defaultRemoteResolvers = ["223.5.5.5", "8.8.8.8", "1.1.1.1", "9.9.9.9"]
 
     func toDictionary() -> [String: Any] {
         return [

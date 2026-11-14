@@ -56,7 +56,29 @@ struct DNSPolicy {
     // the resolvers that are asked when a name has to be resolved from
     // somewhere else. they are reached through the proxy, so the network of
     // this machine never sees the query
-    var remoteResolvers: [String] = ["1.1.1.1", "8.8.8.8"]
+    var remoteResolvers: [String] = DNSPolicy.defaultRemoteResolvers
+
+    // The resolvers that are asked when a name has to be resolved from
+    // somewhere else.
+    //
+    // More than one on purpose. A resolver that is reached through a proxy
+    // does not answer every question: measured over thirty questions each,
+    // one of them was quiet for a fifth of the time, another for a seventh.
+    // The name is asked of all of them at the same time and the first answer
+    // is used, so a resolver that stays quiet costs nothing - but only when
+    // there is another one that answers.
+    static let defaultRemoteResolvers = ["223.5.5.5", "8.8.8.8", "1.1.1.1", "9.9.9.9"]
+
+    // The resolvers to ask, as a host and a port.
+    //
+    // A list that was emptied by hand is not a list of no resolvers: that
+    // would mean that no name can be resolved from somewhere else at all, and
+    // the names of the outside world would simply never be answered. The
+    // ones of the app are used instead.
+    var remoteResolverAddresses: [(host: String, port: UInt16)] {
+        let list = remoteResolvers.isEmpty ? DNSPolicy.defaultRemoteResolvers : remoteResolvers
+        return list.compactMap { DNSPolicy.normalizeResolver($0) }
+    }
 
     // the resolver to ask, nil means the one the system handed us. a resolver
     // that cannot be read is skipped, the next one in the list is used
@@ -72,11 +94,6 @@ struct DNSPolicy {
     // are asked again from a resolver that is reached through the proxy.
     var resolvesRemotely: Bool {
         return mode == .remote
-    }
-
-    // The resolvers to ask from somewhere else, as a host and a port.
-    var remoteResolverAddresses: [(host: String, port: UInt16)] {
-        return remoteResolvers.compactMap { DNSPolicy.normalizeResolver($0) }
     }
 
     // does this name match the exclusion list?

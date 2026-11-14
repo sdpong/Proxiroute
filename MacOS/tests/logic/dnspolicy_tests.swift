@@ -130,11 +130,18 @@ policy.mode = .local
 t("the local mode does not resolve remotely", !policy.resolvesRemotely)
 policy.mode = .remote
 t("the remote mode resolves remotely", policy.resolvesRemotely)
-t("there are remote resolvers by default", policy.remoteResolvers == ["1.1.1.1", "8.8.8.8"])
+t("there are remote resolvers by default", policy.remoteResolvers == DNSPolicy.defaultRemoteResolvers)
 t("the remote resolvers are a host and a port",
-  policy.remoteResolverAddresses.count == 2
-  && policy.remoteResolverAddresses[0].host == "1.1.1.1"
+  policy.remoteResolverAddresses.count == DNSPolicy.defaultRemoteResolvers.count
+  && policy.remoteResolverAddresses[0].host == DNSPolicy.defaultRemoteResolvers[0]
   && policy.remoteResolverAddresses[0].port == 53)
+
+// A list that was emptied by hand is not a list of no resolvers: the names of
+// the outside world would never be answered at all.
+policy.remoteResolvers = []
+t("an empty list of remote resolvers falls back to the ones of the app",
+  policy.remoteResolverAddresses.count == DNSPolicy.defaultRemoteResolvers.count
+  && policy.remoteResolverAddresses[0].host == DNSPolicy.defaultRemoteResolvers[0])
 
 // a remote resolver that cannot be read is skipped, the next one is used
 policy.remoteResolvers = ["9.9.9.9:5353", "1.1.1.1:abc"]
@@ -163,7 +170,7 @@ let empty = DNSPolicy.fromDictionary([:])
 t("an empty message keeps the default mode", empty.mode == .system)
 t("an empty message keeps auto detect on", empty.autoDetectUpstream == true)
 t("an empty message keeps leak protection off", empty.leakProtection == false)
-t("an empty message keeps the default remote resolvers", empty.remoteResolvers == ["1.1.1.1", "8.8.8.8"])
+t("an empty message keeps the default remote resolvers", empty.remoteResolvers == DNSPolicy.defaultRemoteResolvers)
 
 // an unknown mode is ignored rather than crashing the extension
 let odd = DNSPolicy.fromDictionary(["mode": "sideways"])

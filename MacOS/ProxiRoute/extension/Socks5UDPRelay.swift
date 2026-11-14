@@ -54,9 +54,15 @@ final class Socks5UDPRelay {
     // comes from, so the number of them is kept down on purpose.
     private var udpSockets: [Int32] = []
     // how many sockets are kept ready for the next question
-    private static let maxIdleSockets = 4
+    private static let maxIdleSockets = 8
     // how many sockets may be in use at the same time
-    private static let maxSockets = 6
+    //
+    // One question per resolver per server: a name is asked of four
+    // resolvers at the same time, and two names can be asked at the same
+    // time as well. The sockets are cheap - they are a few kilobytes each -
+    // but a question that cannot get a socket gets no answer at all, and a
+    // name with no answer is a name the browser says does not exist.
+    private static let maxSockets = 16
     // how many sockets are in use at this moment
     private var busySockets = 0
     // Which relay the sockets belong to.
@@ -250,11 +256,12 @@ final class Socks5UDPRelay {
         // so that a name nobody answers does not hold up the names that come
         // after it.
         let taken = takeSocket(timeout: min(timeout, 0.3))
-        let fd: Int32
+        let socket: Int32
+        let number: Int
         switch taken {
-        case .taken(let socket, let number):
-            fd = socket
-            defer { giveBack(socket, generation: number) }
+        case .taken(let fd, let generation):
+            socket = fd
+            number = generation
         case .busy:
             // Every socket of the relay is at work. The server is not known to
             // be gone, so it is not left alone for it.
@@ -264,6 +271,23 @@ final class Socks5UDPRelay {
             // socket. That says nothing about the server.
             return (nil, false)
         }
+        // The socket is given back when the question is over, and not one
+        // moment earlier.
+        //
+        // A defer that is written inside a case of a switch runs when that
+        // case is left, not when the function returns. The socket was given
+        // back before the question was even sent, and the question that came
+        // after it took the same socket: two questions on one socket, and the
+        // answer of one of them was read and thrown away by the other.
+        //
+        // A name is asked of four resolvers at the same time, and all four
+        // of them shared one socket - so all four of them read the answer of
+        // one of them, threw it away because the id was not theirs, and
+        // waited for an answer that had already been thrown away. The name
+        // had no answer at all, and the browser says that the name does not
+        // exist.
+        defer { giveBack(socket, generation: number) }
+        let fd = socket
 
         var packet = header
         packet.append(query)
@@ -323,9 +347,21 @@ final class Socks5UDPRelay {
         lock.unlock()
         guard fd >= 0 else { return false }
         var scratch = [UInt8](repeating: 0, count: 1)
-        // nothing is read: the peek only says whether the connection is still
-        // open, and a byte that is already there is left where it is
-        let got = recv(fd, &scratch, 1, Int32(MSG_PEEK))
+        // Nothing is read: the peek only says whether the connection is still
+        // open, and a byte that is already there is left where it is.
+        //
+        // The peek must not wait. The control connection is a socket that was
+        // opened with a timeout of less than a second, and a socket whose
+        // receive timeout was rounded down to nothing waits for ever. A
+        // question that is waiting for that peek never comes back, and every
+        // question that fails takes a thread of the pool with it. The pool
+        // runs out after a while, and then no question is asked at all: the
+        // names that only the proxy can answer stop answering, and nothing in
+        // the log says why.
+        //
+        // MSG_DONTWAIT says what is wanted here: is there something to read,
+        // or is the connection gone. It never waits for an answer.
+        let got = recv(fd, &scratch, 1, Int32(MSG_PEEK | MSG_DONTWAIT))
         if got == 0 { return false }
         if got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { return false }
         return true
@@ -488,8 +524,14 @@ final class Socks5UDPRelay {
         let fd = socket(Int32(target.address.ss_family), SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
 
-        // the connection waits instead of blocking forever
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        // The connection waits instead of blocking forever.
+        //
+        // The whole number of seconds is not enough on its own: a timeout of
+        // 0.8 becomes 0, and a socket whose receive timeout is 0 does not
+        // time out at all - it waits for ever. That is not a small thing: the
+        // control connection is read from without a limit in more than one
+        // place, and a question that waits there never comes back.
+        var tv = Socks5UDPRelay.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -543,8 +585,9 @@ final class Socks5UDPRelay {
         guard fd >= 0 else { return nil }
 
         // the wait for an answer is done with poll, so this is only a net
-        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        var tv = Socks5UDPRelay.timeValue(5)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var target = address
         let result = withUnsafePointer(to: &target) { pointer -> Int32 in
@@ -656,6 +699,25 @@ final class Socks5UDPRelay {
     // The moment in time a wait has to be over.
     static func deadline(in seconds: TimeInterval) -> TimeInterval {
         return ProcessInfo.processInfo.systemUptime + seconds
+    }
+
+    // A time value for a socket.
+    //
+    // The whole number of seconds is not enough: a timeout of 0.8 becomes 0
+    // when the seconds are taken on their own, and a socket whose receive
+    // timeout is 0 does not time out at all. It waits for ever, and every
+    // read of it - even the peek that is only meant to say whether the
+    // connection is still there - hangs with it.
+    private static func timeValue(_ seconds: TimeInterval) -> timeval {
+        let whole = Int(seconds)
+        let fraction = Int32(((seconds - Double(whole)) * 1_000_000).rounded(.down))
+        var value = timeval(tv_sec: whole, tv_usec: fraction)
+        // nothing at all is no timeout: a millisecond is the smallest wait
+        // that is still a wait
+        if value.tv_sec <= 0 && value.tv_usec <= 0 {
+            value = timeval(tv_sec: 0, tv_usec: 1000)
+        }
+        return value
     }
 
     // The text of an address of any kind.

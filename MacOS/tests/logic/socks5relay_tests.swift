@@ -121,6 +121,8 @@ func portOf(_ fd: Int32) -> UInt16 {
 // the questions that come in as datagrams. How long it waits before the
 // answer is taken from the port of the resolver that is asked.
 final class FakeSocks5Server {
+    // the queue the answers are given on
+    static let answers = DispatchQueue(label: "test.socks5.answers", qos: .userInitiated, attributes: .concurrent)
     private(set) var tcpPort: UInt16 = 0
     private(set) var udpPort: UInt16 = 0
     private var listener: Int32 = -1
@@ -243,10 +245,20 @@ final class FakeSocks5Server {
                 // address, the address, the port
                 let destinationPort = (UInt16(buffer[8]) << 8) | UInt16(buffer[9])
                 let payload = Data(buffer[10..<received])
-                var source = from
+                // The address of the one that asked is copied into a constant.
+                // A variable would be captured by the block below, and the
+                // block runs after the loop has gone on: every answer would
+                // then go to the address of the last question, and only that
+                // one would ever be answered.
+                let source = from
                 let sourceLength = length
 
-                DispatchQueue.global().async { [weak self] in
+                // A queue of its own: the tasks of the global queue share
+                // their threads with the tasks of the test, and eight
+                // questions that wait a second each would then be run one
+                // after the other. The test would measure the queue of the
+                // system and not the relay.
+                FakeSocks5Server.answers.async { [weak self] in
                     guard let self, self.isRunning else { return }
                     // a resolver that is not one of ours gets no answer at all
                     guard destinationPort == fastPort || destinationPort == slowPort else { return }
@@ -258,7 +270,8 @@ final class FakeSocks5Server {
                     var out = [UInt8]([0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1,
                                        UInt8(destinationPort >> 8), UInt8(destinationPort & 0xFF)])
                     out.append(contentsOf: answer(to: payload))
-                    withUnsafePointer(to: &source) { pointer in
+                    var target = source
+                    withUnsafePointer(to: &target) { pointer in
                         pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                             _ = sendto(self.relaySocket, out, out.count, 0, $0, sourceLength)
                         }
@@ -307,10 +320,53 @@ if server.start() {
     // A resolver that does not answer: the question got out, but there is no
     // answer. The server is there and does not know the name, and it must
     // not be put aside because of it.
+    let silentStarted = Date()
     let silent = relay.exchange(query: question(0x1111, "nothing.local"),
                                  destination: "127.0.0.1", port: 5399, timeout: 0.5)
+    let silentElapsed = Date().timeIntervalSince(silentStarted)
     t("a question without an answer has none", silent.answer == nil)
     t("a question without an answer does not make the server go away", !silent.serverIsGone)
+
+    // The question waits half a second for an answer and then comes back. It
+    // must not wait for the control connection on the way.
+    //
+    // The control connection is a socket whose receive timeout was rounded
+    // down to nothing, and a socket like that waits for ever. The question
+    // that asks it whether the connection is still there never comes back,
+    // and it takes a thread of the pool with it. The pool runs out after a
+    // while, and then no name is asked at all: the names that only the proxy
+    // can answer stop answering, and nothing in the log says why.
+    t("a question without an answer comes back at once", silentElapsed < 1.2)
+    print(String(format: "  the question without an answer took %.0f ms", silentElapsed * 1000))
+
+    // The same with a relay that was opened with a timeout of less than a
+    // second: the timeout of the control connection is rounded down to
+    // nothing there, so a question on such a relay never came back.
+    let quick = Socks5UDPRelay(endpoint: live)
+    t("a relay with a short timeout opens", quick.open(timeout: 0.4))
+    let quickFinished = NSLock()
+    var quickDone = false
+    Thread.detachNewThread {
+        _ = quick.exchange(query: question(0x6666, "nothing.local"),
+                            destination: "127.0.0.1", port: 5399, timeout: 0.4)
+        quickFinished.lock()
+        quickDone = true
+        quickFinished.unlock()
+    }
+    var waited = 0.0
+    while waited < 3 {
+        quickFinished.lock()
+        let done = quickDone
+        quickFinished.unlock()
+        if done { break }
+        usleep(20000)
+        waited += 0.02
+    }
+    quickFinished.lock()
+    let quickBack = quickDone
+    quickFinished.unlock()
+    t("a question on a relay with a short timeout comes back", quickBack)
+    quick.close()
 
     // A resolver that cannot be reached at all: the question never went out.
     // That says nothing about the server either.
@@ -345,6 +401,36 @@ if server.start() {
     print(String(format: "  the second question took %.0f ms, the first took %.0f ms",
                  fastElapsed * 1000, slowElapsed * 1000))
 
+    // Many questions at the same time: a name is asked of four resolvers at
+    // once, and two names can be asked at the same time as well. Every one
+    // of them has to get a socket of its own - a question that finds every
+    // socket at work gets no answer at all, and a name with no answer is a
+    // name the browser says does not exist.
+    let many = Socks5UDPRelay(endpoint: live)
+    t("the relay for many questions opens", many.open(timeout: 2))
+    let manyAnswers = NSLock()
+    var crowdAnswered = 0
+    let manyGroup = DispatchGroup()
+    let crowd = DispatchQueue(label: "test.socks5.crowd", qos: .userInitiated, attributes: .concurrent)
+    for index in 1...8 {
+        manyGroup.enter()
+        crowd.async {
+            let result = many.exchange(query: question(UInt16(0x7000 + index), "many.example.com"),
+                                        destination: "127.0.0.1", port: slowPort, timeout: 3)
+            manyAnswers.lock()
+            if result.answer != nil { crowdAnswered += 1 }
+            manyAnswers.unlock()
+            manyGroup.leave()
+        }
+    }
+    manyGroup.wait()
+    manyAnswers.lock()
+    let answeredCount = crowdAnswered
+    manyAnswers.unlock()
+    t("every question of a crowd gets an answer", answeredCount == 8)
+    print("  \(answeredCount) of 8 questions were answered")
+    many.close()
+
     // a relay that is closed gives nothing, and it can be opened again
     relay.close()
     t("a closed relay is not open", !relay.isOpen)
@@ -373,7 +459,11 @@ if server.start() {
     Thread.sleep(forTimeInterval: 0.2)
     closingRelay.close()
     waiting.wait()
-    t("a question that was left over by a closed relay has no answer", leftover?.answer == nil)
+    t("a question that was left over by a closed relay comes back", leftover != nil)
+    // The answer that was on its way may still come: it is a real answer of
+    // the resolver, and a name is better off with it than without it. What
+    // the question must not do is say that the server is gone: the server
+    // was never asked.
     t("a question that was left over by a closed relay does not make the server go away",
       leftover?.serverIsGone == false)
 } else {
