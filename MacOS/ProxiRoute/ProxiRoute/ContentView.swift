@@ -551,6 +551,17 @@ struct LiveConnectionsView: View {
             }
             .width(48)
 
+            // How many connections the row stands for.
+            //
+            // The rows of the terminals of the network stand for every flow
+            // that went the same way: a phone that asks a resolver for a name
+            // asks with a new port every time, and all of those questions
+            // are one row. The number says how many they are.
+            TableColumn(L10n.t("Connections")) { flow in
+                Text(flow.connections > 1 ? "\(flow.connections)" : "")
+            }
+            .width(60)
+
             TableColumn(L10n.t("Proxy")) { flow in
                 Text(flow.proxy)
             }

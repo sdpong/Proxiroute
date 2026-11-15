@@ -121,6 +121,74 @@ final class GatewayDataPlane {
         var lastActivity: Date
     }
 
+    // What makes two flows of terminals the same.
+    //
+    // A terminal asks a resolver for a name with a new port every time, and
+    // every one of those questions is a flow of its own. The flows that go
+    // from the same terminal to the same place in the same way are the same
+    // thing, and the window shows them as one row.
+    struct GatewayFlowKey: Hashable {
+        let client: String
+        let protocolName: String
+        let destination: String
+        let port: Int
+        let proxy: String
+
+        // The key as one text, for the id of the row.
+        var text: String {
+            return "\(client)|\(protocolName)|\(destination)|\(port)|\(proxy)"
+        }
+    }
+
+    // A row of the table of the terminals of the network.
+    //
+    // The flows that are the same are one row: a phone that asks for a name
+    // every few seconds had a line of its own for every one of those
+    // questions, and the list was a wall of the same line. The row keeps the
+    // flows it stands for, so that the whole row can be closed and not only
+    // one of the lines under it.
+    struct GatewayFlowRow {
+        // the id of the row. It is made of the key of the row and not of the
+        // ids of the flows, so that the row keeps its place in the table
+        // while the flows under it come and go.
+        let id: UInt64
+        // the address of the terminal the traffic came from
+        let client: String
+        // "TCP" or "UDP"
+        let protocolName: String
+        let destination: String
+        let port: Int
+        let proxy: String
+        var bytesUp: Int64
+        var bytesDown: Int64
+        // when the oldest flow of the row started
+        var startedAt: Date
+        // when the newest flow of the row was last heard from
+        var lastActivity: Date
+        // how many flows the row stands for
+        var connections: Int
+        // the flows the row stands for
+        var members: [UInt64]
+
+        // The id of a row.
+        //
+        // The same key always gets the same id, and two different keys get
+        // two different ids: the row is found again in the table, and the
+        // rows do not tread on one another.
+        static func id(for key: GatewayFlowKey) -> UInt64 {
+            // the hash of fnv-1a: the same text always gives the same
+            // number, and the numbers are spread out
+            var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+            for byte in key.text.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x0000_0100_0000_01b3
+            }
+            // the rows of the terminals get a range of their own, so that a
+            // row is never a flow of the window that has the same number
+            return hash & 0x3FFF_FFFF_FFFF_FFFF
+        }
+    }
+
     // What one proxy carried for one terminal.
     struct GatewayProxyTotal {
         // the address of the terminal the traffic came from
@@ -145,16 +213,32 @@ final class GatewayDataPlane {
     // by this program, so unlike the traffic of the machine it can be ended
     // here.
     private var flowSockets: [UInt64: Int32] = [:]
+    // The flow of datagrams that carries a flow of the window.
+    //
+    // A connection of a terminal is ended by shutting its socket down. A
+    // flow of datagrams has no connection: the way it goes out is a socket
+    // and a thread, and they are closed when the flow is ended.
+    private var flowSessions: [UInt64: GatewayUDPSession] = [:]
 
     // Ends one flow of a terminal of the network.
     //
     // The socket of the terminal is shut down: the relay sees that the other
     // side is gone and ends the connection. The socket itself is closed by
     // the thread that carries it, so that it is closed once and once only.
+    //
+    // A flow of datagrams is ended by closing its way out: the thread of
+    // the flow sees that the sockets are gone and ends. A terminal that
+    // asks again gets a flow of its own - a question of a name is asked
+    // over and over, and it is not a connection that can be closed for good.
     func terminate(flow id: UInt64) {
         trafficLock.lock()
         let socket = flowSockets[id]
+        let session = flowSessions[id]
         trafficLock.unlock()
+        if let session {
+            session.terminate()
+            return
+        }
         guard let socket, socket >= 0 else { return }
         shutdown(socket, SHUT_RDWR)
     }
@@ -197,6 +281,7 @@ final class GatewayDataPlane {
         defer { trafficLock.unlock() }
         guard let flow else { return }
         flowSockets[flow] = nil
+        flowSessions[flow] = nil
         guard let entry = liveFlows.removeValue(forKey: flow) else { return }
         var byProxy = proxyTotals[entry.client] ?? [:]
         var total = byProxy[entry.proxy, default: (connections: 0, up: 0, down: 0)]
@@ -204,6 +289,54 @@ final class GatewayDataPlane {
         total.down += entry.bytesDown
         byProxy[entry.proxy] = total
         proxyTotals[entry.client] = byProxy
+    }
+
+    // The rows of the table of the terminals.
+    //
+    // The flows that are the same are one row. The rows come in the order
+    // the flows came in, so that the newest traffic is on top.
+    static func rows(of flows: [GatewayFlow]) -> [GatewayFlowRow] {
+        var order: [GatewayFlowKey] = []
+        var rows: [GatewayFlowKey: GatewayFlowRow] = [:]
+        for flow in flows {
+            let key = GatewayFlowKey(client: flow.client,
+                                     protocolName: flow.protocolName,
+                                     destination: flow.destination,
+                                     port: flow.port,
+                                     proxy: flow.proxy)
+            if var row = rows[key] {
+                // the row stands for one flow more
+                row.bytesUp += flow.bytesUp
+                row.bytesDown += flow.bytesDown
+                row.connections += 1
+                row.members.append(flow.id)
+                if flow.startedAt < row.startedAt { row.startedAt = flow.startedAt }
+                if flow.lastActivity > row.lastActivity { row.lastActivity = flow.lastActivity }
+                rows[key] = row
+            } else {
+                order.append(key)
+                rows[key] = GatewayFlowRow(id: GatewayFlowRow.id(for: key),
+                                           client: flow.client,
+                                           protocolName: flow.protocolName,
+                                           destination: flow.destination,
+                                           port: flow.port,
+                                           proxy: flow.proxy,
+                                           bytesUp: flow.bytesUp,
+                                           bytesDown: flow.bytesDown,
+                                           startedAt: flow.startedAt,
+                                           lastActivity: flow.lastActivity,
+                                           connections: 1,
+                                           members: [flow.id])
+            }
+        }
+        return order.compactMap { rows[$0] }
+    }
+
+    // The rows of the table of the terminals, as they are right now.
+    func flowRows() -> [GatewayFlowRow] {
+        trafficLock.lock()
+        defer { trafficLock.unlock() }
+        return GatewayDataPlane.rows(of: liveFlows.values.sorted { $0.id > $1.id })
     }
 
     // The traffic of the terminals of the network, as the window shows it.
@@ -528,8 +661,24 @@ final class GatewayDataPlane {
 
     // One datagram of the network.
     private func handle(datagram: Data, from client: sockaddr_in) {
-        guard let session = session(for: client) else { return }
-        session.enqueue(datagram)
+        guard let flow = session(for: client) else { return }
+        if flow.enqueue(datagram) { return }
+        // The flow was over when the datagram came in: it had given its
+        // answer and was closing. The question of the terminal must not be
+        // lost, so the flow is taken out of the place it is kept and a new
+        // one takes the datagram.
+        forget(session: flow)
+        guard let fresh = session(for: client) else { return }
+        _ = fresh.enqueue(datagram)
+    }
+
+    // A flow of datagrams that is over leaves the place it is kept.
+    private func forget(session: GatewayUDPSession) {
+        udpLock.lock()
+        if let held = udpSessions[session.key], held === session {
+            udpSessions.removeValue(forKey: session.key)
+        }
+        udpLock.unlock()
     }
 
     // The flow of a client.
@@ -542,11 +691,14 @@ final class GatewayDataPlane {
         let key = GatewayUDPSession.key(for: client)
 
         udpLock.lock()
-        if let existing = udpSessions[key] {
-            udpLock.unlock()
-            return existing
-        }
+        let held = udpSessions[key]
         udpLock.unlock()
+        if let held {
+            // A flow that is over takes no datagram any more. The terminal
+            // that asked again is given a flow of its own.
+            if !held.isClosed { return held }
+            forget(session: held)
+        }
 
         stateLock.lock()
         let fd = datagramFD
@@ -571,8 +723,12 @@ final class GatewayDataPlane {
         // and there is one flow for both of them
         if let existing = udpSessions[key] {
             udpLock.unlock()
-            made.close()
-            return existing
+            if !existing.isClosed {
+                made.close()
+                return existing
+            }
+            // the flow that was there is over: the new one takes its place
+            forget(session: existing)
         }
         let full = udpSessions.count >= GatewayUDPSession.flowLimit
         udpLock.unlock()
@@ -586,13 +742,23 @@ final class GatewayDataPlane {
         }
 
         udpLock.lock()
-        if let existing = udpSessions[key] {
+        if let existing = udpSessions[key], !existing.isClosed {
             udpLock.unlock()
             made.close()
             return existing
         }
         udpSessions[key] = made
         udpLock.unlock()
+
+        // The window is told which flow of the window this flow of datagrams
+        // carries, so that the row of the terminal can be closed from the
+        // window.
+        made.onOpened = { [weak self] flow in
+            guard let self, let flow else { return }
+            self.trafficLock.lock()
+            self.flowSessions[flow] = made
+            self.trafficLock.unlock()
+        }
 
         // the flow takes itself out of the place it is kept when it is over,
         // and what it carried goes into the count of its terminal

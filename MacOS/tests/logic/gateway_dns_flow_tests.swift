@@ -276,7 +276,24 @@ asked.withUnsafeBytes { raw in
     }
 }
 
-// the answer comes back to the client
+// ---------------------------------------------------------------- the flow of the question
+
+print("the flow of the question:")
+
+// the question is a flow of the terminal while it waits for its answer
+var rows = plane.flowRows()
+var waited = 0
+while rows.isEmpty && waited < 40 {
+    Thread.sleep(forTimeInterval: 0.1)
+    waited += 1
+    rows = plane.flowRows()
+}
+check(!rows.isEmpty, "the question of the terminal is a flow of its own")
+
+// ---------------------------------------------------------------- the answer
+
+print("the answer comes back to the client:")
+
 var answerBuffer = [UInt8](repeating: 0, count: 4096)
 var timeout = timeval(tv_sec: 10, tv_usec: 0)
 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -289,9 +306,48 @@ let received = withUnsafeMutablePointer(to: &answerFrom) { pointer -> Int in
 }
 check(received > 0, "the answer of the resolver comes back to the client")
 
+// The question was answered: the flow of the question is over.
+//
+// A question for a name is a question and an answer, and the flow of it
+// keeps a thread, a socket and a connection to the proxy. It waited five
+// minutes for a question that was answered in a second, and a phone that
+// asks for a name every few seconds had a pile of those flows and a wall of
+// the same line in the window.
+waited = 0
+while !plane.flowRows().isEmpty && waited < 120 {
+    Thread.sleep(forTimeInterval: 0.1)
+    waited += 1
+}
+check(plane.flowRows().isEmpty, "the flow of the question is over when the answer was given")
+
 // the name is learned from the answer
 check(GatewayDNS.names(for: "142.250.185.78").contains("www.google.com"),
       "the gateway learned the name of the place from the answer")
+
+// ---------------------------------------------------------------- the next question
+
+print("the terminal asks again:")
+
+// The question comes again on the same socket of the terminal, after the
+// flow of the first question is over. It must not be lost: the flow of the
+// first question is gone, and a new one carries the second question.
+let askedAgain = query("www.google.com")
+askedAgain.withUnsafeBytes { raw in
+    guard let base = raw.baseAddress else { return }
+    withUnsafePointer(to: &to) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+            _ = sendto(client, base, raw.count, 0, generic,
+                       socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+}
+var secondBuffer = [UInt8](repeating: 0, count: 4096)
+let secondReceived = withUnsafeMutablePointer(to: &answerFrom) { pointer -> Int in
+    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+        recvfrom(client, &secondBuffer, secondBuffer.count, 0, generic, &answerLength)
+    }
+}
+check(secondReceived > 0, "the question that comes after the flow was over is answered too")
 
 // ---------------------------------------------------------------- the rules
 

@@ -275,6 +275,19 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             case client
             // the traffic of a terminal of the network, carried by the gateway
             case gateway
+
+            // The origin as a word, for the key of the row.
+            //
+            // The rows of the table are made of the key, and the key says
+            // where the traffic comes from: the traffic of this machine and
+            // the traffic of a client of the network are never one row.
+            var key: String {
+                switch self {
+                case .machine: return "machine"
+                case .client: return "client"
+                case .gateway: return "gateway"
+                }
+            }
         }
         // the id in the table. the two kinds of flow come out of two places
         // that both count from one, so the ids of the clients are put in a
@@ -282,6 +295,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let id: UInt64
         // the id inside the place the flow comes from
         let originId: UInt64
+        // The flows of the place the flow comes from that this row stands for.
+        //
+        // The rows of the terminals of the network stand for more than one
+        // flow: the flows that are the same are one row, because a phone
+        // that asks a resolver for a name asks with a new port every time,
+        // and every one of those questions is a flow of its own. The row
+        // keeps the flows under it, so that the whole row is closed and not
+        // only one of the lines under it.
+        var originIds: [UInt64] = []
         let origin: Origin
         let protocolName: String
         let process: String
@@ -292,6 +314,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let bytesDown: Int64
         let age: TimeInterval
         let idle: TimeInterval
+        // How many connections the row stands for.
+        //
+        // A row of the terminals of the network can stand for a whole pile
+        // of questions that went the same way, and the number says so.
+        var connections: Int = 1
 
         // The id a flow of a client of the network gets in the table.
         //
@@ -330,6 +357,22 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 && bytesDown == other.bytesDown
                 && Int(age) == Int(other.age)
                 && Int(idle) == Int(other.idle)
+                && connections == other.connections
+                && originIds == other.originIds
+        }
+
+        // The flow as the rows take it.
+        //
+        // The rows are made of the key of a flow, and the key is what says
+        // whether two flows are the same.
+        var asRowInput: LiveFlowRows.Flow {
+            return LiveFlowRows.Flow(originId: originId,
+                                     key: LiveFlowRows.Key(origin: origin.key, process: process,
+                                                          protocolName: protocolName,
+                                                          destination: destination, port: port,
+                                                          proxy: proxy),
+                                     bytesUp: bytesUp, bytesDown: bytesDown,
+                                     age: age, idle: idle)
         }
     }
 
@@ -568,7 +611,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private var serverFlows: [LocalProxyServer.ServerFlow] = []
     private var serverTotals: [LocalProxyServer.ServerProxyTotal] = []
     // the traffic of the terminals of the network, carried by the gateway
-    private var gatewayFlows: [GatewayDataPlane.GatewayFlow] = []
+    //
+    // The flows that are the same are one row: a phone that asks a resolver
+    // for a name asks with a new port every time, and the list of the
+    // window would otherwise show a line for every one of those questions.
+    private var gatewayRows: [GatewayDataPlane.GatewayFlowRow] = []
     private var gatewayTotals: [GatewayDataPlane.GatewayProxyTotal] = []
     private var gatewayTrafficTimer: Timer?
     private var serverTrafficTimer: Timer?
@@ -962,7 +1009,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func stopGatewayTrafficTimer() {
         gatewayTrafficTimer?.invalidate()
         gatewayTrafficTimer = nil
-        gatewayFlows = []
+        gatewayRows = []
         gatewayTotals = []
     }
 
@@ -970,7 +1017,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the lists are not refreshed while a menu is drawn - see pollFlows
         guard !StandardMenuLocalizer.isDrawing else { return }
         let snapshot = gateway.trafficSnapshot()
-        gatewayFlows = snapshot.flows
+        gatewayRows = gateway.flowRows()
         gatewayTotals = snapshot.totals
         publishTraffic()
         publishLiveFlows()
@@ -3112,6 +3159,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // The flows of this machine. They are carried by the tunnel, and they
         // are the traffic of the machine that the rules are about.
         let machineFlows = providerFlows.isEmpty ? flowsFromTheLog() : providerFlows
+        // The flows that are the same are one row.
+        //
+        // A program that opens three connections to one place has three
+        // flows, and the list showed three lines that said the same thing.
+        let machine = LiveFlowRows.rows(of: machineFlows.map { $0.asRowInput })
+            .map { LiveFlow(row: $0, origin: .machine) }
 
         if runtimeMode == .server {
             // The clients of the network are carried by the proxy server, and
@@ -3137,7 +3190,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     idle: now.timeIntervalSince(flow.lastActivity)
                 )
             }
-            setLiveFlows((machineFlows + clients).sorted { $0.id > $1.id })
+            // the flows that are the same are one row
+            let clientRows = LiveFlowRows.rows(of: clients.map { $0.asRowInput })
+                .map { LiveFlow(row: $0, origin: .client) }
+            setLiveFlows(clientRows + machine)
             return
         }
 
@@ -3146,28 +3202,35 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // this machine is carried by the tunnel. Both are listed
             // together, and a terminal has no program: its address is what is
             // said about it.
+            //
+            // The flows that are the same are one row: a phone that asks a
+            // resolver for a name asks with a new port every time, and the
+            // row keeps the flows under it, so that the whole row is closed
+            // and not only one of the lines under it.
             let now = Date()
-            let terminals = gatewayFlows.map { flow in
+            let terminals = gatewayRows.map { row in
                 LiveFlow(
-                    id: LiveFlow.gatewayTableId(flow.id),
-                    originId: flow.id,
+                    id: LiveFlow.gatewayTableId(row.id),
+                    originId: row.id,
+                    originIds: row.members,
                     origin: .gateway,
-                    protocolName: flow.protocolName,
-                    process: flow.client,
-                    destination: flow.destination,
-                    port: flow.port,
-                    proxy: flow.proxy,
-                    bytesUp: flow.bytesUp,
-                    bytesDown: flow.bytesDown,
-                    age: now.timeIntervalSince(flow.startedAt),
-                    idle: now.timeIntervalSince(flow.lastActivity)
+                    protocolName: row.protocolName,
+                    process: row.client,
+                    destination: row.destination,
+                    port: row.port,
+                    proxy: row.proxy,
+                    bytesUp: row.bytesUp,
+                    bytesDown: row.bytesDown,
+                    age: now.timeIntervalSince(row.startedAt),
+                    idle: now.timeIntervalSince(row.lastActivity),
+                    connections: row.connections
                 )
             }
-            setLiveFlows((machineFlows + terminals).sorted { $0.id > $1.id })
+            setLiveFlows(terminals + machine)
             return
         }
 
-        setLiveFlows(machineFlows)
+        setLiveFlows(machine)
     }
 
     // Publishes the connections, but only when they really changed.
@@ -3304,7 +3367,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // The traffic of a terminal of the network is carried by this
             // program, so the connection is ended here and not by the
             // extension.
-            gateway.terminate(flow: flow.originId)
+            //
+            // A row of the terminal can stand for more than one flow: the
+            // flows that are the same are one row, and the whole row is
+            // closed, and not only one of the lines under it.
+            let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
+            for member in members {
+                gateway.terminate(flow: member)
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.pollGatewayTraffic()
             }
@@ -3313,13 +3383,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard flow.origin == .machine else { return }
         guard let session = tunnelSession else { return }
 
-        let message: [String: Any] = ["action": "killFlow", "id": flow.originId]
-        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
-
-        try? session.sendProviderMessage(data) { [weak self] _ in
-            // the flow is gone, so pull a fresh list right away
-            DispatchQueue.main.async {
-                self?.pollFlows()
+        // A row of this machine can stand for more than one flow: the flows
+        // that are the same are one row, and the whole row is closed, and
+        // not only one of the lines under it.
+        let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
+        for member in members {
+            let message: [String: Any] = ["action": "killFlow", "id": member]
+            guard let data = try? JSONSerialization.data(withJSONObject: message) else { continue }
+            try? session.sendProviderMessage(data) { [weak self] _ in
+                // the flow is gone, so pull a fresh list right away
+                DispatchQueue.main.async {
+                    self?.pollFlows()
+                }
             }
         }
     }
@@ -3755,5 +3830,29 @@ extension ProxiRouteViewModel: OSSystemExtensionRequestDelegate {
         }
         addLog("INFO", L10n.f("The system extension that is installed is version %@ and this build carries version %@. The installed one is replaced.", existing.bundleVersion, ext.bundleVersion))
         return .replace
+    }
+}
+
+// A row of the table of the connections, as the window shows it.
+//
+// The row is made of the flows that are the same, and it keeps them under
+// it, so that the whole row can be closed and not only one of the lines
+// under it.
+extension ProxiRouteViewModel.LiveFlow {
+    init(row: LiveFlowRows.Row, origin: ProxiRouteViewModel.LiveFlow.Origin) {
+        self.id = row.id
+        self.originId = row.members.first ?? 0
+        self.originIds = row.members
+        self.origin = origin
+        self.protocolName = row.key.protocolName
+        self.process = row.key.process
+        self.destination = row.key.destination
+        self.port = row.key.port
+        self.proxy = row.key.proxy
+        self.bytesUp = row.bytesUp
+        self.bytesDown = row.bytesDown
+        self.age = row.age
+        self.idle = row.idle
+        self.connections = row.connections
     }
 }

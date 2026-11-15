@@ -121,8 +121,16 @@ check(viewModel.contains("func sameAs(_ other: ProxyTraffic)"),
 // The comparison has to be used, not only written down.
 check(viewModel.contains("setProxyTraffic(rows)"),
       "the rows of the traffic go out through the comparison")
-check(viewModel.contains("setLiveFlows(machineFlows)"),
+// The list of the connections goes out through the comparison in every mode.
+// The rows of the table are the flows that are the same put together, and
+// there is one of them for the traffic of this machine, one for the clients
+// of the proxy server and one for the terminals of the gateway.
+check(viewModel.contains("setLiveFlows(machine)"),
       "the connections go out through the comparison")
+check(viewModel.contains("setLiveFlows(terminals + machine)"),
+      "the connections of the terminals go out through the comparison")
+check(viewModel.contains("setLiveFlows(clientRows + machine)"),
+      "the connections of the clients go out through the comparison")
 
 // ---------------------------------------------------------------- clearing
 

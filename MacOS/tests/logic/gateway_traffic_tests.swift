@@ -165,6 +165,28 @@ while plane.trafficSnapshot().flows.count < 2 && waited < 40 {
 let withTwo = plane.trafficSnapshot()
 check(withTwo.flows.count == 2, "two connections are two flows")
 
+// the window shows the flows that are the same as one row
+//
+// Two connections of one terminal to one place are the same thing, and the
+// list of the window shows them as one line that says how many they are.
+let rows = plane.flowRows()
+check(rows.count == 1, "two connections of a terminal are one row")
+if let row = rows.first {
+    check(row.connections == 2, "the row says how many connections it stands for")
+    check(row.members.count == 2, "the row keeps the flows under it")
+    check(row.client == "127.0.0.1", "the row carries the address of the terminal")
+    check(row.proxy == "Direct", "the row says which proxy it went through")
+    check(row.bytesUp > 0, "the row counts the bytes that went up")
+}
+
+// the row of the terminal can be ended from the window: the whole row is
+// closed, and not only one of the lines under it
+if let row = rows.first {
+    for member in row.members {
+        plane.terminate(flow: member)
+    }
+}
+
 // the flow of a terminal can be ended from the window
 if let flow = withTwo.flows.first {
     plane.terminate(flow: flow.id)

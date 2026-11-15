@@ -345,6 +345,15 @@ final class GatewayController: ObservableObject {
         return dataPlane.trafficSnapshot()
     }
 
+    // The rows of the table of the terminals of the network.
+    //
+    // The flows that are the same are one row: a phone that asks a resolver
+    // for a name asks with a new port every time, and every one of those
+    // questions is a flow of its own.
+    func flowRows() -> [GatewayDataPlane.GatewayFlowRow] {
+        return dataPlane.flowRows()
+    }
+
     // Ends one connection of a terminal of the network.
     //
     // The traffic of a terminal is carried by this program, so the connection

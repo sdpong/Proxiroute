@@ -84,6 +84,14 @@ final class GatewayUDPSession {
     // when the flow was last heard from
     private var lastActivity = Date()
 
+    // When the flow of dns is over.
+    //
+    // The answer was given to the client, and the flow waits a moment for
+    // the question that may come after it. When the moment is over, the
+    // flow is over: it keeps a thread, a socket and a connection to the
+    // proxy, and the client has what it asked for.
+    private var lingerDeadline: Date?
+
     // Whether this flow is a flow of dns.
     //
     // The answer of a resolver is where the name and the address are said
@@ -116,6 +124,14 @@ final class GatewayUDPSession {
     // window comes with it, so that what it carried goes into the count of
     // its terminal.
     var onEnded: ((String, UInt64?) -> Void)?
+
+    // What the flow does when the way out is open.
+    //
+    // The flow of the window is known then: the place the datagrams go to
+    // is known, and so is the decision the rules made about them. The window
+    // needs to know which flow of the window belongs to which flow of
+    // datagrams, so that the row of the terminal can be closed.
+    var onOpened: ((UInt64?) -> Void)?
 
     // What the flow does with the datagrams of the client.
     struct Plan {
@@ -154,6 +170,25 @@ final class GatewayUDPSession {
     // enough that the machine is not left with the flows of everybody who
     // ever was on the network.
     static let idleTimeout: TimeInterval = 300
+
+    // How long a flow of dns may say nothing before it is given up.
+    //
+    // A question for a name is a question and an answer: there is no long
+    // talk in it. A terminal that gets no answer asks again, and the
+    // question that comes again is a flow of its own. A flow of dns that
+    // waits five minutes keeps a thread, a socket and a connection to the
+    // proxy alive for a question that was answered long ago.
+    static let dnsIdleTimeout: TimeInterval = 15
+
+    // How long a flow of dns stays after the answer was given to the client.
+    //
+    // The terminal may ask again right away - a name that has no answer
+    // comes back in a second, and a phone asks for the name and the address
+    // of a place one after the other - and the flow that is still there
+    // carries the question on the way it has open already. After that the
+    // flow is over: the answer was given, and the memory of it is worth
+    // nothing.
+    static let dnsLinger: TimeInterval = 2
 
     // The most flows of the network that are kept at the same time.
     //
@@ -242,10 +277,27 @@ final class GatewayUDPSession {
         }
     }
 
-    private var isClosed: Bool {
+    // Whether the flow is over.
+    //
+    // A flow that is over takes no datagram any more, and the terminal that
+    // asks again is given a flow of its own.
+    var isClosed: Bool {
         lock.lock()
         defer { lock.unlock() }
         return closed
+    }
+
+    // Ends the flow from the outside.
+    //
+    // The sockets are closed and the thread of the flow sees that they are
+    // gone and ends. The flow takes itself out of the place it is kept, and
+    // what it carried goes into the count of its terminal.
+    //
+    // A flow of datagrams is not a connection that can be closed for good:
+    // the terminal that asks again gets a flow of its own, because a
+    // question of a name is asked over and over.
+    func terminate() {
+        close()
     }
 
     // How long the flow has been quiet.
@@ -261,23 +313,44 @@ final class GatewayUDPSession {
     //
     // It is put in the line and the flow is woken up: the way out may not be
     // open yet, and the datagram waits for it.
-    func enqueue(_ payload: Data) {
+    //
+    // The answer is whether the datagram was taken in. A flow that is over
+    // takes no datagram any more: the caller asks for a flow of its own, so
+    // that the question of the terminal is not lost.
+    @discardableResult
+    func enqueue(_ payload: Data) -> Bool {
         lock.lock()
         if closed {
             lock.unlock()
-            return
+            return false
         }
         pending.append(payload)
         lastActivity = Date()
         let write = wakeWrite
         lock.unlock()
 
-        guard write >= 0 else { return }
+        guard write >= 0 else { return false }
         var byte: UInt8 = 1
         withUnsafeBytes(of: &byte) { raw in
             guard let base = raw.baseAddress else { return }
             _ = Darwin.write(write, base, 1)
         }
+        return true
+    }
+
+    // Whether datagrams are waiting to go out.
+    private var hasPendingDatagrams: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !pending.isEmpty
+    }
+
+    // How long the flow may say nothing before it is given up.
+    //
+    // A flow of dns is a question and an answer, and it does not wait five
+    // minutes for a question that was answered.
+    private var idleLimit: TimeInterval {
+        return isDNS ? GatewayUDPSession.dnsIdleTimeout : GatewayUDPSession.idleTimeout
     }
 
     // MARK: - the thread of the flow
@@ -318,8 +391,16 @@ final class GatewayUDPSession {
                     askNextResolver()
                     continue
                 }
+                // A flow of dns that has given its answer waits a moment for
+                // the question that may come after it, and is over after
+                // that. The question that comes in that moment is carried by
+                // this flow, on the way it has open already.
+                if let linger = lingerDeadline {
+                    if Date() >= linger && !hasPendingDatagrams { break }
+                    continue
+                }
                 // a flow of udp is over when it is quiet
-                if idleTime() > GatewayUDPSession.idleTimeout { break }
+                if idleTime() > idleLimit { break }
                 continue
             }
 
@@ -361,6 +442,9 @@ final class GatewayUDPSession {
         flowID = plan.flow
         directHost = plan.target.directHost
         directPort = plan.target.port
+        // the window is told which flow of the window this flow of datagrams
+        // is, so that the row of the terminal can be closed from the window
+        onOpened?(plan.flow)
 
         switch plan.upstream {
         case .blocked:
@@ -478,6 +562,10 @@ final class GatewayUDPSession {
         guard upstreamSocket >= 0 else { return }
         counter?(flowID, Int64(payload.count), 0)
         lastQuestion = payload
+        // A question is on the way again: the flow of dns is busy, and the
+        // answer that is waited for is the answer of this one. The flow is
+        // not over until this one is answered.
+        lingerDeadline = nil
         if carriesHeader {
             // The datagram goes out with the header of the destination that is
             // being asked now.
@@ -582,6 +670,16 @@ final class GatewayUDPSession {
             }
         }
         sendBack(payload)
+
+        // The question was answered and the answer is with the terminal.
+        //
+        // The flow of a question is over then: it keeps a thread, a socket
+        // and a connection to the proxy, and the terminal has what it asked
+        // for. The flow waits a moment for the question that may come after
+        // it, and is over after that.
+        if isDNS {
+            lingerDeadline = Date().addingTimeInterval(GatewayUDPSession.dnsLinger)
+        }
     }
 
     // The answer goes back to the client.
