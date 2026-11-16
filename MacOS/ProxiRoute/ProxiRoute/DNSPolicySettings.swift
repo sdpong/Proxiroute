@@ -1,5 +1,31 @@
 import Foundation
 
+// The words of the three ways of answering the question "can this machine
+// use ipv6".
+//
+// They live here because the app is the only side that has a window to put
+// them in; the shared file holds the answer itself.
+extension IPv6Support.Choice {
+    var title: String {
+        switch self {
+        case .automatic: return L10n.t("Automatic")
+        case .enabled: return L10n.t("Can use")
+        case .disabled: return L10n.t("Cannot use")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .automatic:
+            return L10n.t("Follow the network. A question about an IPv6 address is left alone when the network cannot use IPv6.")
+        case .enabled:
+            return L10n.t("This machine can use IPv6. A question about an IPv6 address is always asked again where it was asked before.")
+        case .disabled:
+            return L10n.t("This machine cannot use IPv6. A question about an IPv6 address is answered here and not asked again.")
+        }
+    }
+}
+
 // The DNS policy as the user configures it.
 //
 // The extension has the same model (extension/DNSPolicy.swift). This is the
@@ -47,6 +73,8 @@ struct DNSPolicySettings: Equatable {
     }
 
     var mode: Mode = .system
+    // how the answer of the question "can this machine use ipv6" is found
+    var ipv6: IPv6Support.Choice = .automatic
     // names that must never become a proxy destination
     var excludedDomains: [String] = []
     // resolvers to ask, in order
@@ -72,6 +100,7 @@ struct DNSPolicySettings: Equatable {
     func toDictionary() -> [String: Any] {
         return [
             "mode": mode.rawValue,
+            "ipv6": ipv6.rawValue,
             "excludedDomains": excludedDomains,
             "upstreamResolvers": upstreamResolvers,
             "autoDetectUpstream": autoDetectUpstream,
@@ -84,6 +113,9 @@ struct DNSPolicySettings: Equatable {
         var settings = DNSPolicySettings()
         if let raw = dict["mode"] as? String, let parsed = Mode(rawValue: raw) {
             settings.mode = parsed
+        }
+        if let raw = dict["ipv6"] as? String, let parsed = IPv6Support.Choice(rawValue: raw) {
+            settings.ipv6 = parsed
         }
         if let list = dict["excludedDomains"] as? [String] {
             settings.excludedDomains = list

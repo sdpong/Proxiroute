@@ -17,6 +17,8 @@ struct DNSSettingsView: View {
     @ObservedObject var viewModel: ProxiRouteViewModel
 
     @State private var mode: DNSPolicySettings.Mode = .system
+    @State private var ipv6: IPv6Support.Choice = .automatic
+    @State private var networkHasIPv6 = false
     @State private var excludedText = ""
     @State private var resolversText = ""
     @State private var remoteResolversText = ""
@@ -57,6 +59,27 @@ struct DNSSettingsView: View {
                     Text(L10n.t("The proxy server is always given the host name, whatever its own setting says. The address this Mac resolved can then never be the address the proxy connects to. The query itself still goes to the resolver of this Mac, so this is not a way to hide the names that are looked up."))
                         .font(.caption)
                         .foregroundColor(.secondary)
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("IPv6").fontWeight(.medium)
+                        Picker("IPv6", selection: $ipv6) {
+                            ForEach(IPv6Support.Choice.allCases) { option in
+                                Text(option.title).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(ipv6.detail)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(networkHasIPv6
+                             ? L10n.t("The network of this Mac carries IPv6 right now.")
+                             : L10n.t("The network of this Mac does not carry IPv6 right now."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
                 }
 
                 Section {
@@ -247,6 +270,11 @@ struct DNSSettingsView: View {
     private func load() {
         let policy = viewModel.storedDNSPolicy()
         mode = policy.mode
+        ipv6 = policy.ipv6
+        // the answer of the network is looked at now, and it is watched from
+        // here on: the network of a machine changes while it runs
+        IPv6Support.startWatching()
+        networkHasIPv6 = IPv6Support.networkHasIPv6
         excludedText = DNSPolicySettings.formatList(policy.excludedDomains)
         resolversText = DNSPolicySettings.formatList(policy.upstreamResolvers)
         remoteResolversText = DNSPolicySettings.formatList(policy.remoteResolvers)
@@ -265,6 +293,7 @@ struct DNSSettingsView: View {
     private func save() {
         var policy = viewModel.storedDNSPolicy()
         policy.mode = mode
+        policy.ipv6 = ipv6
         policy.excludedDomains = DNSPolicySettings.parseList(excludedText)
         policy.upstreamResolvers = DNSPolicySettings.parseList(resolversText)
         policy.remoteResolvers = DNSPolicySettings.parseList(remoteResolversText)

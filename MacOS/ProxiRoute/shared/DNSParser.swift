@@ -84,6 +84,51 @@ enum DNSParser {
         return UInt16(b[i]) << 8 | UInt16(b[i + 1])
     }
 
+    // The name of a kind of question.
+    //
+    // The kind of a question is a number, and a number in a log says nothing
+    // to the person who reads it: "asking foo.example" and "asking foo.example"
+    // are two different questions that the log cannot tell apart. These are the
+    // names the internet gives them.
+    static func typeName(_ type: UInt16) -> String {
+        switch type {
+        case 1: return "A"
+        case 2: return "NS"
+        case 5: return "CNAME"
+        case 6: return "SOA"
+        case 12: return "PTR"
+        case 13: return "HINFO"
+        case 15: return "MX"
+        case 16: return "TXT"
+        case 24: return "SIG"
+        case 25: return "KEY"
+        case 28: return "AAAA"
+        case 29: return "LOC"
+        case 33: return "SRV"
+        case 35: return "NAPTR"
+        case 39: return "DNAME"
+        case 41: return "OPT"
+        case 43: return "DS"
+        case 48: return "DNSKEY"
+        case 52: return "TLSA"
+        case 64: return "SVCB"
+        case 65: return "HTTPS"
+        case 99: return "SPF"
+        case 257: return "CAA"
+        default: return "TYPE\(type)"
+        }
+    }
+
+    // The name of the kind of a question, read out of a packet.
+    //
+    // A packet that says nothing about a question gets a name of its own, so
+    // that the log never says "asking foo.example" without saying what was
+    // asked.
+    static func questionTypeName(_ data: Data) -> String {
+        guard let type = questionType(data) else { return "?" }
+        return typeName(type)
+    }
+
     // Whether the name is one that a resolver can answer.
     //
     // A hostname is made of labels of letters, digits and dashes, separated by

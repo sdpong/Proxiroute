@@ -161,7 +161,10 @@ enum RemoteDNS {
             // The line is not written every time: the names that no resolver
             // answers are asked again and again, and a line for every attempt
             // fills the log with the same sentence.
-            ProviderDiagnostics.note("DNS remote: asking \(name) through \(batch.map { $0.label }.joined(separator: ", "))",
+            //
+            // The kind of the question is written down with it, so that the
+            // log can tell an ipv6 question from an ipv4 one.
+            ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] through \(batch.map { $0.label }.joined(separator: ", "))",
                                      atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
             let group = DispatchGroup()
             // what happened to every server of this round

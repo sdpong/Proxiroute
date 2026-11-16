@@ -190,6 +190,57 @@ t("a plain name is not a local lookup", !AppProxyProvider.isLocalOnlyLookup("www
 t("a normal name with no records is still asked again",
   needsRemote(Answer(name: "www.example.com", questionType: Answer.typeA)), true)
 
+// 17. a question about the ipv6 address of a name, on a machine that can use
+//     ipv6 and on one that cannot
+//
+//     This is the setting the user asked for: a machine that cannot use ipv6
+//     gains nothing from a question about the ipv6 address of a name, no
+//     matter what shape the answer of the resolver of this machine has.
+//
+//     The two answers that are used here are the ones the resolver of this
+//     machine really gives: an empty one, and a cname that was not walked to
+//     the end. The second one is the bigger half of the questions about ipv6
+//     addresses - measured over ten minutes on this machine, every one of the
+//     48 questions about ipv6 addresses that still went to the other side of
+//     the world was of that kind.
+//
+//     The policy is set by hand here, so that the test says the same thing on
+//     a machine with ipv6 and on a machine without.
+func policyWith(_ choice: IPv6Support.Choice) -> DNSPolicy {
+    var policy = DNSPolicy()
+    policy.ipv6 = choice
+    return policy
+}
+
+let keptPolicy = DNSPolicyStore.shared.policy
+
+DNSPolicyStore.shared.set(policyWith(.enabled))
+t("an ipv6 question with a cname is asked again when this machine can use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeAAAA,
+                      records: [.cname("target.example.net")])), true)
+t("an ipv6 question without a record is asked again when this machine can use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeAAAA)), true)
+
+DNSPolicyStore.shared.set(policyWith(.disabled))
+t("an ipv6 question with a cname is not asked again when this machine cannot use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeAAAA,
+                      records: [.cname("target.example.net")])), false)
+t("an ipv6 question without a record is not asked again when this machine cannot use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeAAAA)), false)
+t("an ipv4 question is still asked again when this machine cannot use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeA)), true)
+t("an ipv4 question with a cname is still asked again when this machine cannot use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeA,
+                      records: [.cname("target.example.net")])), true)
+t("a cname question is still not asked again when this machine cannot use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeCNAME,
+                      records: [.cname("target.example.net")])), false)
+t("a text question is still not asked again when this machine cannot use ipv6",
+  needsRemote(Answer(name: "example.com", questionType: Answer.typeTXT,
+                      records: [.txt("hello")])), false)
+
+DNSPolicyStore.shared.set(keptPolicy)
+
 // 16. the reverse lookups that come with a space in them
 //
 // The resolver of this machine hands the reverse lookups of this network

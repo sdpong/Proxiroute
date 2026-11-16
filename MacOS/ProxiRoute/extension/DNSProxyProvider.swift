@@ -509,7 +509,11 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // The line is not written every time: the names that no resolver
         // answers are asked again and again, and a line for every attempt
         // fills the log with the same sentence.
-        ProviderDiagnostics.note("DNS remote: asking \(name) again from a resolver that is reached through the proxy",
+        //
+        // The kind of the question is written down with it: "asking a name" and
+        // "asking a name" are two different questions, and a log that cannot
+        // tell them apart cannot say what was saved.
+        ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] again from a resolver that is reached through the proxy",
                                  atMostEvery: DNSProxyProvider.sayInterval, key: "again:\(name)")
         let box = AnswerBox()
         let group = DispatchGroup()

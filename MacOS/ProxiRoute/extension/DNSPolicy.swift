@@ -41,6 +41,11 @@ enum DNSDecision {
 
 struct DNSPolicy {
     var mode: DNSResolutionMode = .system
+    // how the answer of the question "can this machine use ipv6" is found.
+    // a question about an ipv6 address of a name that has none is left alone
+    // when this machine cannot use ipv6: the world agrees the name has no
+    // ipv6 address, and asking there is a round trip for nothing
+    var ipv6: IPv6Support.Choice = .automatic
     // names that must never become a proxy destination. "example.com" matches that
     // name only, "*.example.com" matches every name below it, "*" matches everything
     var excludedDomains: [String] = []
@@ -188,6 +193,7 @@ struct DNSPolicy {
     func toDictionary() -> [String: Any] {
         return [
             "mode": mode.rawValue,
+            "ipv6": ipv6.rawValue,
             "excludedDomains": excludedDomains,
             "upstreamResolvers": upstreamResolvers,
             "autoDetectUpstream": autoDetectUpstream,
@@ -202,6 +208,9 @@ struct DNSPolicy {
         var policy = DNSPolicy()
         if let raw = dict["mode"] as? String, let parsed = DNSResolutionMode(rawValue: raw) {
             policy.mode = parsed
+        }
+        if let raw = dict["ipv6"] as? String, let parsed = IPv6Support.Choice(rawValue: raw) {
+            policy.ipv6 = parsed
         }
         if let list = dict["excludedDomains"] as? [String] {
             policy.excludedDomains = list

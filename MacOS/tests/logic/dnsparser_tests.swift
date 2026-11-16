@@ -109,6 +109,20 @@ t("an empty buffer has no kind", DNSParser.questionType(Data()) == nil)
 t("an empty answer has no address", !DNSParser.hasAddress(Data(empty)))
 t("an answer with a record has an address", DNSParser.hasAddress(response("example.com", ipv4: "1.2.3.4", ipv6: nil)))
 
+// the name of the kind of a question
+//
+// The log says "asking a name", and two questions about the same name are two
+// different questions. The name of the kind is what tells them apart.
+t("a question about an address is named", DNSParser.questionTypeName(query("example.com", type: 1)) == "A")
+t("a question about an ipv6 address is named", DNSParser.questionTypeName(query("example.com", type: 28)) == "AAAA")
+t("a question about a cname is named", DNSParser.questionTypeName(query("example.com", type: 5)) == "CNAME")
+t("a question about a text record is named", DNSParser.questionTypeName(query("example.com", type: 16)) == "TXT")
+t("a question about a service record is named", DNSParser.questionTypeName(query("example.com", type: 33)) == "SRV")
+t("a question about a reverse lookup is named", DNSParser.questionTypeName(query("example.com", type: 12)) == "PTR")
+t("a question of an unknown kind is named after its number", DNSParser.questionTypeName(query("example.com", type: 999)) == "TYPE999")
+t("a question of a short buffer has no kind", DNSParser.questionTypeName(Data([0x01, 0x02])) == "?")
+t("the name of a kind is the name of the kind", DNSParser.typeName(1) == "A" && DNSParser.typeName(28) == "AAAA")
+
 // the query of a response: it is what has to be asked again somewhere else
 if let rebuilt = DNSParser.query(from: Data(empty)) {
     t("the rebuilt query keeps the id", Array(rebuilt[0..<2]) == [0x12, 0x34])
