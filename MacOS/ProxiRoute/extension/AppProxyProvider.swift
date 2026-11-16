@@ -3835,6 +3835,12 @@ class AppProxyProvider: NETransparentProxyProvider {
             return !parsed.ips.isEmpty
                 && parsed.ips.allSatisfy { LocalAddress.isLocalOnly($0) }
         }
+        // a name that only means something on the network of this machine is
+        // not asked anywhere else
+        if let name = DNSParser.questionName(response),
+           AppProxyProvider.isLocalOnlyLookup(name) {
+            return false
+        }
         // the resolver gave records, but none of them is an address
         if DNSParser.answerCount(response) > 0 {
             let asked = DNSParser.questionType(response)
@@ -3843,6 +3849,33 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
         // the resolver said nothing at all about this name
         return true
+    }
+
+    // A name that only means something on the network of this machine.
+    //
+    // The reverse of an address of the local network, and the names of the
+    // services of the local network, are answered by the network itself. The
+    // resolvers on the other side of the world cannot answer them:
+    // 192.168.0.109 belongs to the network of this machine, and 224.5.5.5 is a
+    // multicast address that only means something here.
+    //
+    // Measured on 1.1.1.1, 8.8.8.8 and 223.5.5.5: every one of them answers
+    // "no such name". So asking them is a round trip and four queries for
+    // nothing.
+    //
+    // The public reverse of an address that is not of this network is left
+    // alone: the world does know those, and a resolver somewhere may answer
+    // them.
+    static func isLocalOnlyLookup(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        // the names of the services of the local network
+        if lower.contains("._dns-sd._udp.") || lower.contains("._dns-sd._tcp.")
+            || lower.hasSuffix("._dns-sd._udp") || lower.hasSuffix("._dns-sd._tcp")
+            || lower == "_dns.resolver.arpa" || lower.hasSuffix("._dns.resolver.arpa") {
+            return true
+        }
+        guard let address = DNSParser.reverseLookupAddress(lower) else { return false }
+        return LocalAddress.isLocal(address) || LocalAddress.isMulticast(address)
     }
 
     // The rule for a udp flow, and the rule that took it when the udp of that

@@ -127,5 +127,68 @@ if let rebuilt = DNSParser.query(from: query("example.com")) {
     t("a question can be rebuilt into itself", false)
 }
 
+// Whether the name is one that a resolver can answer.
+//
+// The case that matters: "https://im.dingtalk.com" is a url that was handed
+// to the resolver by mistake. No resolver answers it - the resolver of this
+// machine waits three seconds and says nothing.
+t("a plain name can be answered", DNSParser.isAnswerableName("www.example.com"))
+t("a name with dashes can be answered", DNSParser.isAnswerableName("my-host.example.com"))
+t("a name with digits can be answered", DNSParser.isAnswerableName("1.example.com"))
+t("a service discovery name can be answered", DNSParser.isAnswerableName("_dns-sd._udp.local"))
+t("an srv name can be answered", DNSParser.isAnswerableName("_sip._tcp.example.com"))
+t("an ipv6 literal can be answered", DNSParser.isAnswerableName("::1"))
+t("a url is not a name", !DNSParser.isAnswerableName("https://im.dingtalk.com"))
+t("a url with a path is not a name", !DNSParser.isAnswerableName("https://app-measurement.com/sdk-exp"))
+t("a name with a slash is not a name", !DNSParser.isAnswerableName("example.com/path"))
+t("a name with a space is not a name", !DNSParser.isAnswerableName("example .com"))
+t("a name with a question mark is not a name", !DNSParser.isAnswerableName("example.com?x=1"))
+t("a name with an empty label is not a name", !DNSParser.isAnswerableName("a..b"))
+t("nothing is not a name", !DNSParser.isAnswerableName(""))
+
+// The address that a reverse lookup asks about
+t("a reverse lookup of a private address is read", DNSParser.reverseLookupAddress("109.0.168.192.in-addr.arpa") == "192.168.0.109")
+t("a reverse lookup of a public address is read", DNSParser.reverseLookupAddress("40.140.239.115.in-addr.arpa") == "115.239.140.40")
+t("a reverse lookup of a multicast address is read", DNSParser.reverseLookupAddress("5.5.5.224.in-addr.arpa") == "224.5.5.5")
+t("a reverse lookup with a service instance is read", DNSParser.reverseLookupAddress("b._dns-sd._udp.0.0.168.192.in-addr.arpa") == "192.168.0.0")
+t("a plain name is not a reverse lookup", DNSParser.reverseLookupAddress("www.example.com") == nil)
+t("a name that only looks like one is not a reverse lookup", DNSParser.reverseLookupAddress("x.in-addr.arpa") == nil)
+t("a reverse lookup with a broken octet is not read", DNSParser.reverseLookupAddress("300.0.168.192.in-addr.arpa") == nil)
+
+// The reverse lookups that the resolver of this machine hands over carry a
+// space in front of the last number of the address. The name it builds is
+// "1.1.168. 192.in-addr.arpa", and it asks about 192.168.1.1 all the same.
+t("a reverse lookup with a space in it is read", DNSParser.reverseLookupAddress("1.1.168. 192.in-addr.arpa") == "192.168.1.1")
+t("a reverse lookup of a public address with a space in it is read", DNSParser.reverseLookupAddress("115.239.140. 40.in-addr.arpa") == "40.140.239.115")
+t("a reverse lookup with a control mark in it is read", DNSParser.reverseLookupAddress("1.1.168.\u{3}192.in-addr.arpa") == "192.168.1.1")
+t("a reverse lookup with two marks in it is read", DNSParser.reverseLookupAddress("1.1.168.  192.in-addr.arpa") == "192.168.1.1")
+t("a reverse lookup with three marks in it is not read", DNSParser.reverseLookupAddress("1.1.168.   192.in-addr.arpa") == nil)
+t("a label that carries a letter is not a number", DNSParser.reverseLookupAddress("1.1.168.19x2.in-addr.arpa") == nil)
+t("a url is not a reverse lookup", DNSParser.reverseLookupAddress("https://im.dingtalk.com") == nil)
+t("a name with a space in it is still not a name", !DNSParser.isAnswerableName("1.1.168. 192.in-addr.arpa"))
+
+// The reverse of an ipv6 address
+let nibbles = (["1"] + Array(repeating: "0", count: 31)).joined(separator: ".")
+t("a reverse lookup of an ipv6 address is read", DNSParser.reverseLookupAddress(nibbles + ".ip6.arpa") == "0000:0000:0000:0000:0000:0000:0000:0001")
+let spacedNibbles = (["1"] + Array(repeating: "0", count: 30) + [" 0"]).joined(separator: ".")
+t("a reverse lookup of an ipv6 address with a mark in it is read", DNSParser.reverseLookupAddress(spacedNibbles + ".ip6.arpa") == "0000:0000:0000:0000:0000:0000:0000:0001")
+t("a name that only looks like an ipv6 reverse lookup is not one", DNSParser.reverseLookupAddress("1.2.3.ip6.arpa") == nil)
+
+// The answer that says the name does not exist
+if let error = DNSParser.nameError(query("im.dingtalk.com")) {
+    t("the name error keeps the id of the query", Array(error[0..<2]) == [0x12, 0x34])
+    t("the name error is a response", error[2] & 0x80 == 0x80)
+    t("the name error says the name does not exist", error[3] & 0x0f == 3)
+    t("the name error has one question", Array(error[4...5]) == [0x00, 0x01])
+    t("the name error has no answer", Array(error[6...7]) == [0x00, 0x00])
+    t("the name error has no authority", Array(error[8...9]) == [0x00, 0x00])
+    t("the name error has nothing else", Array(error[10...11]) == [0x00, 0x00])
+    t("the name error asks the same name", DNSParser.questionName(error) == "im.dingtalk.com")
+    t("the name error carries no address", DNSParser.parse(error) == nil)
+} else {
+    t("the name error is built", false)
+}
+t("a short buffer has no name error", DNSParser.nameError(Data([0x01, 0x02])) == nil)
+
 print(fails == 0 ? "dns parser tests: ALL PASS" : "dns parser tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

@@ -94,6 +94,19 @@ expect(LocalAddress.ipv6Bytes("::ffff:192.168.0.1")?.prefix(10) == [0, 0, 0, 0, 
 expect(LocalAddress.ipv6Bytes("12345::") == nil, "a group of five digits is not an address")
 expect(LocalAddress.ipv6Bytes("1::2::3") == nil, "two :: are not an address")
 
+// The multicast addresses. They belong to the network of this machine: a
+// server that is somewhere else cannot deliver a packet to them, and the name
+// that goes with them - their reverse - is a name of the local network.
+for host in ["224.5.5.5", "224.0.0.1", "224.255.255.255", "239.0.100.31",
+             "239.255.255.255", "ff02::1", "ff02::fb"] {
+    expect(LocalAddress.isMulticast(host), "\(host) is a multicast address")
+}
+
+for host in ["223.5.5.5", "8.8.8.8", "1.1.1.1", "192.168.0.1", "240.0.0.1",
+             "2001:db8::1", "not an address", ""] {
+    expect(!LocalAddress.isMulticast(host), "\(host) is not a multicast address")
+}
+
 // Whether a proxy can carry the traffic to a destination.
 //
 // The resolver of this network is the case that decides: a proxy on this

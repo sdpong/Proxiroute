@@ -18,6 +18,8 @@ export PROXIRoute_SCRIPTS="$HERE/../../ProxiRoute/scripts"
 export PROXIRoute_APP="$HERE/../../ProxiRoute/ProxiRoute"
 # the sources of the helper of the gateway mode, for the tests that read them.
 export PROXIRoute_HELPER="$HERE/../../ProxiRoute/helper/GatewayFilter.swift"
+# the sources of the extension, for the tests that read them.
+export PROXIRoute_EXTENSION="$HERE/../../ProxiRoute/extension"
 
 run_test() {   # <test file> <extension sources...>
     local test="$1"; shift

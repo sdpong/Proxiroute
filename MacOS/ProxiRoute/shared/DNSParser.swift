@@ -84,6 +84,164 @@ enum DNSParser {
         return UInt16(b[i]) << 8 | UInt16(b[i + 1])
     }
 
+    // Whether the name is one that a resolver can answer.
+    //
+    // A hostname is made of labels of letters, digits and dashes, separated by
+    // dots. An underscore is not in the standard, but every service discovery
+    // name uses it, so it is allowed here.
+    //
+    // A name that carries anything else is not a name at all:
+    // "https://im.dingtalk.com" is a url that was handed to the resolver by
+    // mistake. No resolver on earth answers it - the resolver of this machine
+    // waits three seconds and says nothing, and the resolvers on the other
+    // side of the world do not know it either.
+    static func isAnswerableName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if lower.isEmpty { return false }
+        // an ipv6 literal is a name of its own kind
+        if isIPv6Literal(lower) { return true }
+        for ch in lower {
+            if ch.isLetter || ch.isNumber { continue }
+            if ch == "." || ch == "-" || ch == "_" { continue }
+            return false
+        }
+        // an empty label is a name with two dots in a row
+        if lower.contains("..") { return false }
+        return true
+    }
+
+    // Whether the name is an ipv6 literal: hex digits, colons and dots only.
+    private static func isIPv6Literal(_ name: String) -> Bool {
+        guard name.contains(":") else { return false }
+        var sawHex = false
+        for ch in name {
+            if ch.isHexDigit { sawHex = true; continue }
+            if ch == ":" || ch == "." { continue }
+            return false
+        }
+        return sawHex
+    }
+
+    // The address that a reverse lookup asks about.
+    //
+    // "109.0.168.192.in-addr.arpa" asks about 192.168.0.109, and the ip6 form
+    // asks about an ipv6 address the same way round. nil when the name is not
+    // a reverse lookup at all.
+    //
+    // The labels of a reverse lookup are numbers, but the resolver of this
+    // machine does not always hand them over as plain numbers. It builds the
+    // name out of the parts of the address and out of the part that names the
+    // domain, and the two are put together with a space in between, so the
+    // last number of the address arrives with a space in front of it:
+    // "1.1.168. 192.in-addr.arpa" asks about 192.168.1.1. Measured on this
+    // machine: every reverse lookup that the resolver of this machine hands
+    // over carries that space, while the same query on its way to the
+    // resolvers of the world carries none.
+    //
+    // So a number is read with the invisible marks taken away, and only
+    // marks that carry no meaning - a space, a tab, a control mark - are
+    // taken away. A label that carries a letter is not a number, and the
+    // name is not a reverse lookup then.
+    static func reverseLookupAddress(_ name: String) -> String? {
+        let lower = name.lowercased()
+        if lower.hasSuffix(".in-addr.arpa") {
+            let prefix = String(lower.dropLast(".in-addr.arpa".count))
+            let labels = prefix.split(separator: ".").map(String.init)
+            guard labels.count >= 4 else { return nil }
+            let octets = labels.suffix(4).compactMap { decimalNumber($0) }
+            guard octets.count == 4, octets.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return nil }
+            return octets.reversed().map(String.init).joined(separator: ".")
+        }
+        if lower.hasSuffix(".ip6.arpa") {
+            let prefix = String(lower.dropLast(".ip6.arpa".count))
+            let nibbles = prefix.split(separator: ".").map(String.init)
+            guard nibbles.count == 32 else { return nil }
+            var hex = ""
+            for nibble in nibbles {
+                guard let digit = hexDigit(nibble) else { return nil }
+                hex.append(digit)
+            }
+            guard hex.count == 32 else { return nil }
+            // the nibbles are written the other way round
+            let back = String(hex.reversed())
+            let parts = stride(from: 0, to: 32, by: 4).map { String(back.dropFirst($0).prefix(4)) }
+            return parts.joined(separator: ":")
+        }
+        return nil
+    }
+
+    // A number written in decimal, with the marks that carry no meaning taken
+    // away.
+    //
+    // nil when the label carries anything that is not a number and not a mark
+    // of that kind, and nil when what is left of it is not a number of an
+    // address.
+    private static func decimalNumber(_ label: String) -> Int? {
+        var digits = ""
+        var marks = 0
+        for ch in label {
+            if ch.isASCII && ch.isNumber {
+                digits.append(ch)
+                continue
+            }
+            guard isMark(ch) else { return nil }
+            marks += 1
+            guard marks <= 2 else { return nil }
+        }
+        guard !digits.isEmpty, digits.count <= 3, let value = Int(digits) else { return nil }
+        return value
+    }
+
+    // A single digit of a hexadecimal address, with the marks that carry no
+    // meaning taken away.
+    private static func hexDigit(_ label: String) -> Character? {
+        var digit: Character?
+        var marks = 0
+        for ch in label {
+            if ch.isASCII && ch.isHexDigit {
+                if digit != nil { return nil }
+                digit = ch
+                continue
+            }
+            guard isMark(ch) else { return nil }
+            marks += 1
+            guard marks <= 2 else { return nil }
+        }
+        return digit
+    }
+
+    // A mark that carries no meaning: a space, a tab, a control mark.
+    //
+    // Two of them at most. A label that is mostly something else is not a
+    // number that was written with marks in it, it is something else.
+    private static func isMark(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first?.value else { return false }
+        return ch.isWhitespace || scalar < 0x20 || scalar == 0x7f
+    }
+
+    // The answer that says the name does not exist.
+    //
+    // It carries the question of the query back, so the program knows which
+    // question the answer is about, and the id of the query, so the program
+    // recognizes the answer as its own.
+    static func nameError(_ query: Data) -> Data? {
+        let b = [UInt8](query)
+        guard b.count >= 12 else { return nil }
+        let qdCount = Int(b[4]) << 8 | Int(b[5])
+        guard qdCount >= 1 else { return nil }
+        var i = 12
+        guard skipName(b, &i), i + 4 <= b.count else { return nil }
+        let questionEnd = i + 4
+        guard questionEnd <= b.count else { return nil }
+        var out: [UInt8] = []
+        out += [b[0], b[1]]                          // the id of the query
+        out += [0x80 | (b[2] & 0x01), 0x80 | 0x03]   // a response, and the code "no such name"
+        out += [b[4], b[5]]                          // one question
+        out += [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]  // no answer, no authority, nothing else
+        out += b[12..<questionEnd]                   // the question itself
+        return Data(out)
+    }
+
     // the name a query asks for. the DNS proxy needs it before the answer comes
     // back, to know which resolver the query belongs to and whether the name is
     // on the exclusion list.

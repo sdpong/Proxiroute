@@ -37,6 +37,7 @@ struct Answer {
     static let typeAAAA: UInt16 = 28
     static let typeCNAME: UInt16 = 5
     static let typeTXT: UInt16 = 16
+    static let typePTR: UInt16 = 12
 
     private func encodeName(_ n: String) -> [UInt8] {
         var out: [UInt8] = []
@@ -153,6 +154,107 @@ t("an answer that says the server refuses is asked again",
 //     ask somewhere else
 t("an answer that is not even a header is asked again",
   AppProxyProvider.needsRemoteAnswer(response: Data([0x00])), true)
+
+// 12. the reverse of an address of this network
+//
+//     192.168.0.109 belongs to the network of this machine and 224.5.5.5 is a
+//     multicast address that only means something here. The resolvers of the
+//     world answer "no such name" for both of them - measured on 1.1.1.1,
+//     8.8.8.8 and 223.5.5.5 - so asking them is a round trip and four
+//     queries for nothing.
+t("the reverse of a private address is not asked again",
+  needsRemote(Answer(name: "109.0.168.192.in-addr.arpa", questionType: Answer.typePTR)), false)
+t("the reverse of a multicast address is not asked again",
+  needsRemote(Answer(name: "5.5.5.224.in-addr.arpa", questionType: Answer.typePTR)), false)
+t("the reverse of a multicast address of the local network is not asked again",
+  needsRemote(Answer(name: "31.100.0.239.in-addr.arpa", questionType: Answer.typePTR)), false)
+
+// 13. the reverse of an address that is out in the world is left alone: the
+//     world does know those, and a resolver somewhere may answer them
+t("the reverse of a public address is asked again",
+  needsRemote(Answer(name: "40.140.239.115.in-addr.arpa", questionType: Answer.typePTR)), true)
+
+// 14. the names of the services of the local network
+t("the name of the dns resolver of the local network is not asked again",
+  needsRemote(Answer(name: "_dns.resolver.arpa", questionType: Answer.typePTR)), false)
+t("a service instance of the local network is not asked again",
+  needsRemote(Answer(name: "b._dns-sd._udp.0.0.168.192.in-addr.arpa", questionType: Answer.typePTR)), false)
+t("a service of the local network is not asked again",
+  needsRemote(Answer(name: "_services._dns-sd._udp.local", questionType: Answer.typePTR)), false)
+
+// 15. the same, asked directly
+t("a private reverse lookup is local", AppProxyProvider.isLocalOnlyLookup("109.0.168.192.in-addr.arpa"), true)
+t("a multicast reverse lookup is local", AppProxyProvider.isLocalOnlyLookup("5.5.5.224.in-addr.arpa"), true)
+t("a public reverse lookup is not local", !AppProxyProvider.isLocalOnlyLookup("40.140.239.115.in-addr.arpa"), true)
+t("a plain name is not a local lookup", !AppProxyProvider.isLocalOnlyLookup("www.example.com"), true)
+t("a normal name with no records is still asked again",
+  needsRemote(Answer(name: "www.example.com", questionType: Answer.typeA)), true)
+
+// 16. the reverse lookups that come with a space in them
+//
+// The resolver of this machine hands the reverse lookups of this network
+// over with a space in front of the last number of the address: the name
+// it builds is "1.1.168. 192.in-addr.arpa". They are still reverse lookups,
+// and they are still judged by where the address they ask about is.
+t("a private reverse lookup with a space in it is local",
+  AppProxyProvider.isLocalOnlyLookup("1.1.168. 192.in-addr.arpa"), true)
+t("a multicast reverse lookup with a space in it is local",
+  AppProxyProvider.isLocalOnlyLookup("250.255.255. 239.in-addr.arpa"), true)
+t("a public reverse lookup with a space in it is not local",
+  !AppProxyProvider.isLocalOnlyLookup("115.239.140. 40.in-addr.arpa"), true)
+t("a private reverse lookup with a space in it is not asked again",
+  needsRemote(Answer(name: "1.1.168. 192.in-addr.arpa", questionType: Answer.typePTR)), false)
+t("a public reverse lookup with a space in it is asked again",
+  needsRemote(Answer(name: "115.239.140. 40.in-addr.arpa", questionType: Answer.typePTR)), true)
+t("a url with a space in it is not a reverse lookup",
+  !AppProxyProvider.isLocalOnlyLookup("http://foo bar.com"), true)
+
+// 17. the answer that says the name does not exist, made out of an answer
+//     that says "format error"
+//
+// The resolver of this machine answers "format error" for every reverse
+// lookup of an address that is not of this network. That is not a better
+// answer than "no such name", and a program that reads it may ask again.
+let formatError = Answer(name: "1.1.168. 192.in-addr.arpa", questionType: Answer.typePTR, rcode: 1).data()
+t("a format error is read as a format error", DNSParser.responseCode(formatError) == 1, true)
+if let none = DNSParser.nameError(formatError) {
+    t("the answer for a format error says the name does not exist", DNSParser.responseCode(none) == 3, true)
+    t("the answer for a format error keeps the id of the question", Array(none[0..<2]) == [0x12, 0x34], true)
+    t("the answer for a format error asks the same name", DNSParser.questionName(none) == "1.1.168. 192.in-addr.arpa", true)
+    t("the answer for a format error is a response", none[2] & 0x80 == 0x80, true)
+} else {
+    t("the answer for a format error is built", false, true)
+}
+
+// The provider has to use them.
+//
+// The decisions above are only worth something if the provider of the dns
+// asks them. The provider is a class of the network extension and cannot be
+// built without a system around it, so what is tested here is that it calls
+// the two functions - the same way the tests of the helper read its source.
+let extensionDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? "")
+let dnsProviderSource = (try? String(contentsOf: extensionDir.appendingPathComponent("DNSProxyProvider.swift"),
+                                      encoding: .utf8)) ?? ""
+t("the source of the dns provider is there", !dnsProviderSource.isEmpty, true)
+// the whole condition, and not only the name of the function: a test that
+// looks for a name in the source passes even when the condition was made
+// false. The condition is written over three lines, so the spaces and the
+// line breaks are taken away before it is looked for.
+let flatSource = dnsProviderSource.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
+    .joined(separator: " ")
+t("the dns provider answers a name that is not a name itself",
+  flatSource.contains("if let name, !DNSParser.isAnswerableName(name), DNSParser.reverseLookupAddress(name) == nil {"), true)
+t("the dns provider writes the answer that says the name does not exist",
+  dnsProviderSource.contains("DNSParser.nameError(query)"), true)
+// the answer of the resolver of this machine that says "format error" is
+// turned into the answer that says the name does not exist, when the question
+// was about an address
+t("the dns provider turns a format error into the answer that says the name does not exist",
+  dnsProviderSource.contains("DNSParser.responseCode(response) == 1")
+  && dnsProviderSource.contains("DNSParser.reverseLookupAddress(asked) != nil")
+  && dnsProviderSource.contains("DNSParser.nameError(response)"), true)
+t("the dns provider writes the answer it made",
+  dnsProviderSource.contains("flow.writeDatagrams([reply]"), true)
 
 if fails == 0 {
     print("dns remote answer tests: ALL PASS")

@@ -132,6 +132,24 @@ enum LocalAddress {
         return false
     }
 
+    // Whether the address is a multicast address.
+    //
+    // 224.0.0.0/4 for ipv4, which includes 239.0.0.0/8, and ff00::/8 for
+    // ipv6.
+    //
+    // A multicast address belongs to the network of this machine: a server
+    // that is somewhere else cannot deliver a packet to it, and the name that
+    // goes with it - the reverse of it - is a name of the local network and
+    // not of the internet. The resolvers of the world answer "no such name"
+    // for it: measured on 1.1.1.1, 8.8.8.8 and 223.5.5.5.
+    static func isMulticast(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+        if let bytes = ipv4Bytes(lower) { return (bytes[0] & 0xf0) == 0xe0 }
+        if let bytes = ipv6Bytes(lower) { return bytes[0] == 0xff }
+        return false
+    }
+
     // Whether a proxy at that address can carry the traffic to that
     // destination.
     //

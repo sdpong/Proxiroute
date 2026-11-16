@@ -303,6 +303,41 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // the name the query asks for. it decides where the query goes and
         // whether the answer may become a proxy destination
         let name = DNSParser.questionName(query)
+
+        // A name that is not a name is answered here.
+        //
+        // "https://im.dingtalk.com" is a url that was handed to the resolver
+        // by mistake. No resolver answers it: the resolver of this machine
+        // waits three seconds and says nothing, and the resolvers on the
+        // other side of the world do not know it either - so it would be
+        // asked again there, and waited for there too.
+        //
+        // It is answered here instead, at once, and the program does not
+        // wait for a name that does not exist.
+        //
+        // A reverse lookup is left alone even though it does not look like a
+        // name either: the resolver of this machine hands the reverse
+        // lookups of this network over with a space in front of the last
+        // number of the address, so "1.1.168. 192.in-addr.arpa" is a name
+        // with a space in it. It is a question about an address, and the
+        // answer it gets depends on where that address is: the reverse of
+        // an address of this network is answered by the network itself, and
+        // the reverse of an address out there may be answered by a resolver
+        // out there. That is decided further down, where the answer of the
+        // resolver of this machine is looked at.
+        if let name,
+           !DNSParser.isAnswerableName(name),
+           DNSParser.reverseLookupAddress(name) == nil {
+            if let answer = DNSParser.nameError(query) {
+                counters.countAnswer(name: name, addresses: [])
+                ProviderDiagnostics.note("DNS: \(name) is not a name, it is answered here",
+                                         atMostEvery: DNSProxyProvider.sayInterval,
+                                         key: "notaname:\(name)")
+                flow.writeDatagrams([answer], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+            }
+            return
+        }
+
         let policy = DNSPolicyStore.shared.policy
         let excluded: Bool
         var target = server
@@ -327,6 +362,23 @@ class DNSProxyProvider: NEDNSProxyProvider {
             fresh.setReadHandler({ [weak self] responses, _ in
                 guard let responses = responses else { return }
                 for response in responses {
+                    // A resolver that cannot read the question at all answers
+                    // "format error".
+                    //
+                    // For a reverse lookup that is the same answer as "no such
+                    // name": the question was about an address, and there is
+                    // no name for it. A program that reads "format error"
+                    // may try the question again, and it will not find a name
+                    // any better - and the resolver of this machine answers
+                    // that way for every address that is not of this network,
+                    // which is most of them.
+                    var reply = response
+                    if DNSParser.responseCode(response) == 1,
+                       let asked = DNSParser.questionName(response),
+                       DNSParser.reverseLookupAddress(asked) != nil,
+                       let none = DNSParser.nameError(response) {
+                        reply = none
+                    }
                     var needsRemote = false
                     if let parsed = DNSParser.parse(response) {
                         // an excluded name must not become a proxy destination, so
@@ -383,11 +435,11 @@ class DNSProxyProvider: NEDNSProxyProvider {
                             // program that asked must not wait for ever, and the
                             // answer of this Mac is written when there is none.
                             let answered = self?.answerRemotely(response: response, excluded: excluded)
-                            flow.writeDatagrams([answered ?? response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                            flow.writeDatagrams([answered ?? reply], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
                             continue
                         }
                     }
-                    flow.writeDatagrams([response], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                    flow.writeDatagrams([reply], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
                 }
                 self?.writeStatus(running: true)
             }, maxDatagrams: 16)
