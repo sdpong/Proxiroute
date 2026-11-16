@@ -3789,6 +3789,62 @@ class AppProxyProvider: NETransparentProxyProvider {
         return true
     }
 
+    // Whether the answer of the resolver of this machine has to be asked again
+    // from a resolver that is reached through the proxy.
+    //
+    // The remote mode exists for the names the resolver of this Mac cannot
+    // answer. It does not exist for the questions the resolver of this Mac
+    // answered well.
+    //
+    // Three answers have to be asked again:
+    //
+    //   1. the answer holds addresses, and every one of them is an address
+    //      that only means something on this machine. A resolver inside China
+    //      answers some names of the sites that are served from abroad with a
+    //      link-local address that leads nowhere, and the traffic would never
+    //      arrive.
+    //
+    //   2. the answer holds no record at all. The resolver of this Mac knows
+    //      the names of its own network and says nothing about the rest, and
+    //      a resolver somewhere else may well know the name.
+    //
+    //   3. the answer says the name does not exist, or that the server failed,
+    //      or that it refuses to answer. All three carry no record, so they
+    //      are covered by the second one.
+    //
+    // And there is one answer that does not have to be asked again:
+    //
+    //   the answer holds records, but none of them is an address. A cname, a
+    //   text record, a service record: the question was asked about one kind
+    //   of record and the answer carried another. The resolver answered, and
+    //   asking a resolver somewhere else the same question gives the same kind
+    //   of answer.
+    //
+    //   The one case where it does have to be asked again is a question about
+    //   an address that got an answer without an address: a cname without the
+    //   address behind it is an incomplete answer, not a different one.
+    //
+    // Before, the two were taken for the same thing, and every cname query of
+    // every browser - and a browser asks one for nearly every name it looks
+    // up - went to the other side of the world and waited there for an answer
+    // that never came.
+    static func needsRemoteAnswer(response: Data) -> Bool {
+        if let parsed = DNSParser.parse(response) {
+            // an address that only means something on this machine cannot be
+            // the address the proxy connects to
+            return !parsed.ips.isEmpty
+                && parsed.ips.allSatisfy { LocalAddress.isLocalOnly($0) }
+        }
+        // the resolver gave records, but none of them is an address
+        if DNSParser.answerCount(response) > 0 {
+            let asked = DNSParser.questionType(response)
+            // a question about an address that got no address is incomplete
+            return asked == 1 || asked == 28
+        }
+        // the resolver said nothing at all about this name
+        return true
+    }
+
     // The rule for a udp flow, and the rule that took it when the udp of that
     // program was not named by any rule.
     private func findMatchingUDPRule(bundleId: String, processName: String?, path: String? = nil) -> (rule: ProxyRule, matcher: ProxyRule.Matcher, isFallback: Bool)? {

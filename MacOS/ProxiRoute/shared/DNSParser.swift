@@ -50,6 +50,40 @@ enum DNSParser {
         return ips.isEmpty ? nil : (qname.lowercased(), ips)
     }
 
+    // How many records the answer carries, of any kind.
+    //
+    // It is what tells an answer that is not an address apart from no answer
+    // at all. A resolver that is asked for a name and answers with the records
+    // it has - a cname, a text record, a service record - has answered. The
+    // question was about one kind of record and the answer carried another,
+    // and that is a complete answer to the question that was asked.
+    //
+    // parse() cannot tell the two apart: it returns nil when there is no
+    // address in the answer, and nil means the same thing for a resolver that
+    // said nothing at all.
+    static func answerCount(_ data: Data) -> Int {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return 0 }
+        return Int(b[6]) << 8 | Int(b[7])
+    }
+
+    // The kind of record the question asks for.
+    //
+    // 1 is an address, 28 is an ipv6 address, 5 is a cname, 16 is a text
+    // record. It is what tells a question about an address apart from a
+    // question about something else: an answer that carries a cname and no
+    // address is an incomplete answer to the first and a complete answer to
+    // the second.
+    static func questionType(_ data: Data) -> UInt16? {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return nil }
+        let qdCount = Int(b[4]) << 8 | Int(b[5])
+        guard qdCount >= 1 else { return nil }
+        var i = 12
+        guard skipName(b, &i), i + 4 <= b.count else { return nil }
+        return UInt16(b[i]) << 8 | UInt16(b[i + 1])
+    }
+
     // the name a query asks for. the DNS proxy needs it before the answer comes
     // back, to know which resolver the query belongs to and whether the name is
     // on the exclusion list.

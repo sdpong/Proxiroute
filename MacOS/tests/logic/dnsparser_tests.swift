@@ -28,10 +28,10 @@ func wireName(_ name: String) -> [UInt8] {
 }
 
 // a query for one name, type A
-func query(_ name: String) -> Data {
+func query(_ name: String, type: UInt16 = 1) -> Data {
     var bytes = header(id: 0x1234, flags: 0x0100, qd: 1, an: 0)
     bytes += wireName(name)
-    bytes += [0x00, 0x01, 0x00, 0x01]   // QTYPE A, QCLASS IN
+    bytes += [UInt8(type >> 8), UInt8(type & 0xFF), 0x00, 0x01]   // QTYPE, QCLASS IN
     return Data(bytes)
 }
 
@@ -87,6 +87,25 @@ t("a short buffer has no code", DNSParser.responseCode(Data([0x01])) == nil)
 var empty = header(id: 0x1234, flags: 0x8180, qd: 1, an: 0)
 empty += wireName("www.okx.com")
 empty += [0x00, 0x01, 0x00, 0x01]
+
+// how many records the answer carries, of any kind
+//
+// It is what tells an answer that is not an address apart from no answer at
+// all: a resolver that answered with a cname or a text record has answered,
+// and parse() cannot tell that apart from a resolver that said nothing.
+t("an answer with one record counts one", DNSParser.answerCount(response("example.com", ipv4: "1.2.3.4", ipv6: nil)) == 1)
+t("an answer with two records counts two", DNSParser.answerCount(response("example.com", ipv4: "1.2.3.4", ipv6: "2606:4700:0000:0000:0000:0000:0000:1111")) == 2)
+t("an empty answer counts nothing", DNSParser.answerCount(Data(empty)) == 0)
+t("a short buffer counts nothing", DNSParser.answerCount(Data([0x01, 0x02])) == 0)
+
+// the kind of record the question asks for
+t("a question about an address asks for an address", DNSParser.questionType(query("example.com", type: 1)) == 1)
+t("a question about an ipv6 address asks for one", DNSParser.questionType(query("example.com", type: 28)) == 28)
+t("a question about a cname asks for one", DNSParser.questionType(query("example.com", type: 5)) == 5)
+t("a question about a text record asks for one", DNSParser.questionType(query("example.com", type: 16)) == 16)
+t("a short buffer has no kind", DNSParser.questionType(Data([0x01, 0x02])) == nil)
+t("an empty buffer has no kind", DNSParser.questionType(Data()) == nil)
+
 t("an empty answer has no address", !DNSParser.hasAddress(Data(empty)))
 t("an answer with a record has an address", DNSParser.hasAddress(response("example.com", ipv4: "1.2.3.4", ipv6: nil)))
 

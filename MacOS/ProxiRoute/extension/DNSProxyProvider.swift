@@ -338,30 +338,27 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                 ProviderDiagnostics.note("DNS answer: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
                             }
                         }
-                        // An address that only means something on this machine
-                        // cannot be the address the proxy connects to.
-                        //
-                        // Some resolvers answer a name with such an address: a
-                        // resolver inside China answers some names of the sites
-                        // that are served from abroad with a link-local address
-                        // that leads nowhere. The traffic would never arrive,
-                        // so the name is asked again from a resolver that is
-                        // reached through the proxy.
-                        needsRemote = !parsed.ips.isEmpty
-                            && parsed.ips.allSatisfy { LocalAddress.isLocalOnly($0) }
-                    } else {
-                        // The resolver of this Mac has nothing to say about this
-                        // name.
-                        //
-                        // Many resolvers only answer for the names they know: a
-                        // resolver inside China answers "no such name" for a name
-                        // that a resolver outside can see, and the app gives up
-                        // before it ever opens a connection. The remote mode says
-                        // that the proxy server is the one that resolves the name,
-                        // so the name is asked again from a resolver that is
-                        // reached through the proxy.
-                        needsRemote = true
                     }
+                    // Whether the name has to be asked again from a resolver that
+                    // is reached through the proxy.
+                    //
+                    // An address that only means something on this machine
+                    // cannot be the address the proxy connects to: some
+                    // resolvers answer a name with such an address, and the
+                    // traffic would never arrive.
+                    //
+                    // And a name the resolver of this Mac has nothing to say
+                    // about may be known by a resolver somewhere else: a
+                    // resolver inside China answers "no such name" for a name
+                    // that a resolver outside can see, and the app gives up
+                    // before it ever opens a connection. The remote mode says
+                    // that the proxy server is the one that resolves the name.
+                    //
+                    // An answer that holds records but no address is not one of
+                    // them: the resolver answered, the question was about
+                    // another kind of record, and asking it again somewhere
+                    // else gives the same kind of answer.
+                    needsRemote = AppProxyProvider.needsRemoteAnswer(response: response)
                     if needsRemote {
                         // The answer of the resolver of this machine is empty, so the
                         // name has to be asked again from a resolver that is reached
