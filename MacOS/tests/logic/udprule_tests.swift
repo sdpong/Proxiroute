@@ -63,9 +63,40 @@ let wildcard = choose([r(5, "", "*", "*", .both, "117")])
 t("the wildcard takes the udp", wildcard?.rule.ruleId == 5, true)
 t("the wildcard is not a fallback", wildcard?.isFallback == false, true)
 
-// 6. a rule that names everything and only the tcp does not take the udp
+// 6. the rule that names everything takes the udp of the traffic that no
+//    other rule names, even when it speaks about the tcp only.
+//
+//    This is the "Default" of a list, and it is the last word for the udp as
+//    well: the tcp of the machine is routed by it, and the udp of the
+//    machine is the same machine.
+//
+//    It used to be the other way round, and it was pinned by a test: a tcp
+//    wildcard did not take the udp, so the udp that no rule named had no
+//    rule at all and fell to the global mode. The dns of the system
+//    resolver - the udp of mDNSResponder - was then snatched by the proxy
+//    even though the rules said it goes out directly, and a program that
+//    asked for a name waited for an answer the proxy never sent.
 let tcpWildcard = choose([r(6, "", "*", "*", .tcp, "DIRECT")])
-t("a tcp wildcard does not take the udp", tcpWildcard == nil, true)
+t("the tcp wildcard takes the udp of the traffic that no rule names",
+  tcpWildcard?.rule.ruleId == 6, true)
+t("the tcp wildcard takes the udp as a fallback", tcpWildcard?.isFallback == true, true)
+
+// 6a. the rule of the program still wins over the wildcard
+let programOverCatchAll = choose([r(60, "Dia", "*", "*", .tcp, "108"), r(61, "", "*", "*", .tcp, "DIRECT")])
+t("the rule of the program wins over the catch-all", programOverCatchAll?.rule.ruleId == 60, true)
+
+// 6b. a wildcard that speaks about the udp wins over one that speaks about
+//     the tcp only: a user who wrote a udp rule wants it to have the last
+//     word
+let udpWildcardFirst = choose([r(62, "", "*", "*", .both, "117"), r(63, "", "*", "*", .tcp, "DIRECT")])
+t("the wildcard that speaks about the udp wins", udpWildcardFirst?.rule.ruleId == 62, true)
+t("the wildcard that speaks about the udp is not a fallback",
+  udpWildcardFirst?.isFallback == false, true)
+
+// 6c. a rule with a host filter is not a catch-all: the destination of a udp
+//     flow is only known once the first datagram arrives
+let hostCatchAll = choose([r(64, "", "*.cloudflare.com", "*", .tcp, "DIRECT")])
+t("a rule about a host is not the catch-all", hostCatchAll == nil, true)
 
 // 7. a rule of another program does not take the udp of this program
 let otherProgram = choose([r(7, "Safari;com.apple.Safari", "*", "*", .both, "117")])

@@ -2061,10 +2061,14 @@ class AppProxyProvider: NETransparentProxyProvider {
         // The rules still decide - a rule that names a program says where that
         // program goes.
         //
+        // The rule that names everything is not about a program, so the local
+        // traffic still goes out directly: it is the same as the traffic that
+        // no rule names at all.
+        //
         // For udp the destination is only known once the first datagram
         // arrives, so the check is made there and that datagram goes out
         // directly.
-        let directIfLocal = matchedRule == nil && globalAction != nil && route.localNetworkDirect
+        let directIfLocal = globalAction != nil && route.localNetworkDirect && !ruleHasProcessFilter
 
         if let action = action {
             switch action {
@@ -3661,11 +3665,21 @@ class AppProxyProvider: NETransparentProxyProvider {
     //   2. the rule that names this program and the tcp, when what it names
     //      can carry udp (this is the fallback)
     //   3. the rule that names everything and the udp
+    //   4. the rule that names everything and the tcp only
     //
     // A rule about a program says more about that program than a rule about
     // everything, so the program wins over the wildcard. A rule that says
     // "UDP" is never second best: a user who wrote one wants it to have the
     // last word over the tcp of the same program.
+    //
+    // The fourth one is the "Default" of the list, and it is the last word
+    // for the udp as well. The tcp of the machine is routed by it, and the
+    // udp of the machine is the same machine: without it the udp that no
+    // rule names has no rule at all, and it falls to the global mode. The
+    // traffic of the machine - the dns of the system resolver among it - is
+    // then snatched by the proxy even though the rules say it goes out
+    // directly, and a program that asks for a name waits for an answer that
+    // the proxy never sends.
     static func udpRuleChoice(rules: [(rule: ProxyRule, matcher: ProxyRule.Matcher)],
                                bundleId: String,
                                processName: String?,
@@ -3675,8 +3689,10 @@ class AppProxyProvider: NETransparentProxyProvider {
 
         // the rule that names the tcp of this program
         var tcpOfProgram: (rule: ProxyRule, matcher: ProxyRule.Matcher)? = nil
-        // the rule that names everything
+        // the rule that names everything and says so about the udp
         var wildcard: (rule: ProxyRule, matcher: ProxyRule.Matcher)? = nil
+        // the rule that names everything and says so about the tcp only
+        var catchAll: (rule: ProxyRule, matcher: ProxyRule.Matcher)? = nil
 
         for (rule, m) in rules {
             guard rule.enabled else { continue }
@@ -3698,8 +3714,14 @@ class AppProxyProvider: NETransparentProxyProvider {
 
             // a rule about everything. the udp of a program that has a rule of
             // its own is not its business, so it is only kept as the last answer
-            if saysUDP && !m.hasHostFilter && !m.hasPortFilter && wildcard == nil {
-                wildcard = (rule, m)
+            guard !m.hasHostFilter, !m.hasPortFilter else { continue }
+            if saysUDP {
+                if wildcard == nil { wildcard = (rule, m) }
+            } else if catchAll == nil {
+                // the rule that names everything and speaks about the tcp only.
+                // it is the "Default" of the list, and it says where the
+                // traffic that no other rule names goes
+                catchAll = (rule, m)
             }
         }
 
@@ -3713,6 +3735,14 @@ class AppProxyProvider: NETransparentProxyProvider {
 
         if let wild = wildcard {
             return (wild.rule, wild.matcher, false)
+        }
+
+        // The rule that names everything takes the udp of the traffic that no
+        // other rule names, the same way it takes the tcp of it. It is the
+        // "Default" of the list, and it is a fallback: the udp follows the
+        // tcp of that rule.
+        if let all = catchAll {
+            return (all.rule, all.matcher, true)
         }
 
         return nil
