@@ -178,6 +178,38 @@ check("a bundle that is not there reads as no version",
       InstalledExtension.bundledExtensionVersion(at: fakeBundle.appendingPathComponent("nowhere")) == nil)
 try? FileManager.default.removeItem(at: fakeBundle)
 
+// The folder of the extension inside the app bundle.
+//
+// This is the part that was broken, and the test above did not see it: the
+// version was read out of a bundle that was made up by the test, and the app
+// reads it out of the extension that is inside its own bundle.
+//
+// The extension is in Contents/Library/SystemExtensions and not in the
+// resources of the app. A lookup of a resource with a subdirectory is made in
+// the resources, so the folder was never found, the version of the extension
+// of this build was always nil, and the app never asked macOS for the
+// extension it carries: a new build kept running the code of the old one.
+//
+// So the folder is built out of the bundle here, with the extension in the
+// place where macOS keeps it.
+let realBundle = FileManager.default.temporaryDirectory
+    .appendingPathComponent("pr-appbundle-\(UUID().uuidString)")
+let realExtension = realBundle
+    .appendingPathComponent("Contents/Library/SystemExtensions")
+    .appendingPathComponent("com.sdpong.proxiroute.extension.systemextension")
+try? FileManager.default.createDirectory(at: realExtension.appendingPathComponent("Contents"),
+                                         withIntermediateDirectories: true)
+if let data = try? PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": "26"],
+                                                  format: .xml, options: 0) {
+    try? data.write(to: realExtension.appendingPathComponent("Contents/Info.plist"))
+}
+let found = InstalledExtension.embeddedExtensionURL(in: realBundle)
+check("the extension inside the app bundle is found",
+      found?.path == realExtension.path)
+check("the version of the extension inside the app bundle is read",
+      InstalledExtension.bundledExtensionVersion(at: found) == "26")
+try? FileManager.default.removeItem(at: realBundle)
+
 // The wiring: the answer of the app is built out of the version.
 //
 // A judgement that is never asked for is not a judgement. These lines are

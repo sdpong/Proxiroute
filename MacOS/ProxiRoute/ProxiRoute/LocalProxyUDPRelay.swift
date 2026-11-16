@@ -20,10 +20,34 @@ final class UDPRelay {
     // one socket per target, by "host:port"
     private var targets: [String: Int32] = [:]
     private var targetInfo: [String: (host: String, port: Int)] = [:]
-    // where the datagrams of the client come from
-    private var clientAddress = sockaddr_in6()
-    private var clientLength = socklen_t(MemoryLayout<sockaddr_in6>.size)
-    private var hasClient = false
+    // the clients that asked for a target, so that the answer goes back to
+    // the ones that asked for it
+    private var clients = UDPRelayClients<ClientAddress>()
+
+    // The address of a client of the relay.
+    //
+    // It is the address of the association that sent the datagram: every
+    // association of the extension is a client of its own, and two of them can
+    // ask for the same destination at the same time.
+    struct ClientAddress: Hashable {
+        // the raw bytes of the address, so that two of them can be compared
+        let bytes: Data
+        let length: Int
+
+        init(address: sockaddr_in6, length: socklen_t) {
+            var copy = address
+            self.bytes = withUnsafeBytes(of: &copy) { Data($0) }
+            self.length = Int(length)
+        }
+
+        // the address as the system wants it.
+        func sockaddr() -> sockaddr_in6? {
+            return bytes.withUnsafeBytes { raw -> sockaddr_in6? in
+                guard let base = raw.baseAddress else { return nil }
+                return base.load(as: sockaddr_in6.self)
+            }
+        }
+    }
 
     private let server: LocalProxyServer
 
@@ -88,6 +112,7 @@ final class UDPRelay {
         closed = true
         let sockets = targets
         targets.removeAll()
+        clients.removeAll()
         stateLock.unlock()
         for target in sockets.values {
             Darwin.close(target)
@@ -132,12 +157,8 @@ final class UDPRelay {
                     }
                 }
                 if n > 0 {
-                    stateLock.lock()
-                    clientAddress = from
-                    clientLength = fromLength
-                    hasClient = true
-                    stateLock.unlock()
-                    handle(datagram: Data(buffer[0..<n]))
+                    self.handle(datagram: Data(buffer[0..<n]),
+                                client: ClientAddress(address: from, length: fromLength))
                 }
             }
 
@@ -153,7 +174,7 @@ final class UDPRelay {
     }
 
     // The header of a socks5 udp datagram: RSV RSV FRAG ATYP ADDR PORT DATA
-    private func handle(datagram: Data) {
+    private func handle(datagram: Data, client: ClientAddress) {
         guard datagram.count >= 5 else { return }
         let addressType = datagram[3]
         var host = ""
@@ -187,6 +208,11 @@ final class UDPRelay {
         let payload = datagram.subdata(in: offset..<datagram.count)
         let key = "\(host):\(port)"
 
+        // the client is remembered for the target: the answer goes back to it
+        stateLock.lock()
+        clients.note(client, for: key)
+        stateLock.unlock()
+
         let socket = socketFor(host: host, port: port, key: key)
         guard let socket = socket else { return }
         _ = LocalProxySocket.sendAll(socket, payload)
@@ -218,21 +244,24 @@ final class UDPRelay {
     }
 
     // The answer goes back to the client, in the same header.
+    //
+    // It goes back to every client that asked for this target: the relay
+    // cannot tell the answers apart - the header carries the destination and
+    // nothing else - and every client knows whether the answer is its own.
+    // It used to go back to one client only, and the answer of the second
+    // association went to the first one.
     private func sendBack(payload: Data, socket: Int32) {
         stateLock.lock()
-        guard hasClient else {
-            stateLock.unlock()
-            return
-        }
-        let client = clientAddress
-        let length = clientLength
         var info: (host: String, port: Int)?
+        var waiting: [ClientAddress] = []
         for (key, value) in targetInfo where targets[key] == socket {
             info = value
+            waiting = clients.clients(for: key)
             break
         }
         stateLock.unlock()
         guard let info = info else { return }
+        guard !waiting.isEmpty else { return }
 
         var datagram = Data([0x00, 0x00, 0x00])
         if let ipv4 = IPv4Address(info.host) {
@@ -248,11 +277,14 @@ final class UDPRelay {
         datagram.append(UInt8(info.port & 0xFF))
         datagram.append(payload)
 
-        var to = client
-        _ = withUnsafePointer(to: &to) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                datagram.withUnsafeBytes { raw in
-                    sendto(fd, raw.baseAddress, raw.count, 0, generic, length)
+        for client in waiting {
+            guard var to = client.sockaddr() else { continue }
+            let length = socklen_t(client.length)
+            _ = withUnsafePointer(to: &to) { pointer -> Int in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    datagram.withUnsafeBytes { raw in
+                        sendto(fd, raw.baseAddress, raw.count, 0, generic, length)
+                    }
                 }
             }
         }

@@ -36,10 +36,26 @@ enum InstalledExtension {
     static var bundleIdentifier: String { "com.sdpong.proxiroute.extension" }
 
     // The folder the extension of this build lives in, inside the app bundle.
-    static var embeddedExtensionURL: URL? {
-        return Bundle.main.url(forResource: "com.sdpong.proxiroute.extension",
-                               withExtension: "systemextension",
-                               subdirectory: "Library/SystemExtensions")
+    //
+    // The extension is not in the resources of the app: it is in
+    // Contents/Library/SystemExtensions, which is where macOS looks for it.
+    // A lookup of a resource with a subdirectory is made in the resources of
+    // the bundle, and the extension is not there - so the folder is built out
+    // of the bundle itself.
+    //
+    // It used to be looked up as a resource with a subdirectory, and it was
+    // therefore never found. The version of the extension of this build was
+    // always nil, and "a version that cannot be read is not a reason to ask
+    // again" turned that into "the app never asks macOS for the extension it
+    // carries": the app took the extension that was in the system for its own,
+    // and a new build kept running the code of the old one without a word.
+    //
+    // The check that the app does before it asks is the only thing that tells
+    // the two apart, and it was reading the version of nothing.
+    static func embeddedExtensionURL(in bundle: URL = Bundle.main.bundleURL) -> URL? {
+        return bundle
+            .appendingPathComponent("Contents/Library/SystemExtensions")
+            .appendingPathComponent("\(bundleIdentifier).systemextension")
     }
 
     // The version of the extension that this build carries.
@@ -59,7 +75,7 @@ enum InstalledExtension {
     //
     // It is nil when the version cannot be read - a bundle that is broken, or
     // a program that is not the app.
-    static func bundledExtensionVersion(at url: URL? = embeddedExtensionURL) -> String? {
+    static func bundledExtensionVersion(at url: URL? = embeddedExtensionURL()) -> String? {
         guard let url = url else { return nil }
         let infoURL = url.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: infoURL),

@@ -455,6 +455,58 @@ if let client = connectLocal(port: settings.port) {
     check("the client can reach the server", false)
 }
 
+// MARK: - the clients of the relay
+//
+// The relay is the server of the udp half of a socks5 udp association, and
+// every association of the extension is a client of its own. Two of them can
+// ask for the same destination at the same time.
+//
+// The relay used to remember one client and no more: the address of the
+// client was written over with the address of the one that spoke last, and
+// the answer of the first one went to the second one. Neither of them got
+// the answer it was waiting for.
+
+var clients = UDPRelayClients<String>()
+clients.note("first", for: "1.1.1.1:53")
+check("the client that asked is the one that gets the answer",
+      clients.clients(for: "1.1.1.1:53") == ["first"])
+
+clients.note("second", for: "1.1.1.1:53")
+check("two clients that asked for the same target both get the answer",
+      clients.clients(for: "1.1.1.1:53") == ["first", "second"])
+
+clients.note("second", for: "1.1.1.1:53")
+check("a client that asks again is not in the list twice",
+      clients.clients(for: "1.1.1.1:53") == ["first", "second"])
+
+clients.note("third", for: "8.8.8.8:53")
+check("the client of another target is not in this one",
+      clients.clients(for: "1.1.1.1:53") == ["first", "second"])
+check("the client of the other target is in that one",
+      clients.clients(for: "8.8.8.8:53") == ["third"])
+
+clients.removeAll()
+check("the table can be emptied", clients.clients(for: "1.1.1.1:53").isEmpty)
+
+// the wiring: the relay really remembers every client of a target
+func callsIt(_ source: String, _ call: String) -> Bool {
+    for line in source.split(separator: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("//") { continue }
+        if trimmed.contains(call) { return true }
+    }
+    return false
+}
+let appSources = ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? ""
+let relaySource = (try? String(contentsOfFile: appSources + "/LocalProxyUDPRelay.swift",
+                                encoding: .utf8)) ?? ""
+check("the relay remembers the client of a target",
+      callsIt(relaySource, "clients.note(client, for: key)"))
+check("the answer goes to every client that asked for the target",
+      callsIt(relaySource, "waiting = clients.clients(for: key)"))
+check("the relay does not remember one client and no more",
+      !callsIt(relaySource, "clientAddress = from"))
+
 server.stop()
 echo.stop()
 

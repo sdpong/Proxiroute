@@ -122,9 +122,30 @@ enum GatewayInstaller {
         # The machine goes back the way it was before the helper comes in.
         # The switch of the filter itself is left alone: it was not ours to
         # begin with.
-        /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
-        /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 || true
-        rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor
+        #
+        # The gateway mode may be on right now, and then the rules of the
+        # gateway are in the filter and the forwarding of the machine is on.
+        # Putting the rules of the machine back at that moment takes the
+        # traffic of the clients out of the redirect - they go straight to the
+        # router of the network, which is the one thing the gateway mode is
+        # there to stop - and the helper that comes up knows nothing about it.
+        # So the rules are only put back when the gateway is off.
+        #
+        # A mark is left either way: the helper watches the rules, and when
+        # they go away the mark says whether we were the ones who did it.
+        if [ -f /var/run/com.sdpong.proxiroute.pf.rules ]; then
+            printf '%s %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" \\
+                "the helper of the gateway mode was installed while the gateway mode was on: its rules were left in place" \\
+                > /var/run/com.sdpong.proxiroute.pf.touched
+            echo "The gateway mode is on: its rules are left in place."
+        else
+            printf '%s %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" \\
+                "the helper of the gateway mode was installed: the rules of the machine were put back" \\
+                > /var/run/com.sdpong.proxiroute.pf.touched
+            /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
+            /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 || true
+            rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor
+        fi
 
         # The daemon of an earlier version is taken out of the system first: it
         # is still running, and it holds the old socket.
@@ -226,6 +247,12 @@ enum GatewayInstaller {
         # The machine goes back the way it was: the rules of /etc/pf.conf are
         # the rules the system itself reads, and the forwarding goes off,
         # because the helper is the one that turned it on.
+        #
+        # A mark is left: the helper watches the rules, and when they go away
+        # the mark says that we were the ones who took them.
+        printf '%s %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" \\
+            "the helper of the gateway mode was taken away: the rules of the machine were put back" \\
+            > /var/run/com.sdpong.proxiroute.pf.touched
         /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
         /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 || true
         rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor

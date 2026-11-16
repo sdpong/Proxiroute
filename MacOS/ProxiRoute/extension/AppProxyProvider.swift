@@ -743,8 +743,14 @@ class AppProxyProvider: NETransparentProxyProvider {
         var isTornDown = false
         // the sockets that ride on this association
         var clients: [ObjectIdentifier: UDPClient] = [:]
-        // which socket asked for which destination, so the answer goes back to it
-        var routes: [HostPort: UDPClient] = [:]
+        // which sockets asked for which destination, so the answers go back to
+        // them.
+        //
+        // The relay cannot say which socket an answer belongs to: the header
+        // of the answer carries the address of the destination and nothing
+        // else. So every socket that asked for that destination is given the
+        // answer, and each of them keeps the one that is its own.
+        var routes = UDPRouteTable<HostPort, ObjectIdentifier>()
         // the destinations that were written about already, so a line is written
         // once per destination and not once per datagram
         var loggedDestinations = Set<String>()
@@ -773,20 +779,28 @@ class AppProxyProvider: NETransparentProxyProvider {
             return Date().timeIntervalSince(lastActivity)
         }
 
-        // The socket that asked for a destination.
+        // The sockets that asked for a destination.
         //
         // The relay answers with the address of the destination, so the answer
-        // goes back to the socket that asked for it. Some servers answer with
-        // the address they resolved the name to instead, and then the port is
-        // what still matches - but only when it leaves no doubt which socket
-        // it is.
+        // goes back to the sockets that asked for it. It used to go back to
+        // one socket only - the one that had asked last - and the socket that
+        // had asked first heard nothing at all: the table kept one socket per
+        // destination, and the second socket that asked for the same
+        // destination took the place of the first one.
+        //
+        // Some servers answer with the address they resolved the name to
+        // instead, and then the port is what still matches - but only when it
+        // leaves no doubt which socket it is.
         //
         // The caller holds the lock: the routes and the clients are read from
         // the thread of the relay and written from the threads of the sockets.
-        func client(forHost host: String, port: UInt16) -> UDPClient? {
-            if let exact = routes[HostPort(host: host, port: port)] { return exact }
+        func sockets(forHost host: String, port: UInt16) -> [UDPClient] {
+            let asked = routes.clients(for: HostPort(host: host, port: port))
+            if !asked.isEmpty {
+                return asked.compactMap { clients[$0] }
+            }
             let samePort = clients.values.filter { $0.currentPort == port }
-            return samePort.count == 1 ? samePort[0] : nil
+            return samePort.count == 1 ? samePort : []
         }
 
         // NWUDPSession keeps its read handler after cancel(), and that handler
@@ -2573,7 +2587,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         let association = client.association
         association?.clients.removeValue(forKey: ObjectIdentifier(client.flow))
         if let association = association {
-            association.routes = association.routes.filter { $0.value !== client }
+            // the socket is taken off every destination it asked for: the
+            // answers that come for them belong to the sockets that are still
+            // there
+            association.routes.remove(ObjectIdentifier(client.flow))
         }
         udpLock.unlock()
 
@@ -2702,16 +2719,16 @@ class AppProxyProvider: NETransparentProxyProvider {
         if let liveId = liveId { liveFlows.note(id: liveId, up: up, down: down) }
     }
 
-    // The socket that asked for this destination.
+    // The sockets that asked for this destination.
     //
-    // The relay answers with the address of the destination, so the answer goes
-    // back to the socket that asked for it. Some servers answer with the
+    // The relay answers with the address of the destination, so the answer
+    // goes back to the sockets that asked for it. Some servers answer with the
     // address they resolved the name to instead, and then the port is what
     // still matches - but only when it leaves no doubt which socket it is.
-    private func udpClient(forHost host: String, port: UInt16, in association: UDPAssociation) -> UDPClient? {
+    private func udpSockets(forHost host: String, port: UInt16, in association: UDPAssociation) -> [UDPClient] {
         udpLock.lock()
         defer { udpLock.unlock() }
-        return association.client(forHost: host, port: port)
+        return association.sockets(forHost: host, port: port)
     }
 
     // The socks5 header of a destination, built once and reused.
@@ -2908,9 +2925,12 @@ class AppProxyProvider: NETransparentProxyProvider {
                 client.currentPort = destPort
                 self.joinUDPGroup(client, host: destHost, port: destPort, association: association)
 
-                // and the answer that comes back goes to this socket
+                // and the answer that comes back goes to this socket, and to
+                // every other socket of this program that asked for the same
+                // destination: the relay cannot tell the answers apart
                 udpLock.lock()
-                association.routes[UDPAssociation.HostPort(host: destHost, port: destPort)] = client
+                association.routes.ask(ObjectIdentifier(client.flow),
+                                       for: UDPAssociation.HostPort(host: destHost, port: destPort))
                 udpLock.unlock()
 
                 let key = UDPAssociation.HostPort(host: destHost, port: destPort)
@@ -2960,8 +2980,12 @@ class AppProxyProvider: NETransparentProxyProvider {
 
             for datagram in datagrams {
                 guard let (payload, destHost, destPort) = self.decapsulateSOCKS5UDPWithEndpoint(datagram: datagram, association: association) else { continue }
-                guard let client = self.udpClient(forHost: destHost, port: destPort, in: association) else { continue }
-                if client.isTornDown { continue }
+                // every socket that asked for this destination is given the
+                // answer: the relay cannot say which socket it belongs to, and
+                // the socket that asked first used to never hear anything
+                let sockets = self.udpSockets(forHost: destHost, port: destPort, in: association)
+                    .filter { !$0.isTornDown }
+                if sockets.isEmpty { continue }
 
                 // A dns answer that came back through the proxy still says which
                 // name belongs to which address.
@@ -2974,14 +2998,17 @@ class AppProxyProvider: NETransparentProxyProvider {
                 // that address. With the name the proxy is asked for the name, and
                 // it resolves it the way it wants to.
                 self.recordDNSAnswer(payload, fromPort: destPort)
-                client.touch()
 
-                let id = ObjectIdentifier(client.flow)
-                var batch = batches[id] ?? (client: client, payloads: [], endpoints: [])
-                batch.payloads.append(payload)
-                batch.endpoints.append(NWHostEndpoint(hostname: destHost, port: String(destPort)))
-                batches[id] = batch
-                self.noteUDPBytes(client, up: 0, down: Int64(payload.count))
+                for client in sockets {
+                    client.touch()
+
+                    let id = ObjectIdentifier(client.flow)
+                    var batch = batches[id] ?? (client: client, payloads: [], endpoints: [])
+                    batch.payloads.append(payload)
+                    batch.endpoints.append(NWHostEndpoint(hostname: destHost, port: String(destPort)))
+                    batches[id] = batch
+                    self.noteUDPBytes(client, up: 0, down: Int64(payload.count))
+                }
             }
 
             for (_, batch) in batches {

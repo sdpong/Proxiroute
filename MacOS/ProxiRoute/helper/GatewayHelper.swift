@@ -67,6 +67,20 @@ final class GatewayHelper {
     // it can be tried without a filter and without a root.
     private var rulesKeeper = RulesKeeper()
 
+    // The watch of the rules of the filter.
+    //
+    // The watch is what says who took the rules of the gateway away: it looks
+    // at the filter from time to time, and it writes down what it sees when
+    // the rules are not in the filter any more.
+    private var pfWatch = PfWatch()
+
+    // The watch of the tool that changes the rules.
+    //
+    // It is the part that names the one who did it: the tool that watches the
+    // system says which programs are run, and the lines about the ones that
+    // change the rules of the filter are kept.
+    private let pfToolWatch = PfToolWatch()
+
     // The version of the helper, which is in every answer.
     static let version = "1"
 
@@ -408,6 +422,10 @@ final class GatewayHelper {
             // helper has to be able to put them there again on its own
             armedRules = rules
             rulesKeeper = RulesKeeper()
+            // the watch of the tool that changes the rules starts here: from
+            // now on the helper can say who took the rules away
+            pfWatch = PfWatch()
+            pfToolWatch.start()
             // the watchdog starts here: from now on the port is watched, and
             // the gateway is taken back if nobody is waiting on it
             startWatchdogLocked()
@@ -449,6 +467,9 @@ final class GatewayHelper {
             // there are no rules to put back now: the gateway is off
             armedRules = nil
             rulesKeeper = RulesKeeper()
+            // and nothing has to be watched any more
+            pfWatch = PfWatch()
+            pfToolWatch.stop()
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = false
             return answer
@@ -660,10 +681,34 @@ final class GatewayHelper {
     // back reads the rules of the filter again - which drops the connections
     // that are open.
     private func keepTheRulesInPlace(address: String, port: Int) {
-        let inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+        // The question is asked of the filter, and it is asked again at once
+        // when the first answer says that the rules are gone.
+        //
+        // A filter that is busy says that too, and the rules are only put
+        // back when the filter says so twice. The two answers are asked in the
+        // same look, so the rules go back in this very look instead of in the
+        // next one - the traffic of the clients goes straight to the router
+        // of the network while they are not there, and every second of that
+        // is a second of a broken network.
+        var inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+        if !inPlace {
+            inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+        }
+
+        // The watch sees every answer, and it writes down what it sees when
+        // the rules of the gateway are not in the filter any more.
+        self.noteTheRulesForTheWatch(inPlace: inPlace)
 
         stateLock.lock()
-        let decision = rulesKeeper.decide(rulesInPlace: inPlace, now: Date())
+        let decision: RulesKeeper.Decision
+        if inPlace {
+            decision = rulesKeeper.decide(rulesInPlace: true, now: Date())
+        } else {
+            // the filter said it twice: the keeper is told twice as well, and
+            // it decides in this very look
+            _ = rulesKeeper.decide(rulesInPlace: false, now: Date())
+            decision = rulesKeeper.decide(rulesInPlace: false, now: Date())
+        }
         stateLock.unlock()
 
         guard decision == .putBack else { return }
@@ -688,6 +733,70 @@ final class GatewayHelper {
             stateLock.unlock()
         case .failure(let failure):
             log("The rules of the gateway could not be put in place again: \(failure.reason)")
+        }
+    }
+
+    // The watch of the rules of the filter.
+    //
+    // When the rules of the gateway are not in the filter any more, this
+    // writes down everything that can be known about that moment: what the
+    // filter says about itself, what is in it now, whether the app itself put
+    // the rules of the machine back, and who ran the tool that changes the
+    // rules.
+    //
+    // This is the answer to a question that has been open since the twelfth
+    // round: who took the rules of the gateway away. Until now the only
+    // thing that was known was that they went away.
+    private func noteTheRulesForTheWatch(inPlace: Bool) {
+        let fingerprint = PfFingerprint(text: GatewayFilter.filterInfo())
+        let now = Date()
+
+        stateLock.lock()
+        let incident = pfWatch.note(fingerprint: fingerprint, rulesInPlace: inPlace, now: now)
+        stateLock.unlock()
+
+        guard let incident = incident else { return }
+
+        var lines: [String] = []
+        lines.append("--- the rules of the gateway are not in the filter any more ---")
+        lines.append("when: \(GatewayHelper.stamp(incident.at))")
+        if let seenAt = incident.seenAt {
+            lines.append("they were in the filter at \(GatewayHelper.stamp(seenAt))")
+        }
+        lines.append("the filter says: \(incident.fingerprint.summary)")
+
+        // what is in the filter now: that is what says whose rules took the
+        // place of ours
+        let snapshot = GatewayFilter.rulesSnapshot()
+        lines.append("what is in the filter now:")
+        if snapshot.isEmpty {
+            lines.append("  (nothing could be read)")
+        } else {
+            for line in snapshot.split(separator: "\n") {
+                lines.append("  " + line)
+            }
+        }
+
+        // whether the app itself did it: the scripts of the app put the rules
+        // of the machine back when the helper is installed or taken away
+        if let mark = PfTouchMark.read(), PfTouchMark.isNear(mark, to: now) {
+            lines.append("the app itself put the rules of the machine back at \(GatewayHelper.stamp(mark.at)): \(mark.reason)")
+        }
+
+        // who ran the tool that changes the rules
+        let toolLines = pfToolWatch.seenLines()
+        if toolLines.isEmpty {
+            lines.append("the watch of the system saw no program that changed the rules")
+        } else {
+            lines.append("the watch of the system saw these:")
+            for line in toolLines.suffix(10) {
+                lines.append("  " + line)
+            }
+        }
+
+        PfIncidentLog.append(lines)
+        for line in lines {
+            log(line)
         }
     }
 
@@ -814,7 +923,24 @@ final class GatewayHelper {
     // The log of the helper is the error output of the daemon, and it is read
     // without the window of the app being open. What is written here is what
     // happened without the app being there to say it.
+    //
+    // Every line has the time on it. The log used to have no time on it, and
+    // a log without a time on it says only that something happened - not when,
+    // and not in which order. The question of what happened to the rules of
+    // the filter could not be answered with such a log: the rules went away at
+    // some point in the afternoon, and nobody could say who took them.
     private func log(_ message: String) {
-        FileHandle.standardError.write(Data("ProxiRoute helper: \(message)\n".utf8))
+        FileHandle.standardError.write(Data("ProxiRoute helper: \(GatewayHelper.stamp(Date())) \(message)\n".utf8))
+    }
+
+    // The time of a moment, in a form that can be read by a person.
+    //
+    // The time of the machine is in the local time of the machine, and it is
+    // the time that the log of the machine is read against.
+    static func stamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: date)
     }
 }

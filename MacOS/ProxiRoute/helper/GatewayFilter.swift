@@ -383,6 +383,28 @@ enum GatewayFilter {
         return text.contains(needle)
     }
 
+    // What the filter says about itself.
+    //
+    // The filter is asked with "pfctl -s info", and it answers with how long
+    // it has been on and with how many rules it holds. Those two numbers are
+    // the fingerprint of the ruleset: when the ruleset is replaced, they are
+    // the ones of the rules that replaced it.
+    static func filterInfo() -> String {
+        guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "info"]) else { return "" }
+        return result.text
+    }
+
+    // What is in the filter right now.
+    //
+    // It is the rules of everybody who is in the filter: the rules of the
+    // machine, the rules of the gateway, and the rules of anybody else who
+    // uses the filter. When the rules of the gateway are gone, this is what
+    // took their place.
+    static func rulesSnapshot() -> String {
+        guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "all"]) else { return "" }
+        return result.text
+    }
+
     // Put the rules of the gateway in place and turn the forwarding on.
     //
     // The file is checked before it is loaded: pfctl reads the file without
