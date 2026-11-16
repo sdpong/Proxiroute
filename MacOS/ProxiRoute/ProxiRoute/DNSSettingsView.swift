@@ -70,6 +70,11 @@ struct DNSSettingsView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        // The label of the picker is hidden: the section has a
+                        // title of its own, and a segmented picker shows its
+                        // label next to the segments - so the word was written
+                        // twice.
+                        .labelsHidden()
                         Text(ipv6.detail)
                             .font(.caption)
                             .foregroundColor(.secondary)
