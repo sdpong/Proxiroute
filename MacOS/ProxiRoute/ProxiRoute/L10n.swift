@@ -316,6 +316,7 @@ enum L10n {
         "DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.": "DNS 代理已关闭（在「设置」标签页里启用 DNS）。主机名规则和 send hostname 无法工作。",
         "Could not switch the DNS proxy off: %@": "无法关闭 DNS 代理：%@",
         "The DNS proxy entry was off in the system. It is being written again, so host names are known again.": "系统里的 DNS 代理条目是关闭的。正在重新写入，主机名因此又能被认出来。",
+        "The DNS proxy was not called by the system. It is being written again, so host names are known again.": "系统没有叫起 DNS 代理。正在重新写入，主机名因此又能被认出来。",
         "Failed to reload preferences: %@": "无法重新载入设置：%@",
         "Loaded %@ rule(s) from local storage": "从本地存储载入了 %@ 条规则",
         "Proxy tunnel started": "代理隧道已启动",

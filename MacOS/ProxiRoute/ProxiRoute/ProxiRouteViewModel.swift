@@ -2181,9 +2181,39 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             guard let self = self, error == nil else { return }
             let manager = NEDNSProxyManager.shared()
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
-            guard !manager.isEnabled || !ours else { return }
+            guard !manager.isEnabled || !ours else {
+                // The entry is there. That is not the same as the provider
+                // running, and the difference is asked about further down.
+                self.checkTheDNSProxyAnswers()
+                return
+            }
             DispatchQueue.main.async {
                 self.addLog("INFO", L10n.t("The DNS proxy entry was off in the system. It is being written again, so host names are known again."))
+                self.applyDNSProxy()
+            }
+        }
+    }
+
+    // Is the dns proxy really answering the dns of this machine?
+    //
+    // After a new version of the extension is put in place, the system has
+    // been seen to keep the entry and never call the provider: the
+    // configuration is there, the provider is installed, and the dns proxy
+    // is silent. The queries of the machine then go past it, the names of the
+    // network are not known, and no window says anything about it.
+    //
+    // The provider is asked, and the question is asked only when it has not
+    // been answered yet: a proxy that answers is asked once, and is left
+    // alone afterwards.
+    private func checkTheDNSProxyAnswers() {
+        guard dnsProxyAnswers != true else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let answering = DNSProxyProbe.isAnswering()
+            DispatchQueue.main.async {
+                guard let self = self, self.dnsProxyAnswers != true else { return }
+                self.dnsProxyAnswers = answering
+                guard !answering else { return }
+                self.addLog("INFO", L10n.t("The DNS proxy was not called by the system. It is being written again, so host names are known again."))
                 self.applyDNSProxy()
             }
         }
@@ -2192,6 +2222,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // when the entry was looked at the last time, and how often
     private var lastDNSCheckAt = Date.distantPast
     private let dnsCheckInterval: TimeInterval = 30
+    // whether the dns proxy answered the last time it was asked
+    private var dnsProxyAnswers = false
 
     // the timer that keeps an eye on the DNS proxy entry
     private var dnsCheckTimer: Timer?

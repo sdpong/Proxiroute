@@ -112,6 +112,18 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // start with a clean map so old browsing domains don't linger on disk
         DNSMapStore.shared.clear()
         ProviderDiagnostics.note("DNS proxy starting")
+        // where the shared container of the app group is, for this process
+        //
+        // The extension runs as root and the app does not, so the two of them
+        // keep their container in two different homes, and a file one of them
+        // writes is not seen by the other. That is why the app asks the dns
+        // proxy whether it is answering, instead of reading a file from it.
+        if let container = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: "group.com.sdpong.ProxiRoute") {
+            ProviderDiagnostics.note("DNS shared container: \(container.path)")
+        } else {
+            ProviderDiagnostics.note("DNS shared container: none")
+        }
         // The configuration of the dns proxy is handed to the provider when it
         // starts.
         //
