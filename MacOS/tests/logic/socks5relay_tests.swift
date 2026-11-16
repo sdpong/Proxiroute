@@ -72,6 +72,11 @@ t("two servers are not the same when they are not",
 // once, the other waits a moment.
 let fastPort: UInt16 = 5354
 let slowPort: UInt16 = 5353
+// The port of the resolver that loses the first question.
+//
+// Every tenth datagram on this road is lost, and the loss is behind the proxy.
+// The question is therefore sent again when the first one is not answered.
+let flakyPort: UInt16 = 5355
 
 // a dns question for a name
 func question(_ id: UInt16, _ name: String) -> Data {
@@ -129,6 +134,18 @@ final class FakeSocks5Server {
     private var relaySocket: Int32 = -1
     private var running = true
     private let lock = NSLock()
+    // How many questions came in for every port.
+    //
+    // It says whether a question was sent again: a resolver that loses the
+    // first question has to be asked a second time.
+    private var questionCount: [UInt16: Int] = [:]
+
+    // How many questions came in for a port.
+    func questionsFor(_ port: UInt16) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return questionCount[port] ?? 0
+    }
 
     func start() -> Bool {
         listener = socket(AF_INET, SOCK_STREAM, 0)
@@ -245,6 +262,14 @@ final class FakeSocks5Server {
                 // address, the address, the port
                 let destinationPort = (UInt16(buffer[8]) << 8) | UInt16(buffer[9])
                 let payload = Data(buffer[10..<received])
+                lock.lock()
+                questionCount[destinationPort, default: 0] += 1
+                let count = questionCount[destinationPort] ?? 0
+                lock.unlock()
+                // The resolver that loses the first question: the question
+                // goes out and the answer does not come back. That is what
+                // happens to every tenth datagram on this road.
+                if destinationPort == flakyPort && count == 1 { return }
                 // The address of the one that asked is copied into a constant.
                 // A variable would be captured by the block below, and the
                 // block runs after the loop has gone on: every answer would
@@ -261,7 +286,8 @@ final class FakeSocks5Server {
                 FakeSocks5Server.answers.async { [weak self] in
                     guard let self, self.isRunning else { return }
                     // a resolver that is not one of ours gets no answer at all
-                    guard destinationPort == fastPort || destinationPort == slowPort else { return }
+                    guard destinationPort == fastPort || destinationPort == slowPort
+                        || destinationPort == flakyPort else { return }
                     if destinationPort == slowPort {
                         // a name that no resolver answers: the answer takes a moment
                         Thread.sleep(forTimeInterval: 1.0)
@@ -466,6 +492,49 @@ if server.start() {
     // was never asked.
     t("a question that was left over by a closed relay does not make the server go away",
       leftover?.serverIsGone == false)
+
+    // MARK: - the question that was lost
+
+    // Every tenth datagram on this road is lost, and the loss is behind the
+    // proxy: the question arrives there and the answer does not come back.
+    // Measured on this machine with a capture of the loopback: 381 questions
+    // went out and 338 answers came back.
+    //
+    // So the question is sent again when the first one is not answered. The
+    // resolver below loses the first question and answers the second.
+    let beforeLost = server.questionsFor(flakyPort)
+    let lostStarted = Date()
+    let lost = relay.exchange(query: question(0x7777, "flaky.example.com"),
+                               destination: "127.0.0.1", port: flakyPort, timeout: 2)
+    let lostElapsed = Date().timeIntervalSince(lostStarted)
+    t("a question that was lost is answered when it is asked again", lost.answer != nil)
+    t("the question that was lost was asked again", server.questionsFor(flakyPort) == beforeLost + 2)
+    // the answer carries the id of the question: the same question was asked
+    // again, and it is the same question
+    if let payload = lost.answer {
+        t("the answer of the second try is the answer of the question",
+          payload.count >= 2 && payload[payload.startIndex] == 0x77 && payload[payload.startIndex + 1] == 0x77)
+    }
+    // The wait is not one moment longer than it was: the budget is cut in
+    // two, and the second half is used for the second try.
+    t("the question that was lost does not wait longer than the budget",
+      lostElapsed < 2.0)
+    print(String(format: "  the question that was lost took %.0f ms", lostElapsed * 1000))
+
+    // A resolver that never answers: the question is asked again and then
+    // given up, and the server is not to blame for it.
+    let beforeNever = server.questionsFor(5398)
+    let neverStarted = Date()
+    let never = relay.exchange(query: question(0x8888, "never.example.com"),
+                                destination: "127.0.0.1", port: 5398, timeout: 1)
+    let neverElapsed = Date().timeIntervalSince(neverStarted)
+    t("a resolver that never answers has no answer", never.answer == nil)
+    t("a resolver that never answers does not make the server go away", !never.serverIsGone)
+    t("the question of a resolver that never answers is asked again",
+      server.questionsFor(5398) == beforeNever + 2)
+    t("a resolver that never answers does not wait longer than the budget",
+      neverElapsed < 1.6)
+    print(String(format: "  the question that was never answered took %.0f ms", neverElapsed * 1000))
 } else {
     t("the server of the test could be started", false)
 }

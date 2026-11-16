@@ -35,14 +35,70 @@ enum InstalledExtension {
     // the bundle id of the extension of this app
     static var bundleIdentifier: String { "com.sdpong.proxiroute.extension" }
 
+    // The folder the extension of this build lives in, inside the app bundle.
+    static var embeddedExtensionURL: URL? {
+        return Bundle.main.url(forResource: "com.sdpong.proxiroute.extension",
+                               withExtension: "systemextension",
+                               subdirectory: "Library/SystemExtensions")
+    }
+
+    // The version of the extension that this build carries.
+    //
+    // It is read out of the extension inside the app bundle, which is the copy
+    // that the app asks the system for.
+    //
+    // This number is what tells the extension of this build apart from an
+    // older one that is still in the system. macOS uses the same number when
+    // it asks whether the extension that is installed may be replaced, and the
+    // app has to use it *before* it asks at all: without it the app takes the
+    // extension that is in the system for the one it carries, never asks for
+    // its own, and a build that brings new code keeps running the code of the
+    // build before it. That is not a theory - it is what happened on the
+    // machine: the extension of version 20 was in use while the app carried
+    // version 21, and nothing said so.
+    //
+    // It is nil when the version cannot be read - a bundle that is broken, or
+    // a program that is not the app.
+    static func bundledExtensionVersion(at url: URL? = embeddedExtensionURL) -> String? {
+        guard let url = url else { return nil }
+        let infoURL = url.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: infoURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let map = plist as? [String: Any],
+              let version = map["CFBundleVersion"] as? String,
+              !version.isEmpty
+        else { return nil }
+        return version
+    }
+
+    // Whether the version of the record in the system is the version of the
+    // extension of this build.
+    //
+    // When one of the two is not known the answer is yes: the rule before
+    // this one was "the record that is in use is this build's", and asking for
+    // the extension again on every start of the app is what made the records
+    // pile up. A version that cannot be read is not a reason to ask again -
+    // it is only a reason to stop looking.
+    static func versionsMatch(installed: String?, thisBuild: String?) -> Bool {
+        guard let thisBuild = thisBuild, !thisBuild.isEmpty else { return true }
+        guard let installed = installed, !installed.isEmpty else { return true }
+        return installed == thisBuild
+    }
+
     // What the system has for this bundle id.
     struct Information {
         // the extension of this build is in the system and it is in use
         var isCurrent: Bool = false
-        // an older record of the same bundle id is on its way out
+        // a record of the same bundle id is in the system that is not the
+        // extension of this build: either it is on its way out, or it is an
+        // older version that is still in use
         var hasStaleRecord: Bool = false
         // how many records of this bundle id the system has
         var recordCount: Int = 0
+        // the version of the record that the machine is running
+        var installedVersion: String? = nil
+        // the version of the extension that this build carries
+        var thisBuildVersion: String? = nil
 
         // Whether the app has to ask the system for the extension.
         //
@@ -119,17 +175,44 @@ enum InstalledExtension {
     // The properties of macOS are read-only, so they cannot be made up in a
     // test. The answer is turned into the answer of the app here, and this
     // part - the judgement about a record - is what is checked.
-    static func information(from properties: [OSSystemExtensionProperties]) -> Information {
+    static func information(from properties: [OSSystemExtensionProperties],
+                             thisBuildVersion: String? = bundledExtensionVersion()) -> Information {
         var information = Information()
         information.recordCount = properties.count
+        information.thisBuildVersion = thisBuildVersion
         for property in properties {
             guard property.bundleIdentifier == bundleIdentifier else { continue }
             if isInUse(property) {
-                information.isCurrent = true
+                // the version of the record that the machine is running
+                information.installedVersion = property.bundleVersion
+                information.isCurrent = versionsMatch(installed: property.bundleVersion,
+                                                     thisBuild: thisBuildVersion)
+                if !information.isCurrent {
+                    // The record that is in use is an older version of this
+                    // build. It is not the extension of this build, so the app
+                    // has to ask the system for the one it carries - otherwise
+                    // the new build keeps running the code of the old one.
+                    information.hasStaleRecord = true
+                }
             } else {
                 information.hasStaleRecord = true
-            }        }
+            }
+        }
         return information
+    }
+
+    // The judgement about a record of macOS: is it the extension of this build?
+    //
+    // A record that is in use is the one of this build only when it carries
+    // the same version as the extension of this build carries. The version is
+    // what macOS itself uses to tell two copies of one bundle id apart, and it
+    // is the only thing that tells an old copy from the new one.
+    static func isCurrent(enabled: Bool, awaitingApproval: Bool, uninstalling: Bool,
+                          installedVersion: String?, thisBuildVersion: String?) -> Bool {
+        guard isInUse(enabled: enabled, awaitingApproval: awaitingApproval, uninstalling: uninstalling) else {
+            return false
+        }
+        return versionsMatch(installed: installedVersion, thisBuild: thisBuildVersion)
     }
 
     // The judgement about a record of macOS.

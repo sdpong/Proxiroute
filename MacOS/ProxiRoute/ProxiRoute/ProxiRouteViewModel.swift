@@ -1750,6 +1750,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.applyDNSProxy()
                 return
             }
+            // The extension that is in the system is not the one of this build,
+            // or there is none. Which one it is, is worth saying out loud: the
+            // reason a new build takes the place of an old one is the thing
+            // that was missing for a long time - the app looked at the system,
+            // saw a record that was in use, and took it for its own.
+            if let installed = information.installedVersion,
+               let build = information.thisBuildVersion,
+               installed != build {
+                self.addLog("INFO", L10n.f("The system extension that is in use is version %@ and this build carries version %@. macOS is asked for the one of this build.",
+                                           installed, build))
+            }
             self.submitExtensionActivationRequest()
         }
     }

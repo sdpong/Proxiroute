@@ -108,6 +108,98 @@ check("without a cleanup an extension that is not there is asked for",
 check("without a cleanup a record on its way out does not make the app ask",
       !InstalledExtension.needsActivationRequest(isCurrent: true, hasStaleRecord: true, didCleanUp: false))
 
+// The version of the extension of this build.
+//
+// The defect this covers: the app looked at the system, saw a record of the
+// bundle id that was in use, and took it for the extension of this build. It
+// never asked macOS for its own extension, so a build that brought new code
+// kept running the code of the build before it - and the new build was
+// measured with the old code in it.
+//
+// The version is what tells the two apart: macOS uses the same number when
+// it asks whether the extension that is installed may be replaced.
+check("a record in use of another version is not the extension of this build",
+      !InstalledExtension.isCurrent(enabled: true, awaitingApproval: false, uninstalling: false,
+                                    installedVersion: "20", thisBuildVersion: "21"))
+check("a record in use of the same version is the extension of this build",
+      InstalledExtension.isCurrent(enabled: true, awaitingApproval: false, uninstalling: false,
+                                   installedVersion: "21", thisBuildVersion: "21"))
+check("a record on its way out is never the extension of this build",
+      !InstalledExtension.isCurrent(enabled: false, awaitingApproval: false, uninstalling: true,
+                                    installedVersion: "21", thisBuildVersion: "21"))
+check("a record that waits for the approval is not the extension of this build",
+      !InstalledExtension.isCurrent(enabled: true, awaitingApproval: true, uninstalling: false,
+                                    installedVersion: "21", thisBuildVersion: "21"))
+
+// A version that cannot be read is not a reason to ask again.
+//
+// Asking for the extension on every start of the app is what made the records
+// pile up. A version that cannot be read is only a reason to stop looking.
+check("a version of this build that cannot be read keeps the old rule",
+      InstalledExtension.isCurrent(enabled: true, awaitingApproval: false, uninstalling: false,
+                                   installedVersion: "20", thisBuildVersion: nil))
+check("a version in the system that cannot be read keeps the old rule",
+      InstalledExtension.isCurrent(enabled: true, awaitingApproval: false, uninstalling: false,
+                                   installedVersion: nil, thisBuildVersion: "21"))
+
+// The comparison of the two versions.
+check("the same version matches",
+      InstalledExtension.versionsMatch(installed: "21", thisBuild: "21"))
+check("another version does not match",
+      !InstalledExtension.versionsMatch(installed: "20", thisBuild: "21"))
+check("an empty version in the system is not a version",
+      InstalledExtension.versionsMatch(installed: "", thisBuild: "21"))
+check("an empty version of this build is not a version",
+      InstalledExtension.versionsMatch(installed: "20", thisBuild: ""))
+check("a version of this build that is not known matches",
+      InstalledExtension.versionsMatch(installed: "20", thisBuild: nil))
+check("a version in the system that is not known matches",
+      InstalledExtension.versionsMatch(installed: nil, thisBuild: "21"))
+
+// The app asks for the extension when the one in the system is another
+// version - and that is the whole point of the comparison.
+check("the app asks for the extension when the one in the system is another version",
+      InstalledExtension.needsActivationRequest(isCurrent: false, hasStaleRecord: true, didCleanUp: false))
+check("the app does not ask for the extension when the one in the system is this build's",
+      !InstalledExtension.needsActivationRequest(isCurrent: true, hasStaleRecord: true, didCleanUp: false))
+
+// The version is read out of the extension inside the app bundle.
+let fakeBundle = FileManager.default.temporaryDirectory
+    .appendingPathComponent("pr-installedext-\(UUID().uuidString)")
+let fakeContents = fakeBundle.appendingPathComponent("Contents")
+try? FileManager.default.createDirectory(at: fakeContents, withIntermediateDirectories: true)
+if let data = try? PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": "21"],
+                                                  format: .xml, options: 0) {
+    try? data.write(to: fakeContents.appendingPathComponent("Info.plist"))
+}
+check("the version of the extension is read out of the bundle",
+      InstalledExtension.bundledExtensionVersion(at: fakeBundle) == "21")
+check("a bundle that is not there reads as no version",
+      InstalledExtension.bundledExtensionVersion(at: fakeBundle.appendingPathComponent("nowhere")) == nil)
+try? FileManager.default.removeItem(at: fakeBundle)
+
+// The wiring: the answer of the app is built out of the version.
+//
+// A judgement that is never asked for is not a judgement. These lines are
+// here so that the version cannot quietly go out of the code again: the
+// comparison has to be the one that builds the answer, and the version has
+// to be the one of the extension inside the app bundle.
+func callsIt(_ source: String, _ call: String) -> Bool {
+    for line in source.split(separator: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("//") { continue }
+        if trimmed.contains(call) { return true }
+    }
+    return false
+}
+let appSources = ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? ""
+let installedExtensionSource = (try? String(contentsOfFile: appSources + "/InstalledExtension.swift",
+                                             encoding: .utf8)) ?? ""
+check("the answer of the app is built out of the version of the record",
+      callsIt(installedExtensionSource, "versionsMatch(installed: property.bundleVersion"))
+check("the version that is compared is the one of the extension in the app bundle",
+      callsIt(installedExtensionSource, "thisBuildVersion: String? = bundledExtensionVersion()"))
+
 if fails == 0 {
     print("installed extension tests: ALL PASS")
 } else {

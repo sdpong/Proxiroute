@@ -63,6 +63,12 @@ final class Socks5UDPRelay {
     // but a question that cannot get a socket gets no answer at all, and a
     // name with no answer is a name the browser says does not exist.
     private static let maxSockets = 16
+    // The smallest half of the wait that is worth asking the question again.
+    //
+    // A question that is asked again needs a moment of its own: the answer
+    // comes back in about a fifth of a second, and a wait that is shorter
+    // than that would only produce a second question that is lost as well.
+    private static let minimumRetrySlice: TimeInterval = 0.15
     // how many sockets are in use at this moment
     private var busySockets = 0
     // Which relay the sockets belong to.
@@ -291,47 +297,78 @@ final class Socks5UDPRelay {
 
         var packet = header
         packet.append(query)
-        let sent = packet.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return 0 }
-            return send(fd, base, packet.count, 0)
-        }
-        guard sent == packet.count else {
-            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out")
-            // the datagram did not leave: the relay is broken, and the server
-            // behind it is very likely not there
-            return (nil, true)
-        }
-        ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out",
-                                 atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
 
-        let deadline = Socks5UDPRelay.deadline(in: timeout)
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            guard Socks5UDPRelay.waitForRead(fd, deadline: deadline) else {
-                ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time",
-                                         atMostEvery: 30, key: "none:\(endpoint.label):\(destination)")
-                // The question got out and the server had no answer for it, so
-                // the server is there. A relay whose control connection is
-                // gone is closed, though, so that the next question opens a
-                // new one.
-                if !controlIsAlive() { close() }
+        // The question is sent, waited for, and sent again when there is no
+        // answer.
+        //
+        // Every tenth datagram on this road is lost. Measured on this machine
+        // with a capture of the loopback: 381 questions went out and 338
+        // answers came back - 11.3% were lost, and the loss is behind the
+        // proxy: the question arrives there and the answer does not come back.
+        // The loss has nothing to do with the resolver: over a hundred
+        // questions every one of the four lost about the same.
+        //
+        // So the question is sent a second time when the first one is not
+        // answered. The budget is cut in two and the second half is used for
+        // the second try, so the wait is not one moment longer than it was -
+        // and a question that comes back the second time comes back 98.7% of
+        // the time instead of 88.7%.
+        //
+        // The same datagram is sent again, with the same id. An answer that
+        // comes late - after the first half of the budget is over - is still
+        // the answer to this question, and it is read out of the socket that
+        // is already open.
+        let slice = timeout / 2
+        var left = timeout
+        while true {
+            let sent = packet.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return send(fd, base, packet.count, 0)
+            }
+            guard sent == packet.count else {
+                ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out")
+                // the datagram did not leave: the relay is broken, and the server
+                // behind it is very likely not there
+                return (nil, true)
+            }
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out",
+                                     atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
+
+            let deadline = Socks5UDPRelay.deadline(in: min(slice, left))
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            var waiting = true
+            while waiting && ProcessInfo.processInfo.systemUptime < deadline {
+                if !Socks5UDPRelay.waitForRead(fd, deadline: deadline) { break }
+                let received = recv(fd, &buffer, buffer.count, 0)
+                if received > 0 {
+                    let data = Data(buffer[0..<received])
+                    guard let payload = Socks5UDPRelay.stripUDPHeader(data) else { continue }
+                    // a datagram of another question is not ours
+                    if payload.count >= 2 && query.count >= 2,
+                       payload[0] != query[0] || payload[1] != query[1] {
+                        continue
+                    }
+                    return (payload, false)
+                }
+                if received == 0 { return (nil, false) }
+                if errno == EINTR { continue }
                 return (nil, false)
             }
-            let received = recv(fd, &buffer, buffer.count, 0)
-            if received > 0 {
-                let data = Data(buffer[0..<received])
-                guard let payload = Socks5UDPRelay.stripUDPHeader(data) else { continue }
-                // a datagram of another question is not ours
-                if payload.count >= 2 && query.count >= 2,
-                   payload[0] != query[0] || payload[1] != query[1] {
-                    continue
-                }
-                return (payload, false)
-            }
-            if received == 0 { return (nil, false) }
-            if errno == EINTR { continue }
-            return (nil, false)
+
+            left -= slice
+            // there is not enough time left for a question that is worth
+            // asking again
+            guard left > 0.01, slice >= Socks5UDPRelay.minimumRetrySlice else { break }
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again",
+                                     atMostEvery: 30, key: "again:\(endpoint.label):\(destination)")
         }
+
+        ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time",
+                                 atMostEvery: 30, key: "none:\(endpoint.label):\(destination)")
+        // The question got out and the server had no answer for it, so
+        // the server is there. A relay whose control connection is
+        // gone is closed, though, so that the next question opens a
+        // new one.
         if !controlIsAlive() { close() }
         return (nil, false)
     }
