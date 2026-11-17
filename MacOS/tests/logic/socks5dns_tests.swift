@@ -1,0 +1,454 @@
+// The dns question that goes over tcp.
+//
+// The udp road of a proxy loses packets: the same question over the same
+// relay came back with no answer ten to forty percent of the time, while the
+// same question over tcp came back every time. The question is therefore
+// asked over udp first - that road answers in fifty milliseconds - and over
+// tcp when the udp one says nothing.
+//
+// The test needs no network and no proxy: the server of the test speaks both
+// roads of socks5, and it can be told to stay silent on either of them.
+//
+// Compiled as main.swift by run.sh.
+import Foundation
+import Darwin
+
+var fails = 0
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+
+// a dns question for a name
+func question(_ id: UInt16, _ name: String = "www.example.com") -> Data {
+    var bytes: [UInt8] = [UInt8(id >> 8), UInt8(id & 0xFF), 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    for label in name.split(separator: ".") {
+        bytes.append(UInt8(label.count))
+        bytes.append(contentsOf: Array(label.utf8))
+    }
+    bytes.append(0)
+    bytes += [0x00, 0x01, 0x00, 0x01]
+    return Data(bytes)
+}
+
+// the answer of a resolver: the question again, with one address behind it
+func dnsAnswer(for query: Data, wrongId: Bool = false) -> Data {
+    var out = Data(query)
+    out[2] = 0x81                       // the flags of an answer
+    out[3] = 0x80
+    out[6] = 0x00                       // one answer
+    out[7] = 0x01
+    out.append(contentsOf: [0xC0, 0x0C])              // the name of the question
+    out.append(contentsOf: [0x00, 0x01])              // A
+    out.append(contentsOf: [0x00, 0x01])              // IN
+    out.append(contentsOf: [0x00, 0x00, 0x00, 0x3C])  // sixty seconds
+    out.append(contentsOf: [0x00, 0x04])              // four bytes of address
+    out.append(contentsOf: [127, 0, 0, 1])
+    if wrongId { out[0] = out[0] &+ 1 }
+    return out
+}
+
+// reads exactly that many bytes, or nothing
+func readExactly(_ fd: Int32, _ buffer: inout [UInt8], _ count: Int) -> Bool {
+    var got = 0
+    while got < count {
+        let received = buffer.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return Darwin.read(fd, base.advanced(by: got), count - got)
+        }
+        if received > 0 { got += received; continue }
+        if received < 0 && errno == EINTR { continue }
+        return false
+    }
+    return true
+}
+
+// writes everything, or nothing
+func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+    var sent = 0
+    while sent < bytes.count {
+        let written = bytes.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return Darwin.send(fd, base.advanced(by: sent), bytes.count - sent, 0)
+        }
+        if written > 0 { sent += written; continue }
+        if written < 0 && errno == EINTR { continue }
+        return false
+    }
+    return true
+}
+
+// A socks5 server of the test.
+//
+// It speaks both roads: the request for a udp relay, and the request for a
+// tunnel of its own. It can be told to stay silent on the udp road, to
+// refuse the tunnel, to answer with the id of another question, and to want
+// a name and a password.
+final class FakeSocks5TCPServer {
+    private let lock = NSLock()
+    private var running = false
+    private var listener: Int32 = -1
+    private var relaySocket: Int32 = -1
+    private var port: UInt16 = 0
+    private var udpPort: UInt16 = 0
+
+    // what the server is told to do
+    private let refuseTunnel: Bool
+    private let wrongId: Bool
+    private let needsAuth: Bool
+    // whether the udp road answers at all
+    private var answersUDP = false
+
+    // what the server has seen
+    private var tunnels = 0
+    private var associates = 0
+    private var authSeen = false
+    private var askedOverTCP: [String] = []
+
+    init(refuseTunnel: Bool = false, wrongId: Bool = false, needsAuth: Bool = false) {
+        self.refuseTunnel = refuseTunnel
+        self.wrongId = wrongId
+        self.needsAuth = needsAuth
+    }
+
+    // the port the server listens on
+    var listenPort: UInt16 { port }
+
+    // the times a tunnel was asked for
+    var tunnelCount: Int { lock.lock(); defer { lock.unlock() }; return tunnels }
+    // the times a udp relay was asked for
+    var associateCount: Int { lock.lock(); defer { lock.unlock() }; return associates }
+    // whether the server was given a name and a password
+    var sawAuth: Bool { lock.lock(); defer { lock.unlock() }; return authSeen }
+    // the places the tunnels were opened to
+    var tunnelDestinations: [String] { lock.lock(); defer { lock.unlock() }; return askedOverTCP }
+
+    // whether the udp road answers
+    func setAnswersUDP(_ value: Bool) {
+        lock.lock()
+        answersUDP = value
+        lock.unlock()
+    }
+
+    func start() -> Bool {
+        listener = socket(AF_INET, SOCK_STREAM, 0)
+        guard listener >= 0 else { return false }
+        var yes: Int32 = 1
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listener, 16) == 0 else {
+            Darwin.close(listener); listener = -1
+            return false
+        }
+        var taken = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &taken) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(listener, $0, &length) }
+        }
+        port = UInt16(bigEndian: taken.sin_port)
+
+        // the socket that carries the questions of the udp road
+        relaySocket = socket(AF_INET, SOCK_DGRAM, 0)
+        guard relaySocket >= 0 else { Darwin.close(listener); listener = -1; return false }
+        var relayAddress = sockaddr_in()
+        relayAddress.sin_family = sa_family_t(AF_INET)
+        relayAddress.sin_port = 0
+        relayAddress.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let relayBound = withUnsafePointer(to: &relayAddress) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(relaySocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard relayBound == 0 else {
+            Darwin.close(listener); Darwin.close(relaySocket)
+            listener = -1; relaySocket = -1
+            return false
+        }
+        var relayTaken = sockaddr_in()
+        var relayLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &relayTaken) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(relaySocket, $0, &relayLength) }
+        }
+        udpPort = UInt16(bigEndian: relayTaken.sin_port)
+
+        lock.lock()
+        running = true
+        lock.unlock()
+        Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+        Thread.detachNewThread { [weak self] in self?.datagramLoop() }
+        return true
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        lock.unlock()
+        if listener >= 0 { Darwin.close(listener); listener = -1 }
+        if relaySocket >= 0 { Darwin.close(relaySocket); relaySocket = -1 }
+    }
+
+    private var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running
+    }
+
+    // the connections that come in, each one on a thread of its own
+    private func acceptLoop() {
+        while isRunning {
+            autoreleasepool {
+                guard listener >= 0 else { return }
+                let client = accept(listener, nil, nil)
+                guard client >= 0 else { return }
+                Thread.detachNewThread { [weak self] in self?.handle(client) }
+            }
+        }
+    }
+
+    private func handle(_ client: Int32) {
+        // the greeting
+        var greeting = [UInt8](repeating: 0, count: 2)
+        guard readExactly(client, &greeting, 2) else { Darwin.close(client); return }
+        let methods = Int(greeting[1])
+        var offered = [UInt8](repeating: 0, count: methods)
+        guard readExactly(client, &offered, methods) else { Darwin.close(client); return }
+        var chosen: [UInt8] = [0x05, needsAuth ? 0x02 : 0x00]
+        _ = writeAll(client, chosen)
+
+        if needsAuth {
+            // the name and the password (RFC 1929)
+            var head = [UInt8](repeating: 0, count: 2)
+            guard readExactly(client, &head, 2) else { Darwin.close(client); return }
+            var name = [UInt8](repeating: 0, count: Int(head[1]))
+            guard readExactly(client, &name, name.count) else { Darwin.close(client); return }
+            var lengthOfPassword = [UInt8](repeating: 0, count: 1)
+            guard readExactly(client, &lengthOfPassword, 1) else { Darwin.close(client); return }
+            var password = [UInt8](repeating: 0, count: Int(lengthOfPassword[0]))
+            guard readExactly(client, &password, password.count) else { Darwin.close(client); return }
+            lock.lock(); authSeen = true; lock.unlock()
+            var accepted: [UInt8] = [0x01, 0x00]
+            _ = writeAll(client, accepted)
+        }
+
+        // the request
+        var head = [UInt8](repeating: 0, count: 4)
+        guard readExactly(client, &head, 4) else { Darwin.close(client); return }
+        let command = head[1]
+        let kind = head[3]
+        var destination = ""
+        switch kind {
+        case 0x01:
+            var address = [UInt8](repeating: 0, count: 4)
+            guard readExactly(client, &address, 4) else { Darwin.close(client); return }
+            destination = "\(address[0]).\(address[1]).\(address[2]).\(address[3])"
+        case 0x03:
+            var length = [UInt8](repeating: 0, count: 1)
+            guard readExactly(client, &length, 1) else { Darwin.close(client); return }
+            var name = [UInt8](repeating: 0, count: Int(length[0]))
+            guard readExactly(client, &name, name.count) else { Darwin.close(client); return }
+            destination = String(decoding: name, as: UTF8.self)
+        default:
+            Darwin.close(client); return
+        }
+        var portBytes = [UInt8](repeating: 0, count: 2)
+        guard readExactly(client, &portBytes, 2) else { Darwin.close(client); return }
+
+        if command == 0x03 {
+            // the request for a udp relay: the address the relay listens on
+            lock.lock(); associates += 1; lock.unlock()
+            let reply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                                  UInt8(udpPort >> 8), UInt8(udpPort & 0xFF)]
+            _ = writeAll(client, reply)
+            // the connection stays open: the relay keeps it
+            var scratch = [UInt8](repeating: 0, count: 64)
+            _ = Darwin.read(client, &scratch, scratch.count)
+            Darwin.close(client)
+            return
+        }
+
+        // the request for a tunnel
+        lock.lock(); tunnels += 1; askedOverTCP.append(destination); lock.unlock()
+        if refuseTunnel {
+            let reply: [UInt8] = [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+            _ = writeAll(client, reply)
+            Darwin.close(client)
+            return
+        }
+        let reply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        _ = writeAll(client, reply)
+
+        // the question, with its two byte length in front
+        var lengthBytes = [UInt8](repeating: 0, count: 2)
+        guard readExactly(client, &lengthBytes, 2) else { Darwin.close(client); return }
+        let length = (Int(lengthBytes[0]) << 8) | Int(lengthBytes[1])
+        guard length > 0 else { Darwin.close(client); return }
+        var query = [UInt8](repeating: 0, count: length)
+        guard readExactly(client, &query, length) else { Darwin.close(client); return }
+
+        let out = dnsAnswer(for: Data(query), wrongId: wrongId)
+        var framed: [UInt8] = [UInt8((out.count >> 8) & 0xFF), UInt8(out.count & 0xFF)]
+        framed.append(contentsOf: out)
+        _ = writeAll(client, framed)
+        Darwin.close(client)
+    }
+
+    // the questions of the udp road
+    private func datagramLoop() {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while isRunning {
+            autoreleasepool {
+                var from = sockaddr_storage()
+                var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let received = withUnsafeMutablePointer(to: &from) { pointer -> Int in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(relaySocket, &buffer, buffer.count, 0, $0, &length)
+                    }
+                }
+                guard received > 10 else { return }
+                lock.lock()
+                let silent = !answersUDP
+                lock.unlock()
+                // the question is swallowed: this is the road that loses
+                // packets, and the test wants it to stay quiet
+                if !silent {
+                    // the header of a socks5 datagram is ten bytes
+                    let payload = Data(buffer[10..<received])
+                    let source = from
+                    let sourceLength = length
+                    var out = [UInt8]([0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                                       UInt8(buffer[8]), UInt8(buffer[9])])
+                    out.append(contentsOf: dnsAnswer(for: payload))
+                    var target = source
+                    withUnsafePointer(to: &target) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            _ = sendto(relaySocket, out, out.count, 0, $0, sourceLength)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - the question over tcp
+
+let server = FakeSocks5TCPServer()
+if server.start() {
+    let client = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                port: server.listenPort,
+                                                                username: "",
+                                                                password: ""))
+    let asked = question(0x4711)
+    let answer = client.ask(query: asked, destination: "8.8.8.8", port: 53, timeout: 2)
+    t("a question over tcp is answered", answer != nil)
+    t("the answer is about the question that was asked",
+      answer.map { $0.count > 2 && $0[0] == asked[0] && $0[1] == asked[1] } ?? false)
+    t("the tunnel was opened once", server.tunnelCount == 1)
+    t("the tunnel was opened to the resolver that was asked",
+      server.tunnelDestinations == ["8.8.8.8"])
+
+    // a server that refuses the tunnel
+    let refusing = FakeSocks5TCPServer(refuseTunnel: true)
+    if refusing.start() {
+        let refused = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                       port: refusing.listenPort,
+                                                                       username: "",
+                                                                       password: ""))
+        t("a server that refuses the tunnel gives no answer",
+          refused.ask(query: asked, destination: "8.8.8.8", port: 53, timeout: 2) == nil)
+        refusing.stop()
+    } else {
+        t("the server that refuses the tunnel starts", false)
+    }
+
+    // an answer that is about another question is not taken
+    let confused = FakeSocks5TCPServer(wrongId: true)
+    if confused.start() {
+        let wrong = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                   port: confused.listenPort,
+                                                                   username: "",
+                                                                   password: ""))
+        t("an answer about another question is not taken",
+          wrong.ask(query: asked, destination: "8.8.8.8", port: 53, timeout: 2) == nil)
+        confused.stop()
+    } else {
+        t("the server that answers about another question starts", false)
+    }
+
+    // a server that wants a name and a password
+    let guarded = FakeSocks5TCPServer(needsAuth: true)
+    if guarded.start() {
+        let withName = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                      port: guarded.listenPort,
+                                                                      username: "user",
+                                                                      password: "secret"))
+        t("a server that wants a name and a password gets them",
+          withName.ask(query: asked, destination: "8.8.8.8", port: 53, timeout: 2) != nil)
+        t("the server was given the name and the password", guarded.sawAuth)
+        guarded.stop()
+    } else {
+        t("the server that wants a name and a password starts", false)
+    }
+
+    server.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// MARK: - the name that the udp road does not answer
+
+// This is the whole point of the tcp road.
+//
+// The udp road of a proxy loses packets. A name whose questions are all lost
+// gets no answer, and it is answered by the resolver of this machine instead
+// - the leak the remote mode is there to prevent.
+//
+// So the name is asked again over tcp when the udp road says nothing.
+let relay = FakeSocks5TCPServer()
+if relay.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(relay.listenPort),
+                                "username": "",
+                                "password": ""]])
+
+    // the udp road says nothing
+    relay.setAnswersUDP(false)
+    let started = ProcessInfo.processInfo.systemUptime
+    let remote = RemoteDNS.answer(query: question(0x4712), name: "www.example.com", policy: policy)
+    let took = ProcessInfo.processInfo.systemUptime - started
+    t("a name that the udp road does not answer is answered over tcp", remote != nil)
+    t("the answer is about the question that was asked",
+      remote.map { $0.count > 2 && $0[0] == 0x47 && $0[1] == 0x12 } ?? false)
+    t("a tunnel was opened for it", relay.tunnelCount == 1)
+    t("the name was answered before the udp road gave up", took < 1.0)
+    print(String(format: "  the name was answered in %.2f s", took))
+
+    // the udp road answers: the tcp road is not needed
+    let tunnelsBefore = relay.tunnelCount
+    relay.setAnswersUDP(true)
+    let secondStarted = ProcessInfo.processInfo.systemUptime
+    let second = RemoteDNS.answer(query: question(0x4713), name: "www.example.org", policy: policy)
+    let secondTook = ProcessInfo.processInfo.systemUptime - secondStarted
+    t("a name that the udp road answers is answered", second != nil)
+    t("no tunnel was opened for it", relay.tunnelCount == tunnelsBefore)
+    t("it was answered at once", secondTook < 0.5)
+    print(String(format: "  the name was answered in %.2f s", secondTook))
+
+    relay.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+if fails > 0 {
+    print("socks5 dns tests: \(fails) FAILED")
+    exit(1)
+} else {
+    print("socks5 dns tests: ALL PASS")
+}

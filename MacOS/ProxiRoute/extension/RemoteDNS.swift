@@ -51,6 +51,22 @@ enum RemoteDNS {
     private static let openWait: TimeInterval = 0.8
     // how long the answer of a resolver is waited for
     private static let answerWait: TimeInterval = 1.2
+    // how long the udp road is given before the same question is asked again
+    // over tcp
+    //
+    // The udp road of a proxy loses packets: measured on this machine, ten to
+    // forty percent of the questions that went out came back with no answer
+    // at all, while the same question over tcp came back every time.
+    //
+    // The udp road is still the fast one - it answers in fifty milliseconds
+    // most of the time, the tcp road needs five hundred - so it is the road
+    // that is asked first. The tcp one is there for the questions that the
+    // udp road does not answer: a name that gets no answer is answered by the
+    // resolver of this machine, which is the leak the remote mode is there to
+    // prevent.
+    private static let hedgeAfter: TimeInterval = 0.5
+    // how long the question over tcp is waited for
+    private static let hedgeWait: TimeInterval = 0.8
     // how often the same thing is said in the log
     private static let sayInterval: TimeInterval = 30
 
@@ -139,6 +155,10 @@ enum RemoteDNS {
         let (known, unknown) = order(endpoints)
         let box = AnswerBox()
         let deadline = Date().addingTimeInterval(RemoteDNS.openWait + RemoteDNS.answerWait + 0.5)
+        // the moment the same question is asked again over tcp
+        let hedgeAt = Date().addingTimeInterval(RemoteDNS.hedgeAfter)
+        // whether the question has been asked over tcp already
+        var hedged = false
 
         // The servers that are known to be there are asked first, and only
         // they: a name that was answered a moment ago is answered again by
@@ -198,6 +218,19 @@ enum RemoteDNS {
             // not wait for ever
             while group.wait(timeout: .now() + 0.05) == .timedOut, Date() < deadline {
                 if box.value != nil { break }
+                // The udp road is quiet, and it has been quiet for a while.
+                // The same question is asked again, over tcp this time: the
+                // udp road of the proxy loses packets, and the tcp road does
+                // not.
+                if !hedged, Date() >= hedgeAt {
+                    hedged = true
+                    RemoteDNS.askOverTCP(query: query,
+                                         name: name,
+                                         resolvers: resolvers,
+                                         endpoints: endpoints,
+                                         box: box,
+                                         deadline: deadline)
+                }
             }
             if box.value != nil { break }
             // The servers that could not be reached at all are left alone for
@@ -214,7 +247,22 @@ enum RemoteDNS {
             // there is no time left for another round
             if Date() >= deadline { break }
         }
-        guard let answer = box.value else { return nil }
+        guard let answer = box.value else {
+            // Nothing came back on the udp road at all.
+            //
+            // The question is asked once more over tcp before the name is
+            // given up. A name that gets no answer is answered by the
+            // resolver of this machine, and that is the leak the remote mode
+            // is there to prevent - so the name is not given up while there
+            // is a road left that works.
+            RemoteDNS.askOverTCP(query: query,
+                                 name: name,
+                                 resolvers: resolvers,
+                                 endpoints: endpoints,
+                                 box: box,
+                                 deadline: deadline)
+            return box.value
+        }
         if let server = box.server {
             lock.lock()
             preferred = server
@@ -313,6 +361,52 @@ enum RemoteDNS {
                               destination: resolver.host,
                               port: resolver.port,
                               timeout: min(RemoteDNS.answerWait, left))
+    }
+
+    // Asks the same question again, over tcp.
+    //
+    // The question goes through the server that answered last, and every
+    // resolver is asked at the same time: the answer that comes first is the
+    // answer. A question over tcp is a tunnel of its own, and it is closed
+    // again as soon as the answer is there.
+    //
+    // The answer goes into the same box as the answers of the udp road, so
+    // that the road which answers first is the one that wins - whichever of
+    // the two it is.
+    private static func askOverTCP(query: Data,
+                                   name: String,
+                                   resolvers: [(host: String, port: UInt16)],
+                                   endpoints: [Socks5RelayEndpoint],
+                                   box: AnswerBox,
+                                   deadline: Date) {
+        let left = deadline.timeIntervalSinceNow
+        // there has to be time for a tunnel to be opened and for an answer to
+        // come back
+        guard left > 0.2, !resolvers.isEmpty else { return }
+        let (known, unknown) = order(endpoints)
+        guard let server = (known + unknown).first(where: { !RemoteDNS.isPaused($0) }) else { return }
+        ProviderDiagnostics.note("DNS remote: asking \(name) over tcp through \(server.label)",
+                                 atMostEvery: RemoteDNS.sayInterval, key: "asktcp:\(name)")
+        let client = Socks5DNSOverTCP(endpoint: server)
+        let group = DispatchGroup()
+        for resolver in resolvers {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                guard let answer = client.ask(query: query,
+                                              destination: resolver.host,
+                                              port: resolver.port,
+                                              timeout: min(RemoteDNS.hedgeWait, left)) else { return }
+                box.setFirst(answer, from: server)
+            }
+        }
+        // the answer is waited for, but the wait ends as soon as there is one:
+        // the udp road may have answered in the meantime, and that answer is
+        // as good as this one
+        while group.wait(timeout: .now() + 0.05) == .timedOut {
+            if box.value != nil { return }
+            if Date() >= deadline { return }
+        }
     }
 
     // The relay of a server, opened when it is not open yet.

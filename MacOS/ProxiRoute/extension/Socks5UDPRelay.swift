@@ -619,7 +619,12 @@ final class Socks5UDPRelay {
     // MARK: - the sockets
 
     // A connection that is open, and the address of the other side.
-    private struct OpenSocket {
+    //
+    // It is not private: the dns question that goes over tcp needs the very
+    // same three things - a socket, a way to write all of it, a way to read
+    // exactly this much of it - and a second copy of them would be a second
+    // place where the same mistake can be made.
+    struct OpenSocket {
         var socket: Int32
         var address: sockaddr_storage
         var length: socklen_t
@@ -627,7 +632,7 @@ final class Socks5UDPRelay {
     }
 
     // Opens a tcp connection to a server.
-    private static func openTCP(host: String, port: UInt16, timeout: TimeInterval) -> OpenSocket? {
+    static func openTCP(host: String, port: UInt16, timeout: TimeInterval) -> OpenSocket? {
         guard let target = Socks5UDPRelay.resolve(host: host, port: port) else { return nil }
         let fd = socket(Int32(target.address.ss_family), SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
@@ -753,7 +758,7 @@ final class Socks5UDPRelay {
     }
 
     // Writes everything, or nothing.
-    private static func writeAll(_ fd: Int32, bytes: inout [UInt8]) -> Bool {
+    static func writeAll(_ fd: Int32, bytes: inout [UInt8]) -> Bool {
         var sent = 0
         while sent < bytes.count {
             let written = bytes.withUnsafeBytes { raw -> Int in
@@ -773,7 +778,7 @@ final class Socks5UDPRelay {
     //
     // The wait has a limit: a server that says nothing must not hold the
     // question of a program for ever.
-    private static func readExactly(_ fd: Int32, count: Int, deadline: TimeInterval) -> Data? {
+    static func readExactly(_ fd: Int32, count: Int, deadline: TimeInterval) -> Data? {
         var out = Data()
         var buffer = [UInt8](repeating: 0, count: 512)
         while out.count < count {
