@@ -115,3 +115,43 @@ enum ToolRunner {
                       text: String(data: data, encoding: .utf8) ?? "")
     }
 }
+
+// Whether the tool said that the filter refused something.
+//
+// The exit code of pfctl is 0 even when the filter refused what it was
+// given: it says the reason on the error output and returns 0 all the
+// same. So the text is looked at, and the reason is kept.
+//
+// The tool is run by the runner that the app uses as well, and that runner
+// closes the pipes of the tool. The helper runs for days and it runs tools
+// every few seconds, so a helper that keeps its pipes would run out of
+// descriptors within the hour - and a helper that cannot open a file cannot
+// write the rules of the gateway.
+extension ToolRunner.Answer {
+    // Whether the tool refused to do what it was asked.
+    //
+    // The exit code is the first thing that is looked at: pfctl returns 1
+    // when it refuses a file of rules, and says the reason on the error
+    // output. Before, only the words were looked at, and a reason that was
+    // not one of the four words below was **not a refusal** -
+    // the helper then said that the gateway was on while the filter had
+    // refused the rules and the traffic of the network was going straight to
+    // the router of the network.
+    //
+    // The words are looked at as well, because pfctl returns 0 when it cannot
+    // read the filter at all: "pfctl: /dev/pf: Permission denied" is said and
+    // the code is 0 all the same.
+    //
+    // The words are looked for in the case the tool says them in: the reason
+    // of a rule that cannot be read is said in small letters
+    // ("syntax error"), and a helper that only looked for "Syntax error"
+    // would not see it.
+    var wasRefused: Bool {
+        if !succeeded { return true }
+        return text.contains("pf rules not loaded")
+            || text.contains("syntax error")
+            || text.contains("Syntax error")
+            || text.contains("Permission denied")
+            || text.contains("Operation not permitted")
+    }
+}

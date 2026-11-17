@@ -878,6 +878,19 @@ final class GatewayHelper {
             }
         }
 
+        // the rules of the anchor of the gateway: they are not in the rules of
+        // the machine any more, and they are the rules that are applied when
+        // the machine reads its own rules again
+        let anchorRules = GatewayAnchor.rulesSnapshot()
+        lines.append("the rules of the anchor of the gateway now:")
+        if anchorRules.isEmpty {
+            lines.append("  (none could be read)")
+        } else {
+            for line in anchorRules.split(separator: "\n") {
+                lines.append("  " + line)
+            }
+        }
+
         // what the files of the rules look like now
         lines.append("the files of the rules:")
         for line in self.fileSnapshotLines() {

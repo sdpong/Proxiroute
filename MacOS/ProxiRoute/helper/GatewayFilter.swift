@@ -34,12 +34,23 @@ import Foundation
 // stopped the gateway mode from ever coming up on a Mac whose own rules
 // have a filtering rule in them - which is every Mac.
 //
-// The anchor of the gateway is therefore gone. It was written a second time
-// into an anchor of its own because it was not written down anywhere which
-// of the two ways macOS takes the rules of the translation part. macOS
-// takes them where they are written, and the anchor protected nothing: it
-// was declared in the same file as the rules next to it, so it lived exactly
-// as long as they did.
+// The rules of the gateway do not go into the rules of the machine at all,
+// when the machine can be asked for it: they go into an anchor of their own,
+// and the point of that anchor is the one the machine put there itself. The
+// rules of the machine are then not read, not written and not replaced, and
+// a reload of the rules of the machine - which macOS does whenever the
+// network comes and goes - brings the rules of the gateway back with it.
+//
+// The anchor of the gateway is written in a second file, in the file of the
+// anchor, and not in the file of the rules of the machine: an anchor that is
+// declared in the same file as the rules next to it lives exactly as long as
+// they do, and protects nothing.
+//
+// When the machine has no point of an anchor that takes the rules of the
+// gateway in, the rules go into the rules of the machine, the way they
+// always did. That is the older way, and it is the way that loses the rules
+// of the gateway every time the machine reads its own rules again - but it
+// is better than a gateway that does not come up at all.
 
 enum GatewayFilter {
 
@@ -266,7 +277,23 @@ enum GatewayFilter {
     //
     // They have to be in a file, because the filter reads a file and not a
     // list of rules.
+    //
+    // This file is the one of the older way: the rules of the machine with
+    // the rules of the gateway put in. It is only written when the machine
+    // has no point of an anchor that takes the rules of the gateway in.
     static let gatewayRulesPath = "/var/run/com.sdpong.proxiroute.pf.rules"
+
+    // Where the rules of the gateway are, when they are in an anchor.
+    //
+    // The rules of the gateway are in an anchor of their own, and not in the
+    // rules of the machine. The rules of the machine are then never read and
+    // never replaced, and a reload of them - which macOS does whenever the
+    // network comes and goes - brings the rules of the gateway back with it.
+    //
+    // Whether they are in an anchor or in the rules of the machine is
+    // remembered here, because the way back is different: an anchor is
+    // emptied, and the rules of the machine are left alone.
+    static var theRulesAreInAnAnchor = false
 
     // The options of the filter.
     //
@@ -367,7 +394,20 @@ enum GatewayFilter {
     // The question is asked of the filter itself: the rule that takes the
     // traffic of the clients in is the one that says where the traffic was
     // going, and it is the rule that is looked for.
+    //
+    // The rules of the gateway are in an anchor of their own, and the rules
+    // of an anchor are not in the rules of the machine: "pfctl -s all" does
+    // not show them. So both places are looked at, and the answer is "yes"
+    // when the rule is in either of them.
     static func rulesInPlace(address: String, port: Int) -> Bool {
+        // the rules in the anchor only count when the point of the machine
+        // that takes them in is still there: an anchor that nothing points at
+        // is a rule that is never applied.
+        if GatewayAnchor.isAttached() {
+            let text = GatewayAnchor.rulesSnapshot()
+            if GatewayAnchor.rulesInPlace(text: text, address: address, port: port) { return true }
+        }
+
         guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "all"]) else { return false }
         return rulesInPlace(text: result.text, address: address, port: port)
     }
@@ -429,10 +469,71 @@ enum GatewayFilter {
 
     // Put the rules of the gateway in place and turn the forwarding on.
     //
-    // The file is checked before it is loaded: pfctl reads the file without
-    // touching the filter when it is given -n. A file that the filter would
-    // refuse is caught here, and the machine is left alone.
+    // The rules go into an anchor of their own when the machine has a point
+    // of an anchor that takes them in. Then the rules of the machine are not
+    // read, not written and not replaced, and a reload of the rules of the
+    // machine brings the rules of the gateway back with it.
+    //
+    // When the machine has no such point, the rules go into the rules of the
+    // machine, the way they always did.
     static func enable(rules: Rules) -> Result<String, Failure> {
+        if GatewayAnchor.isAttached() {
+            return enableInAnchor(rules: rules)
+        }
+        return enableInTheRulesOfTheMachine(rules: rules)
+    }
+
+    // Put the rules of the gateway into the anchor of their own.
+    //
+    // Nothing of the machine is touched: not the file of its rules, and not
+    // the rules that are in the filter now. The rules of the gateway go into
+    // the anchor, and the anchor is a point that the machine itself put
+    // there - so the rules of the gateway are applied, and they are applied
+    // again every time the machine reads its own rules.
+    private static func enableInAnchor(rules: Rules) -> Result<String, Failure> {
+        // the rules are written into the file of the anchor, and the file is
+        // loaded into the anchor: the filter reads a file and not a list of
+        // rules.
+        switch GatewayAnchor.write(rules.text) {
+        case .failure(let failure):
+            return .failure(Failure(failure.reason))
+        case .success:
+            break
+        }
+
+        switch GatewayAnchor.load() {
+        case .failure(let failure):
+            return .failure(Failure(failure.reason))
+        case .success:
+            break
+        }
+
+        // the rules of the gateway are in the anchor now
+        theRulesAreInAnAnchor = true
+
+        // the file of the rules of the gateway in the old place is not used
+        // any more, and it is taken away so that nobody reads rules that are
+        // not applied
+        try? FileManager.default.removeItem(atPath: gatewayRulesPath)
+
+        switch turnTheFilterOnAndTheForwardingOn() {
+        case .failure(let failure):
+            return .failure(failure)
+        case .success(let message):
+            return .success(message)
+        }
+    }
+
+    // Put the rules of the gateway into the rules of the machine.
+    //
+    // This is the older way. The rules of the machine are read, the rules of
+    // the gateway are written into them, and the whole thing is loaded - so
+    // the rules of the machine are replaced, and the rules of the gateway go
+    // with them the next time the machine reads its own rules again.
+    //
+    // It is still here for the machine that has no point of an anchor that
+    // takes the rules of the gateway in.
+    private static func enableInTheRulesOfTheMachine(rules: Rules) -> Result<String, Failure> {
         guard let base = try? String(contentsOfFile: baseRulesPath, encoding: .utf8) else {
             return .failure(Failure("The rules of the machine are not at \(baseRulesPath)."))
         }
@@ -470,6 +571,24 @@ enum GatewayFilter {
             return .failure(Failure("The filter refused these rules: \(load.text)"))
         }
 
+        // the rules are in the rules of the machine now
+        theRulesAreInAnAnchor = false
+
+        switch turnTheFilterOnAndTheForwardingOn() {
+        case .failure(let failure):
+            return .failure(failure)
+        case .success(let message):
+            return .success(message)
+        }
+    }
+
+    // The filter has to be on for the rules to do anything, and the machine
+    // has to forward.
+    //
+    // Both are the same in the two ways the rules can be in: the rules are
+    // in the filter or they are not, and the traffic of the network passes
+    // through this machine only when the machine forwards it.
+    private static func turnTheFilterOnAndTheForwardingOn() -> Result<String, Failure> {
         // the filter has to be on for the rules to do anything
         if !filterEnabled() {
             let enableFilter = ToolRunner.run("/sbin/pfctl", ["-E"])
@@ -497,15 +616,31 @@ enum GatewayFilter {
 
     // Put the machine back the way it was.
     //
-    // The rules of the machine go back first, and then the forwarding goes
-    // off. The order is the other way round from turning it on: the traffic
-    // of the network has to stop being taken in before the forwarding stops,
-    // or there is a moment where the traffic of the network is forwarded but
-    // not taken in, and it goes nowhere.
+    // The rules of the gateway go out of the anchor, and the rules of the
+    // machine are left alone when they were left alone all along: the rules
+    // of the gateway were in an anchor of their own, and an empty anchor is
+    // the way back.
+    //
+    // When the rules of the gateway were in the rules of the machine, the
+    // rules of the machine go back first, and then the forwarding goes off.
+    // The order is the other way round from turning it on: the traffic of the
+    // network has to stop being taken in before the forwarding stops, or
+    // there is a moment where the traffic of the network is forwarded but not
+    // taken in, and it goes nowhere.
     static func disable() -> Result<String, Failure> {
-        // the rules of the machine go back: that file is what the system
-        // itself reads, so the machine is the way it was
-        _ = ToolRunner.run("/sbin/pfctl", ["-f", baseRulesPath])
+        // the rules of the gateway go out of the anchor
+        GatewayAnchor.flush()
+        try? FileManager.default.removeItem(atPath: GatewayAnchor.rulesPath)
+
+        if theRulesAreInAnAnchor {
+            // the rules of the machine were never touched, and they are not
+            // touched now
+            theRulesAreInAnAnchor = false
+        } else {
+            // the rules of the machine go back: that file is what the system
+            // itself reads, so the machine is the way it was
+            _ = ToolRunner.run("/sbin/pfctl", ["-f", baseRulesPath])
+        }
 
         // the forwarding goes off, unless something else turned it on
         // in the meantime
@@ -535,44 +670,4 @@ enum GatewayFilter {
     }
 
     // MARK: - running things
-}
-
-// Whether the tool said that the filter refused something.
-//
-// The exit code of pfctl is 0 even when the filter refused what it was
-// given: it says the reason on the error output and returns 0 all the
-// same. So the text is looked at, and the reason is kept.
-//
-// The tool is run by the runner that the app uses as well, and that runner
-// closes the pipes of the tool. The helper runs for days and it runs tools
-// every few seconds, so a helper that keeps its pipes would run out of
-// descriptors within the hour - and a helper that cannot open a file cannot
-// write the rules of the gateway.
-extension ToolRunner.Answer {
-    // Whether the tool refused to do what it was asked.
-    //
-    // The exit code is the first thing that is looked at: pfctl returns 1
-    // when it refuses a file of rules, and says the reason on the error
-    // output. Before, only the words were looked at, and a reason that was
-    // not one of the four words below was **not a refusal** -
-    // the helper then said that the gateway was on while the filter had
-    // refused the rules and the traffic of the network was going straight to
-    // the router of the network.
-    //
-    // The words are looked at as well, because pfctl returns 0 when it cannot
-    // read the filter at all: "pfctl: /dev/pf: Permission denied" is said and
-    // the code is 0 all the same.
-    //
-    // The words are looked for in the case the tool says them in: the reason
-    // of a rule that cannot be read is said in small letters
-    // ("syntax error"), and a helper that only looked for "Syntax error"
-    // would not see it.
-    var wasRefused: Bool {
-        if !succeeded { return true }
-        return text.contains("pf rules not loaded")
-            || text.contains("syntax error")
-            || text.contains("Syntax error")
-            || text.contains("Permission denied")
-            || text.contains("Operation not permitted")
-    }
 }

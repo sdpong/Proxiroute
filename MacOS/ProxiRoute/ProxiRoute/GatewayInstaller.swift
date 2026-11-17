@@ -133,7 +133,7 @@ enum GatewayInstaller {
         #
         # A mark is left either way: the helper watches the rules, and when
         # they go away the mark says whether we were the ones who did it.
-        if [ -f /var/run/com.sdpong.proxiroute.pf.rules ]; then
+        if [ -f /var/run/com.sdpong.proxiroute.pf.rules ] || [ -f /etc/pf.anchors/com.sdpong.proxiroute ]; then
             printf '%s %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" \\
                 "the helper of the gateway mode was installed while the gateway mode was on: its rules were left in place" \\
                 > /var/run/com.sdpong.proxiroute.pf.touched
@@ -143,8 +143,10 @@ enum GatewayInstaller {
                 "the helper of the gateway mode was installed: the rules of the machine were put back" \\
                 > /var/run/com.sdpong.proxiroute.pf.touched
             /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
+            /sbin/pfctl -a com.apple/proxiroute -F all >/dev/null 2>&1 || true
             /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 || true
-            rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor
+            rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor \\
+                /etc/pf.anchors/com.sdpong.proxiroute
         fi
 
         # The daemon of an earlier version is taken out of the system first: it
@@ -254,8 +256,10 @@ enum GatewayInstaller {
             "the helper of the gateway mode was taken away: the rules of the machine were put back" \\
             > /var/run/com.sdpong.proxiroute.pf.touched
         /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
+        /sbin/pfctl -a com.apple/proxiroute -F all >/dev/null 2>&1 || true
         /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 || true
-        rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor
+        rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor \\
+            /etc/pf.anchors/com.sdpong.proxiroute
 
         rm -f "$TOOLS"
         rm -f "$DAEMON"

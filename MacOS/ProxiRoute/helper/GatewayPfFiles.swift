@@ -97,13 +97,16 @@ struct PfFileState: Equatable {
 // The paths that are watched.
 //
 // The first one is the file the system itself reads, the second one is the
-// folder the anchors of everybody are in, and the third one is the file the
-// rules of the gateway are in while they are in place.
+// folder the anchors of everybody are in, the third one is the file the
+// rules of the gateway are in while they are in place - in the old place, in
+// the rules of the machine - and the fourth one is the file the rules of the
+// gateway are in when they are in an anchor of their own.
 enum PfWatchedFiles {
     static let paths = [
         "/etc/pf.conf",
         "/etc/pf.anchors",
         "/var/run/com.sdpong.proxiroute.pf.rules",
+        GatewayAnchor.rulesPath,
     ]
 
     // The state of one path.
