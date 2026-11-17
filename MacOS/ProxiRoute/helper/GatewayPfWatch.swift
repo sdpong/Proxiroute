@@ -276,11 +276,16 @@ final class PfToolWatch {
 
     // the tool that watches the system
     private var process: Process?
-    private var handle: FileHandle?
+
+    // The pipe the words of the watch come through.
+    //
+    // It is kept and not the reading end of it: the reading end belongs to
+    // the thread that reads it, and nobody else may close it.
+    private var watchPipe: Pipe?
 
     // the short watch of the files, which is started when something is wrong
     private var burstProcess: Process?
-    private var burstHandle: FileHandle?
+    private var burstWatchPipe: Pipe?
 
     private let lock = NSLock()
 
@@ -331,9 +336,17 @@ final class PfToolWatch {
         }
 
         process = watcher
-        handle = pipe.fileHandleForReading
+        // The writing end of the pipe is kept, and not the reading end.
+        //
+        // The reading end belongs to the thread that reads it, and nobody
+        // else may close it: a handle that is closed under a thread that is
+        // reading it raises an exception in Foundation that Swift cannot
+        // catch, and the helper goes down in the middle of turning the
+        // gateway off.
+        watchPipe = pipe
 
-        let thread = Thread { [weak self] in self?.read(pipe.fileHandleForReading) }
+        let reader = PfWatchReader(handle: pipe.fileHandleForReading)
+        let thread = Thread { [weak self] in reader.read { line in self?.record(line) } }
         thread.start()
     }
 
@@ -367,9 +380,10 @@ final class PfToolWatch {
         }
 
         burstProcess = watcher
-        burstHandle = pipe.fileHandleForReading
+        burstWatchPipe = pipe
 
-        let thread = Thread { [weak self] in self?.read(pipe.fileHandleForReading) }
+        let reader = PfWatchReader(handle: pipe.fileHandleForReading)
+        let thread = Thread { [weak self] in reader.read { line in self?.record(line) } }
         thread.start()
 
         // the burst ends by itself
@@ -386,31 +400,49 @@ final class PfToolWatch {
     func stopBurst() {
         lock.lock()
         let watcher = burstProcess
-        let reading = burstHandle
+        let pipe = burstWatchPipe
         burstProcess = nil
-        burstHandle = nil
+        burstWatchPipe = nil
         lock.unlock()
 
-        watcher?.terminate()
-        if let reading = reading {
-            ToolRunner.close(reading)
-        }
+        PfToolWatch.stopTheWatch(watcher: watcher, pipe: pipe)
     }
 
     // Stops the watch.
     func stop() {
         lock.lock()
         let watcher = process
-        let reading = handle
+        let pipe = watchPipe
         process = nil
-        handle = nil
+        watchPipe = nil
         lock.unlock()
 
-        watcher?.terminate()
-        if let reading = reading {
-            ToolRunner.close(reading)
-        }
+        PfToolWatch.stopTheWatch(watcher: watcher, pipe: pipe)
         self.stopBurst()
+    }
+
+    // Stops a watch of the system.
+    //
+    // The tool is told to stop, and the writing end of the pipe is closed.
+    //
+    // The reading end is not touched: it belongs to the thread that reads
+    // it, and a handle that is closed under a thread that is reading it
+    // raises an exception in Foundation that Swift cannot catch. The
+    // exception goes straight through the helper: the helper of the gateway
+    // mode goes down in the middle of turning the gateway off, the system
+    // brings it back, and the gateway is on again with a helper that knows
+    // nothing about it.
+    //
+    // The reader sees the end of the pipe when the writing end is closed,
+    // and it closes the reading end on its way out - which is the only one
+    // that may close it.
+    static func stopTheWatch(watcher: Process?, pipe: Pipe?) {
+        watcher?.terminate()
+        if let pipe = pipe {
+            // the writing end of the pipe goes away, and the reader sees the
+            // end of the words
+            ToolRunner.close(pipe.fileHandleForWriting)
+        }
     }
 
     // The lines that were seen, the newest last.
@@ -500,19 +532,6 @@ final class PfToolWatch {
         }
     }
 
-    // Reads what the watch of the system says.
-    private func read(_ reading: FileHandle) {
-        while true {
-            let data = reading.availableData
-            if data.isEmpty { break }
-            let text = String(data: data, encoding: .utf8) ?? ""
-            for line in text.split(separator: "\n") {
-                self.record(String(line))
-            }
-        }
-        ToolRunner.close(reading)
-    }
-
     // Keeps one line, and lets the oldest ones go.
     private func keep(_ line: String) {
         lock.lock()
@@ -535,5 +554,51 @@ final class PfToolWatch {
         // the one that changed the rules may do it once and never again: the
         // line has to be in a file to be of any use the next day.
         sink?(line)
+    }
+}
+
+// The reader of the words of the watch of the system.
+//
+// The handle of the reading belongs to the reader and to nobody else.
+//
+// A handle that is closed while a thread is reading it raises an exception in
+// Foundation that Swift cannot catch, and the exception goes straight through
+// the helper: the helper of the gateway mode goes down in the middle of
+// turning the gateway off, the system brings it back, and the gateway is on
+// again with a helper that knows nothing about it.
+//
+// That is not a guess. It is what happened on the seventeenth of November,
+// when the gateway was turned off for the first time in a long time: the
+// helper died with "libc++abi: terminating due to uncaught exception of type
+// NSException", and the stack of the crash said that the exception was
+// raised inside "availableData" - which is where the reader was.
+//
+// So the reader closes the handle when it is done with it, and everybody else
+// leaves it alone. The way to make the reader stop is to close the writing
+// end of the pipe: the reader then sees the end of the words and goes.
+final class PfWatchReader {
+
+    // The handle of the reading.
+    private let handle: FileHandle
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    // Reads what the watch of the system says, until there is nothing more.
+    //
+    // Every line is given to the closure as it is read.
+    func read(_ onLine: (String) -> Void) {
+        while true {
+            let data = handle.availableData
+            if data.isEmpty { break }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            for line in text.split(separator: "\n") {
+                onLine(String(line))
+            }
+        }
+        // The handle is closed here and nowhere else: this is the thread that
+        // was reading it, and it is the only one that may close it.
+        ToolRunner.close(handle)
     }
 }

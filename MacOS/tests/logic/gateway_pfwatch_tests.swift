@@ -153,6 +153,47 @@ check("the watch of the rules is in the helper",
 check("every line of the log of the helper has the time on it",
       callsIt(helperSource, "GatewayHelper.stamp(Date()))"))
 
+// ---------------------------------------------------------------------------
+// The reader of the words of the watch: the handle is its own.
+// ---------------------------------------------------------------------------
+
+// The helper died on the seventeenth of November when the gateway was turned
+// off: the exception was raised inside "availableData", which is where the
+// reader was, and Foundation exceptions cannot be caught in Swift. The handle
+// of the reading was closed by the one that stopped the watch, under the
+// thread that was reading it.
+//
+// The reader has the handle to itself now, and the way to stop it is to close
+// the writing end of the pipe.
+let pipe = Pipe()
+let reader = PfWatchReader(handle: pipe.fileHandleForReading)
+let finished = DispatchSemaphore(value: 0)
+let lines = NSMutableArray()
+let reading = Thread {
+    reader.read { line in
+        lines.add(line)
+    }
+    finished.signal()
+}
+reading.start()
+
+// the watch is stopped: the tool is told to stop and the writing end goes away
+PfToolWatch.stopTheWatch(watcher: nil, pipe: pipe)
+
+check("the reader stops when the watch is stopped",
+      finished.wait(timeout: .now() + 5) == .success)
+check("the reader reads the words that came through the pipe",
+      lines.count == 0)
+
+// the way the watch is stopped: the writing end goes away, the reading end
+// belongs to the reader and nobody else may close it
+check("the watch closes the writing end of the pipe and not the reading end",
+      watchSource.contains("static func stopTheWatch(watcher: Process?, pipe: Pipe?)")
+      && watchSource.contains("ToolRunner.close(pipe.fileHandleForWriting)")
+      && !watchSource.contains("ToolRunner.close(pipe.fileHandleForReading)"))
+check("the reader closes the handle when it is done with it",
+      watchSource.contains("class PfWatchReader"))
+
 if fails == 0 {
     print("gateway pf watch tests: ALL PASS")
 } else {
