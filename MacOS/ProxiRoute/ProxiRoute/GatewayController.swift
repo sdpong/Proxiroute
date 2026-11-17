@@ -115,6 +115,14 @@ final class GatewayController: ObservableObject {
 
     private var pollTimer: Timer?
 
+    // The address the app is waiting on.
+    //
+    // It is remembered, because the question "where does the traffic of the
+    // clients go" has to be answered with the address the app really waits on
+    // and not with the address the card had when the gateway was turned on:
+    // the card may have been given another address while the gateway was on.
+    private var listeningAddress: String?
+
     init() {
         // The state of the helper is asked about before the state of the
         // switch. A remembered "on" without the helper is a switch that fails
@@ -238,10 +246,14 @@ final class GatewayController: ObservableObject {
         switch dataPlane.start(address: redirectAddress) {
         case .failure(let failure):
             isRunning = false
+            listeningAddress = nil
             status = failure.reason
             log("The gateway mode could not be started: \(failure.reason)", level: "ERROR")
             return
         case .success:
+            // The address the app waits on is the address the rules of the
+            // filter are going to point at.
+            listeningAddress = redirectAddress
             break
         }
 
@@ -266,7 +278,10 @@ final class GatewayController: ObservableObject {
             helperInstalled = true
             stopStartRetry()
             status = L10n.f("The gateway mode is on: the traffic of the network comes in through %@.", name)
-            log("The gateway mode was turned on on \(name)", level: "INFO")
+            // The address is said as well: the gateway is on an address of this
+            // machine, and a person who wonders why the traffic of the clients
+            // does not come has to see which address it is on.
+            log("The gateway mode was turned on on \(name) at \(redirectAddress)", level: "INFO")
         } else {
             // The rules of the filter are not in place, so no traffic comes
             // in. The program stops listening as well, or it would wait for
@@ -277,6 +292,7 @@ final class GatewayController: ObservableObject {
             GatewayDNS.giveAddressToClients(nil)
             dataPlane.stop()
             isRunning = false
+            listeningAddress = nil
             // A helper that is not there is said in the words of the window,
             // and the words point at the button that puts it there. Anything
             // else is said in the words of the helper, which is the one that
@@ -316,6 +332,8 @@ final class GatewayController: ObservableObject {
         // gateway mode is off, and there is nothing that would take the
         // traffic of the clients in.
         GatewayDNS.giveAddressToClients(nil)
+        // The app does not wait on any address any more.
+        listeningAddress = nil
         guard helperInstalled else {
             dataPlane.stop()
             isRunning = false
@@ -386,7 +404,7 @@ final class GatewayController: ObservableObject {
             }
             return
         }
-        let enabled = result.response.gatewayEnabled ?? false
+        var enabled = result.response.gatewayEnabled ?? false
         if enabled != isRunning {
             isRunning = enabled
             status = enabled
@@ -411,7 +429,7 @@ final class GatewayController: ObservableObject {
         // loaded again: the program that carries the traffic keeps carrying
         // it, and the connections that are open are not dropped.
         let filterOn = result.response.filterEnabled ?? true
-        let forwardingOn = result.response.forwardingEnabled ?? true
+        var forwardingOn = result.response.forwardingEnabled ?? true
         // The rules may be gone while the filter is on and the forwarding is
         // on: the machine takes its own rules back when the network comes and
         // goes, and the helper still remembers that it put the rules of the
@@ -421,12 +439,127 @@ final class GatewayController: ObservableObject {
         //
         // The helper is asked whether the rules are really in the filter, and
         // the rules are put in place again when they are not.
-        let rulesOn = result.response.rulesInPlace ?? true
+        var rulesOn = result.response.rulesInPlace ?? true
+        // The gateway follows the card and the address of this machine.
+        //
+        // The rules point at an address of this machine, and the app waits on
+        // that address. When the machine is given another address on the
+        // network of the clients, the rules point at an address that is not
+        // there any more, and the traffic of the clients is sent to a place
+        // where nobody waits for it.
+        //
+        // Nobody noticed it before: the path of the machine says that the
+        // network is there, and it does not say which address the machine has
+        // on it. The question is asked here, with the rest of the questions
+        // to the helper, every few seconds.
+        if isEnabled {
+            switch followTheAddress(result.response) {
+            case .moved:
+                // The answer of the helper is from before the move: the rules
+                // are in place now, and the forwarding is on.
+                enabled = true
+                forwardingOn = true
+                rulesOn = true
+            case .failed:
+                // The move has already said what is wrong. The rules are not
+                // put in place again here, or the machine would be told the
+                // same thing twice.
+                break
+            case .nothingToDo:
+                break
+            }
+        }
         if isEnabled, !enabled || !filterOn || !forwardingOn || !rulesOn {
             reapplyRules()
         }
         // what the traffic of the network has carried so far
         carriedConnections = dataPlane.statistics.connections
+    }
+
+    // What the attempt to follow the address of this machine said.
+    private enum FollowOutcome {
+        // the gateway is already where it should be
+        case nothingToDo
+        // the gateway is on the address now
+        case moved
+        // the move did not get through
+        case failed
+    }
+
+    // How long the gateway waits before it tries to follow the address of
+    // this machine again.
+    //
+    // A card that cannot be waited on is not going to be waited on a moment
+    // later either, and the app would say so every few seconds otherwise.
+    static let moveRetryFor: TimeInterval = 10
+
+    private var lastMoveAttempt = Date.distantPast
+
+    // The gateway follows the card and the address of this machine.
+    //
+    // The rules of the filter point at an address of this machine, and the app
+    // waits on that address. The card may be given another address - the
+    // router hands out another lease - and the person in front of the window
+    // may choose another card. Both of them leave the rules pointing at an
+    // address that is not there any more, and the traffic of the clients is
+    // then sent to a place where nobody waits for it.
+    //
+    // The move is made in the order the address mover says: the app waits on
+    // the address, the rules point at it, and the clients are given it.
+    private func followTheAddress(_ response: GatewayProtocol.Response) -> FollowOutcome {
+        let name = interface.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return .nothingToDo }
+
+        let machine = GatewayAddressMover.Machine(
+            interface: name,
+            rulesInterface: response.interface,
+            listeningAddress: listeningAddress,
+            rulesAddress: response.redirectAddress,
+            clientsAddress: GatewayDNS.addressGivenToClients,
+            addressesOnCard: LocalAddresses.all().filter { $0.name == name }.map { $0.address })
+
+        guard let plan = GatewayAddressMover.plan(machine) else { return .nothingToDo }
+
+        // A move that did not get through is not tried again at once: the
+        // app would say so every few seconds otherwise.
+        let now = Date()
+        guard now.timeIntervalSince(lastMoveAttempt) > GatewayController.moveRetryFor else {
+            return .nothingToDo
+        }
+        lastMoveAttempt = now
+
+        let actions = GatewayAddressMover.Actions(
+            listen: { [weak self] address in
+                guard let self else { return false }
+                switch self.dataPlane.start(address: address) {
+                case .success:
+                    self.listeningAddress = address
+                    return true
+                case .failure(let failure):
+                    self.log("The gateway could not wait on \(address): \(failure.reason)", level: "ERROR")
+                    return false
+                }
+            },
+            putRulesInPlace: { [weak self] address in
+                guard let self else { return false }
+                let result = self.enableHelper(redirectAddress: address)
+                if !result.ok {
+                    self.log("The rules of the filter could not point at \(address): \(result.message)", level: "ERROR")
+                }
+                return result.ok
+            },
+            tellTheClients: { address in
+                GatewayDNS.giveAddressToClients(address)
+            })
+
+        switch GatewayAddressMover.move(plan, actions) {
+        case .moved(let address):
+            log("The gateway followed the address of this machine: it is on \(address) now.", level: "INFO")
+            return .moved
+        case .failed(let reason):
+            log("The gateway could not follow the address of this machine: \(reason)", level: "ERROR")
+            return .failed
+        }
     }
 
     // The rules of the filter are put in place again.
@@ -525,6 +658,8 @@ final class GatewayController: ObservableObject {
         stopPolling()
         // The clients are given the addresses they asked for again.
         GatewayDNS.giveAddressToClients(nil)
+        // The app does not wait on any address any more.
+        listeningAddress = nil
         guard isRunning else {
             dataPlane.stop()
             return
