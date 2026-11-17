@@ -77,6 +77,12 @@ let slowPort: UInt16 = 5353
 // Every tenth datagram on this road is lost, and the loss is behind the proxy.
 // The question is therefore sent again when the first one is not answered.
 let flakyPort: UInt16 = 5355
+// The port of the resolver that takes a moment - less than a second, and more
+// than the wait a question used to have for a socket.
+//
+// It is the port that tells a waiting question from a dropped one: the socket
+// of a question that is at work comes back between the two waits.
+let mediumPort: UInt16 = 5356
 
 // a dns question for a name
 func question(_ id: UInt16, _ name: String) -> Data {
@@ -287,10 +293,14 @@ final class FakeSocks5Server {
                     guard let self, self.isRunning else { return }
                     // a resolver that is not one of ours gets no answer at all
                     guard destinationPort == fastPort || destinationPort == slowPort
-                        || destinationPort == flakyPort else { return }
+                        || destinationPort == flakyPort || destinationPort == mediumPort else { return }
                     if destinationPort == slowPort {
                         // a name that no resolver answers: the answer takes a moment
                         Thread.sleep(forTimeInterval: 1.0)
+                    }
+                    if destinationPort == mediumPort {
+                        // an answer that comes while a question is waiting for a socket
+                        Thread.sleep(forTimeInterval: 0.45)
                     }
                     guard self.isRunning else { return }
                     var out = [UInt8]([0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1,
@@ -427,18 +437,25 @@ if server.start() {
     print(String(format: "  the second question took %.0f ms, the first took %.0f ms",
                  fastElapsed * 1000, slowElapsed * 1000))
 
-    // Many questions at the same time: a name is asked of four resolvers at
-    // once, and two names can be asked at the same time as well. Every one
-    // of them has to get a socket of its own - a question that finds every
+    // Many questions at the same time.
+    //
+    // A name is asked of four resolvers at once, and the page of a web site
+    // asks for six names at once - so eight names at once are thirty-two
+    // questions at the same time, on every relay that carries them. Every one
+    // of them has to get a socket of its own: a question that finds every
     // socket at work gets no answer at all, and a name with no answer is a
     // name the browser says does not exist.
+    //
+    // The pool used to hold sixteen sockets, and thirty-two questions did not
+    // fit in it: sixteen of them found every socket at work, waited, and were
+    // dropped before they went out.
     let many = Socks5UDPRelay(endpoint: live)
     t("the relay for many questions opens", many.open(timeout: 2))
     let manyAnswers = NSLock()
     var crowdAnswered = 0
     let manyGroup = DispatchGroup()
     let crowd = DispatchQueue(label: "test.socks5.crowd", qos: .userInitiated, attributes: .concurrent)
-    for index in 1...8 {
+    for index in 1...32 {
         manyGroup.enter()
         crowd.async {
             let result = many.exchange(query: question(UInt16(0x7000 + index), "many.example.com"),
@@ -453,9 +470,49 @@ if server.start() {
     manyAnswers.lock()
     let answeredCount = crowdAnswered
     manyAnswers.unlock()
-    t("every question of a crowd gets an answer", answeredCount == 8)
-    print("  \(answeredCount) of 8 questions were answered")
+    t("every question of a crowd gets an answer", answeredCount == 32)
+    print("  \(answeredCount) of 32 questions were answered")
+    // the number that was at work at the most is what says whether the pool is
+    // big enough: it was thirty-two at once here
+    t("the pool held every question at once", many.socketsAtWorkAtTheMost == 32)
+    print("  \(many.socketsAtWorkAtTheMost) sockets were at work at the most")
     many.close()
+
+    // The pool is full, and a socket comes back while a question waits for it.
+    //
+    // The questions that find every socket at work used to wait a third of a
+    // second and then be dropped: the question never went out, and the name
+    // was answered by the resolver of this machine instead. A question that
+    // waits for a socket is asked as long as there is time left for it - the
+    // wait comes out of its own budget.
+    //
+    // The pool is made small on purpose: a pool that is too small is the thing
+    // that has to be proved unable to lose a question.
+    let crowded = Socks5UDPRelay(endpoint: live, maxSockets: 2)
+    t("the relay for a full pool opens", crowded.open(timeout: 2))
+    let fullAnswers = NSLock()
+    var fullAnswered = 0
+    let fullGroup = DispatchGroup()
+    let fullCrowd = DispatchQueue(label: "test.socks5.full", qos: .userInitiated, attributes: .concurrent)
+    // more questions than the pool can hold, so that some of them have to wait
+    for index in 1...4 {
+        fullGroup.enter()
+        fullCrowd.async {
+            let result = crowded.exchange(query: question(UInt16(0x8000 + index), "full.example.com"),
+                                          destination: "127.0.0.1", port: mediumPort, timeout: 3)
+            fullAnswers.lock()
+            if result.answer != nil { fullAnswered += 1 }
+            fullAnswers.unlock()
+            fullGroup.leave()
+        }
+    }
+    fullGroup.wait()
+    fullAnswers.lock()
+    let fullCount = fullAnswered
+    fullAnswers.unlock()
+    t("a question that waits for a socket is asked all the same", fullCount == 4)
+    print("  \(fullCount) of 4 questions were answered")
+    crowded.close()
 
     // a relay that is closed gives nothing, and it can be opened again
     relay.close()

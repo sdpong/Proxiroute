@@ -37,6 +37,10 @@ struct Socks5RelayEndpoint: Hashable {
 final class Socks5UDPRelay {
     private let endpoint: Socks5RelayEndpoint
     private let lock = NSLock()
+    // how many sockets may be in use at the same time
+    private let maxSockets: Int
+    // how many sockets are kept ready for the next question
+    private let maxIdleSockets: Int
 
     private var controlSocket: Int32 = -1
     // The sockets that talk to the relay of the server.
@@ -58,11 +62,25 @@ final class Socks5UDPRelay {
     // how many sockets may be in use at the same time
     //
     // One question per resolver per server: a name is asked of four
-    // resolvers at the same time, and two names can be asked at the same
-    // time as well. The sockets are cheap - they are a few kilobytes each -
-    // but a question that cannot get a socket gets no answer at all, and a
-    // name with no answer is a name the browser says does not exist.
-    private static let maxSockets = 16
+    // resolvers at the same time, and the page of a web site asks for six
+    // names at once - so eight names at once are thirty-two questions at
+    // the same time, on every relay that carries them.
+    //
+    // The number is what the demand is and not what is comfortable. A
+    // question that cannot get a socket gets no answer at all, and a name
+    // with no answer is a name the browser says does not exist - and the
+    // answer of the resolver of this machine is written instead, which is
+    // the leak the remote mode is there to prevent.
+    //
+    // The sockets are cheap - they are a few kilobytes each - and the price
+    // of asking many questions at once is that the server keeps a session of
+    // its own for every address a datagram comes from.
+    private static let maxSockets = 64
+    // how long a question may wait for a socket, at the most
+    //
+    // A question that waits for a socket is still asked, as long as there is
+    // time left for it: the wait comes out of the budget of the question.
+    private static let maxSocketWait: TimeInterval = 0.6
     // The smallest half of the wait that is worth asking the question again.
     //
     // A question that is asked again needs a moment of its own: the answer
@@ -71,6 +89,13 @@ final class Socks5UDPRelay {
     private static let minimumRetrySlice: TimeInterval = 0.15
     // how many sockets are in use at this moment
     private var busySockets = 0
+    // how many sockets were at work at the most
+    //
+    // The ceiling of the pool is a number that has to be chosen with the
+    // demand in mind, and the demand is only known by measuring it. The
+    // number is written down when a question goes out, so that the choice can
+    // be made with the numbers of this machine and not with a guess.
+    private var peakSockets = 0
     // Which relay the sockets belong to.
     //
     // A relay that is closed and opened again gets a new address of the
@@ -88,8 +113,15 @@ final class Socks5UDPRelay {
     private var relayAddress = sockaddr_storage()
     private var relayLength: socklen_t = 0
 
-    init(endpoint: Socks5RelayEndpoint) {
+    // The size of the pool can be given, so that the tests can look at a pool
+    // that is too small on purpose - a pool that is too small is the thing
+    // that has to be proved unable to lose a question any more.
+    init(endpoint: Socks5RelayEndpoint,
+         maxSockets: Int = Socks5UDPRelay.maxSockets,
+         maxIdleSockets: Int = Socks5UDPRelay.maxIdleSockets) {
         self.endpoint = endpoint
+        self.maxSockets = maxSockets
+        self.maxIdleSockets = maxIdleSockets
     }
 
     deinit {
@@ -261,7 +293,14 @@ final class Socks5UDPRelay {
         // ready. The question is then asked without holding on to the relay,
         // so that a name nobody answers does not hold up the names that come
         // after it.
-        let taken = takeSocket(timeout: min(timeout, 0.3))
+        //
+        // The wait for a socket comes out of the budget of the question: half
+        // of it at the most, so that the other half is there for the question
+        // itself. A question that has to wait and is then asked late is worth
+        // more than a question that is dropped before it goes out.
+        let started = Date()
+        let taken = takeSocket(timeout: min(timeout * 0.5, Socks5UDPRelay.maxSocketWait))
+        let budget = timeout - Date().timeIntervalSince(started)
         let socket: Int32
         let number: Int
         switch taken {
@@ -269,8 +308,15 @@ final class Socks5UDPRelay {
             socket = fd
             number = generation
         case .busy:
-            // Every socket of the relay is at work. The server is not known to
-            // be gone, so it is not left alone for it.
+            // Every socket of the relay is at work and none of them came back
+            // in time. The question did not go out at all - and the name is
+            // answered by the resolver of this machine instead, which is the
+            // leak the remote mode is there to prevent.
+            //
+            // It used to be said to nobody: the question was simply lost, and
+            // the name looked like a name that does not exist.
+            ProviderDiagnostics.note("Socks5 relay: every socket is at work, the question for \(destination):\(port) did not go out (\(socketsAtWork) sockets at work)",
+                                     atMostEvery: 30, key: "busy:\(endpoint.label):\(destination)")
             return (nil, false)
         case .none:
             // The relay was closed while the question was waiting for a
@@ -293,6 +339,12 @@ final class Socks5UDPRelay {
         // had no answer at all, and the browser says that the name does not
         // exist.
         defer { giveBack(socket, generation: number) }
+        // there has to be time left for the question itself
+        guard budget > Socks5UDPRelay.minimumRetrySlice else {
+            ProviderDiagnostics.note("Socks5 relay: the question for \(destination):\(port) had no time left after waiting for a socket",
+                                     atMostEvery: 30, key: "notime:\(endpoint.label):\(destination)")
+            return (nil, false)
+        }
         let fd = socket
 
         var packet = header
@@ -318,8 +370,8 @@ final class Socks5UDPRelay {
         // comes late - after the first half of the budget is over - is still
         // the answer to this question, and it is read out of the socket that
         // is already open.
-        let slice = timeout / 2
-        var left = timeout
+        let slice = budget / 2
+        var left = budget
         while true {
             let sent = packet.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return 0 }
@@ -331,7 +383,7 @@ final class Socks5UDPRelay {
                 // behind it is very likely not there
                 return (nil, true)
             }
-            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out",
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out (\(socketsAtWork) sockets at work, \(socketsAtWorkAtTheMost) at the most)",
                                      atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
 
             let deadline = Socks5UDPRelay.deadline(in: min(slice, left))
@@ -430,13 +482,15 @@ final class Socks5UDPRelay {
             }
             if let fd = udpSockets.popLast() {
                 busySockets += 1
+                peakSockets = max(peakSockets, busySockets)
                 let number = generation
                 lock.unlock()
                 return .taken(socket: fd, generation: number)
             }
-            if busySockets < Socks5UDPRelay.maxSockets {
+            if busySockets < maxSockets {
                 if let fd = Socks5UDPRelay.openUDP(address: relayAddress, length: relayLength) {
                     busySockets += 1
+                    peakSockets = max(peakSockets, busySockets)
                     let number = generation
                     lock.unlock()
                     return .taken(socket: fd, generation: number)
@@ -451,6 +505,23 @@ final class Socks5UDPRelay {
         }
     }
 
+    // how many sockets are at work at this moment
+    //
+    // It is written down with every question that goes out: the number is
+    // what says whether the ceiling of the pool is the right one.
+    private var socketsAtWork: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return busySockets
+    }
+
+    // how many sockets were at work at the most
+    var socketsAtWorkAtTheMost: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakSockets
+    }
+
     // The socket of a question that is over. It is kept for the next question
     // when the relay is still open, it is the same relay, and there is room
     // for it.
@@ -458,7 +529,7 @@ final class Socks5UDPRelay {
         lock.lock()
         defer { lock.unlock() }
         busySockets = max(0, busySockets - 1)
-        if closed || number != generation || udpSockets.count >= Socks5UDPRelay.maxIdleSockets {
+        if closed || number != generation || udpSockets.count >= maxIdleSockets {
             Darwin.close(fd)
         } else {
             udpSockets.append(fd)
