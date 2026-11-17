@@ -405,6 +405,28 @@ enum GatewayFilter {
         return result.text
     }
 
+    // Which anchors are in the filter right now.
+    //
+    // The rules of everybody else are not in the ruleset itself: they are in
+    // anchors, and the anchor is named. So this is the list of the names of
+    // the rules of the machine that are in the filter - the name of a firewall
+    // or of a vpn client is in it, and that is what says whose rules took the
+    // place of ours.
+    static func anchorsSnapshot() -> String {
+        guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "Anchors"]) else { return "" }
+        return result.text
+    }
+
+    // The rules of the translation right now.
+    //
+    // They are the rules of the redirect, and a ruleset of somebody else has
+    // its own. They are read apart from the rules of the filtering, because
+    // "pfctl -s all" leaves them out.
+    static func natSnapshot() -> String {
+        guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "nat"]) else { return "" }
+        return result.text
+    }
+
     // Put the rules of the gateway in place and turn the forwarding on.
     //
     // The file is checked before it is loaded: pfctl reads the file without

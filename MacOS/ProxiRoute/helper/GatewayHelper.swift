@@ -81,6 +81,14 @@ final class GatewayHelper {
     // change the rules of the filter are kept.
     private let pfToolWatch = PfToolWatch()
 
+    // The watch of the files the rules live in.
+    //
+    // The watch of the system says which programs are run; it does not say
+    // which files are written. Six anchor files were taken away on this
+    // machine and the only trace of it was the time of the folder they were
+    // in, so the files are watched as well.
+    private var pfFileWatch = PfFileWatch()
+
     // The version of the helper, which is in every answer.
     static let version = "1"
 
@@ -310,7 +318,20 @@ final class GatewayHelper {
         // The question is only asked when the gateway is on: a gateway that is
         // off has no rules to be in place, and the filter is asked nothing.
         if enabled, let address = currentAddress, let port = currentPort {
-            answer.rulesInPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+            let inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+            answer.rulesInPlace = inPlace
+
+            // The watch sees this answer too.
+            //
+            // The app asks the helper every few seconds, and the app is the
+            // one that puts the rules back the fastest: the rules of the
+            // gateway can be gone for two seconds and be there again before
+            // the helper's own look of every five seconds has even looked. A
+            // watch that only looks every five seconds misses that window
+            // entirely, and the one that did it is never written down.
+            //
+            // Every eye that looks at the filter feeds the watch.
+            self.noteTheRulesForTheWatch(inPlace: inPlace)
         }
         answer.interface = currentInterface
         answer.redirectPort = currentPort
@@ -425,6 +446,28 @@ final class GatewayHelper {
             // the watch of the tool that changes the rules starts here: from
             // now on the helper can say who took the rules away
             pfWatch = PfWatch()
+            // the watch of the files starts here as well: the rules come from
+            // files, and a file can be changed without the filter being told
+            pfFileWatch = PfFileWatch()
+            // every line that mentions the tool is written down as it is seen,
+            // and not only when something goes wrong: the one that changes the
+            // rules may do it once and never again
+            //
+            // a line of somebody else is written down with the programs that
+            // had that name at that moment: the watch of the system says the
+            // name of the program, and the name of a shell is not the script
+            // it is running
+            pfToolWatch.sink = { line in
+                var entry = "\(GatewayHelper.stamp(Date())) \(PfToolWatch.marked(line))"
+                if let name = PfToolWatch.responsibleName(in: line), !PfToolWatch.isOurs(line) {
+                    let programs = ProcessWatch.processes(named: name)
+                    if !programs.isEmpty {
+                        entry += " ;; the programs with that name at that moment: "
+                        entry += programs.joined(separator: " | ")
+                    }
+                }
+                PfToolLedger.append([entry])
+            }
             pfToolWatch.start()
             // the watchdog starts here: from now on the port is watched, and
             // the gateway is taken back if nobody is waiting on it
@@ -469,6 +512,8 @@ final class GatewayHelper {
             rulesKeeper = RulesKeeper()
             // and nothing has to be watched any more
             pfWatch = PfWatch()
+            pfFileWatch = PfFileWatch()
+            pfToolWatch.sink = nil
             pfToolWatch.stop()
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = false
@@ -575,6 +620,17 @@ final class GatewayHelper {
     // which the port is not waited on for a moment, is not mistaken for the
     // app being gone.
     static let watchdogMissesAllowed = 4
+
+    // How long the watch of the files of the machine is left running when
+    // something goes wrong.
+    //
+    // The watch of the programs is always on: it is cheap and it says which
+    // programs are run. The watch of the files is the one that sees a program
+    // that writes the rules of the filter itself, and it says everything the
+    // machine does with its files - so it is heavy, and it is only left
+    // running for a while after something went wrong. A minute is long enough
+    // for the one that is wrong to do it again.
+    static let burstSeconds = 60
 
     // Starts the watchdog. The lock is held by the caller.
     private func startWatchdogLocked() {
@@ -740,22 +796,43 @@ final class GatewayHelper {
     //
     // When the rules of the gateway are not in the filter any more, this
     // writes down everything that can be known about that moment: what the
-    // filter says about itself, what is in it now, whether the app itself put
-    // the rules of the machine back, and who ran the tool that changes the
-    // rules.
+    // filter says about itself, what is in it now, which anchors are in it,
+    // what the files of the rules look like, whether the app itself put the
+    // rules of the machine back, and who ran the tool that changes the rules.
     //
     // This is the answer to a question that has been open since the twelfth
     // round: who took the rules of the gateway away. Until now the only
     // thing that was known was that they went away.
+    //
+    // The files are watched in every look, and not only when the rules are
+    // gone: a file of the rules can be changed without the filter being told
+    // at all, and that is a change that nobody would ever hear about.
     private func noteTheRulesForTheWatch(inPlace: Bool) {
         let fingerprint = PfFingerprint(text: GatewayFilter.filterInfo())
         let now = Date()
+
+        // the files of the rules are looked at in every look
+        let fileChanges = self.noteTheFilesForTheWatch()
 
         stateLock.lock()
         let incident = pfWatch.note(fingerprint: fingerprint, rulesInPlace: inPlace, now: now)
         stateLock.unlock()
 
-        guard let incident = incident else { return }
+        guard let incident = incident else {
+            // the rules are still in place, but a file of the rules may have
+            // been changed: that is written down on its own
+            if !fileChanges.isEmpty {
+                var lines: [String] = []
+                lines.append("--- the files of the rules have changed ---")
+                lines.append("when: \(GatewayHelper.stamp(now))")
+                lines.append(contentsOf: fileChanges)
+                PfIncidentLog.append(lines)
+                for line in lines {
+                    log(line)
+                }
+            }
+            return
+        }
 
         var lines: [String] = []
         lines.append("--- the rules of the gateway are not in the filter any more ---")
@@ -777,6 +854,42 @@ final class GatewayHelper {
             }
         }
 
+        // which anchors are in the filter: the rules of everybody else are in
+        // anchors, and the name of the anchor is the name of the one who put
+        // them there
+        let anchors = GatewayFilter.anchorsSnapshot()
+        lines.append("which anchors are in the filter now:")
+        if anchors.isEmpty {
+            lines.append("  (none could be read)")
+        } else {
+            for line in anchors.split(separator: "\n") {
+                lines.append("  " + line)
+            }
+        }
+
+        // the rules of the translation: they are left out of "pfctl -s all"
+        let nat = GatewayFilter.natSnapshot()
+        lines.append("the rules of the translation now:")
+        if nat.isEmpty {
+            lines.append("  (none could be read)")
+        } else {
+            for line in nat.split(separator: "\n") {
+                lines.append("  " + line)
+            }
+        }
+
+        // what the files of the rules look like now
+        lines.append("the files of the rules:")
+        for line in self.fileSnapshotLines() {
+            lines.append("  " + line)
+        }
+        if !fileChanges.isEmpty {
+            lines.append("the files of the rules have changed since the last look:")
+            for line in fileChanges {
+                lines.append("  " + line)
+            }
+        }
+
         // whether the app itself did it: the scripts of the app put the rules
         // of the machine back when the helper is installed or taken away
         if let mark = PfTouchMark.read(), PfTouchMark.isNear(mark, to: now) {
@@ -784,12 +897,22 @@ final class GatewayHelper {
         }
 
         // who ran the tool that changes the rules
-        let toolLines = pfToolWatch.seenLines()
-        if toolLines.isEmpty {
-            lines.append("the watch of the system saw no program that changed the rules")
+        //
+        // The lines of the helper itself are left out: the helper asks the
+        // filter about itself four times every five seconds, and the answer
+        // to the question "who did it" cannot be a question of ours.
+        //
+        // It is the ledger and not the memory that is read here: the ledger
+        // has the programs that had that name at that moment - the number of
+        // the process, the number of the one that started it, the name of the
+        // user, and the whole of the command - and the memory has only the
+        // name of the program.
+        let ledgerLines = PfToolLedger.recentLinesOfOthers(limit: 10)
+        if ledgerLines.isEmpty {
+            lines.append("the watch of the system saw no program of anybody else that changed the rules")
         } else {
             lines.append("the watch of the system saw these:")
-            for line in toolLines.suffix(10) {
+            for line in ledgerLines {
                 lines.append("  " + line)
             }
         }
@@ -798,6 +921,35 @@ final class GatewayHelper {
         for line in lines {
             log(line)
         }
+
+        // The watch of the files is started for a short while.
+        //
+        // The watch of the system says which programs are run, and it does not
+        // see a program that writes the rules of the filter itself. The watch
+        // of the files does see it, and it is heavy - so it is started when
+        // something is wrong, and the one that is wrong is caught in the act
+        // the second time it does it.
+        pfToolWatch.startBurst(seconds: GatewayHelper.burstSeconds)
+    }
+
+    // Looks at the files of the rules and says what changed.
+    //
+    // The answer is the list of the changes, and it is empty when nothing
+    // changed.
+    private func noteTheFilesForTheWatch() -> [String] {
+        let states = PfWatchedFiles.allStates()
+        stateLock.lock()
+        let changes = pfFileWatch.note(states: states)
+        stateLock.unlock()
+        return changes
+    }
+
+    // What the files of the rules look like now.
+    private func fileSnapshotLines() -> [String] {
+        stateLock.lock()
+        let lines = pfFileWatch.snapshotLines()
+        stateLock.unlock()
+        return lines
     }
 
     // The gateway is taken back.

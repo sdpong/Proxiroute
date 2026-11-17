@@ -241,6 +241,20 @@ enum PfIncidentLog {
 // an answer: the line says which program ran the tool, and which program ran
 // that one.
 //
+// Two things were missing, and both of them are fixed here.
+//
+// The first one: the watch of the programs says which programs are *run*, and
+// nothing else. A program that writes the rules of the filter itself - that
+// opens /dev/pf and puts the rules in - is not seen at all by it. The watch
+// of the files is the one that sees it, and it is started for a short while
+// when something goes wrong, so that the one that is wrong is caught in the
+// act the second time it does it.
+//
+// The second one: the lines were kept in the memory of the helper, and the
+// memory is gone when the helper is restarted. Every line is written down as
+// it is seen now, so the question "who ran the tool on this machine lately"
+// has an answer even on a day when nothing went wrong.
+//
 // The watch is quiet when it cannot be started. A machine that does not let
 // the helper watch the system is a machine where the question stays open, and
 // that is said once and not every few seconds.
@@ -252,15 +266,43 @@ final class PfToolWatch {
     // the lines that mention the tool, the oldest first
     private(set) var lines: [String] = []
 
+    // the lines that mention the tool and are not about a process of ours
+    //
+    // The helper asks the filter about itself four times every five seconds,
+    // and the watch of the system sees every one of them. Those are ours, and
+    // they are kept apart: the question is who did it, and the answer cannot
+    // be a question of ours.
+    private(set) var linesOfOthers: [String] = []
+
     // the tool that watches the system
     private var process: Process?
     private var handle: FileHandle?
+
+    // the short watch of the files, which is started when something is wrong
+    private var burstProcess: Process?
+    private var burstHandle: FileHandle?
+
     private let lock = NSLock()
+
+    // where the lines go as they are seen
+    //
+    // It is the ledger of the tools, and it is a file: the lines are written
+    // down as they come in, and not only when something goes wrong.
+    var sink: ((String) -> Void)?
 
     // Starts the watch.
     //
     // The watch of the system is a program of root, and the helper is one.
     func start() {
+        self.startWatching(mode: ["exec"])
+    }
+
+    // Starts the watch with a mode of its own.
+    //
+    // The mode "exec" says which programs are run, and the mode "filesys"
+    // says which files are opened and written. The second one says much more,
+    // and it costs much more: it is the watch of the whole machine.
+    func startWatching(mode: [String]) {
         lock.lock()
         defer { lock.unlock() }
         guard process == nil else { return }
@@ -275,7 +317,7 @@ final class PfToolWatch {
         // only the programs that are run: the tool is asked for the events of
         // the programs and not for the events of the files, or it would say
         // what every program of the machine reads and writes
-        watcher.arguments = ["-w", "-f", "exec"]
+        watcher.arguments = ["-w", "-f", mode.joined(separator: ",")]
         watcher.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         watcher.standardOutput = pipe
@@ -295,6 +337,66 @@ final class PfToolWatch {
         thread.start()
     }
 
+    // Watches the files of the machine for a short while.
+    //
+    // It is the watch that sees a program that writes the rules of the filter
+    // itself instead of running the tool that writes them. It is heavy, so it
+    // is not left running: it is started when something goes wrong, and it is
+    // stopped by itself after the time it was given.
+    func startBurst(seconds: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        // one at a time: the burst is the second watch, not a third one
+        if burstProcess != nil { return }
+
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/fs_usage") else { return }
+
+        let watcher = Process()
+        watcher.executableURL = URL(fileURLWithPath: "/usr/bin/fs_usage")
+        watcher.arguments = ["-w", "-f", "filesys"]
+        watcher.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        watcher.standardOutput = pipe
+        watcher.standardError = pipe
+
+        do {
+            try watcher.run()
+        } catch {
+            lines.append("the watch of the files could not be started: \(error.localizedDescription)")
+            return
+        }
+
+        burstProcess = watcher
+        burstHandle = pipe.fileHandleForReading
+
+        let thread = Thread { [weak self] in self?.read(pipe.fileHandleForReading) }
+        thread.start()
+
+        // the burst ends by itself
+        let stopper = Thread { [weak self] in
+            for _ in 0..<max(1, seconds) {
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+            self?.stopBurst()
+        }
+        stopper.start()
+    }
+
+    // Stops the short watch of the files.
+    func stopBurst() {
+        lock.lock()
+        let watcher = burstProcess
+        let reading = burstHandle
+        burstProcess = nil
+        burstHandle = nil
+        lock.unlock()
+
+        watcher?.terminate()
+        if let reading = reading {
+            ToolRunner.close(reading)
+        }
+    }
+
     // Stops the watch.
     func stop() {
         lock.lock()
@@ -308,6 +410,7 @@ final class PfToolWatch {
         if let reading = reading {
             ToolRunner.close(reading)
         }
+        self.stopBurst()
     }
 
     // The lines that were seen, the newest last.
@@ -317,6 +420,86 @@ final class PfToolWatch {
         return lines
     }
 
+    // The lines that were seen and that are not about a process of ours.
+    func seenLinesOfOthers() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return linesOfOthers
+    }
+
+    // The name of the program that is responsible for the line.
+    //
+    // The watch of the system writes the line like this:
+    //
+    //     08:53:25.568133  execve       /sbin/pfctl   0.000815   bash.7971967
+    //
+    // The name of the program that did the thing is the last word, and the
+    // number behind it is the number of the thread that did it - not the
+    // number of the process: the shell above had the number 49320 and the
+    // thread 7971967. So the name is what says who did it.
+    //
+    // The name is cut to sixteen characters by the watch of the system, and
+    // the name of the helper is longer than that.
+    static func responsibleName(in line: String) -> String? {
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard let last = parts.last.map(String.init) else { return nil }
+        // the name and the number of the thread are in the same word
+        guard let dot = last.lastIndex(of: ".") else { return last }
+        let number = last[last.index(after: dot)...]
+        // a name that ends in a number is a name and a number; a name that
+        // does not is a name and nothing else
+        if !number.isEmpty, number.allSatisfy({ $0.isNumber }) {
+            let name = String(last[..<dot])
+            return name.isEmpty ? nil : name
+        }
+        return last
+    }
+
+    // The name of this program as the watch of the system writes it.
+    //
+    // The name is cut to sixteen characters by the watch of the system, and
+    // the name of the helper is longer than that: so it is cut here in the
+    // same way, or the helper would not recognise its own voice.
+    static let ownName: String = {
+        let name = ProcessInfo.processInfo.processName
+        return name.count > 16 ? String(name.prefix(16)) : name
+    }()
+
+    // Whether the line is about a program of ours.
+    static func isOurs(_ line: String) -> Bool {
+        guard let name = PfToolWatch.responsibleName(in: line) else { return false }
+        return name == PfToolWatch.ownName
+    }
+
+    // The line as it is written down, with the mark of whose it is.
+    static func marked(_ line: String) -> String {
+        return PfToolWatch.isOurs(line) ? "[ours] \(line)" : "[other] \(line)"
+    }
+
+    // The line in words: who did it, and what did they run.
+    static func describe(_ line: String) -> String {
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        let responsible = parts.last.map(String.init) ?? "somebody"
+        let event = parts.count >= 2 ? String(parts[1]) : "?"
+        let path = parts.count >= 3 ? String(parts[2]) : "?"
+        return "\(responsible) ran \(path) (\(event))"
+    }
+
+    // Keeps a line when it is about the rules.
+    //
+    // The watch of the system says everything the machine does, and only the
+    // lines that are about the rules are kept: the tool that changes the
+    // rules, the device the rules are put in, and the files the rules come
+    // from.
+    func record(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return }
+        if trimmed.contains("pfctl") || trimmed.contains("/dev/pf")
+            || trimmed.contains("/etc/pf.conf") || trimmed.contains("/etc/pf.anchors") {
+            keep(trimmed)
+        }
+    }
+
     // Reads what the watch of the system says.
     private func read(_ reading: FileHandle) {
         while true {
@@ -324,11 +507,7 @@ final class PfToolWatch {
             if data.isEmpty { break }
             let text = String(data: data, encoding: .utf8) ?? ""
             for line in text.split(separator: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty { continue }
-                if trimmed.contains("pfctl") || trimmed.contains("/dev/pf") {
-                    keep(trimmed)
-                }
+                self.record(String(line))
             }
         }
         ToolRunner.close(reading)
@@ -337,10 +516,24 @@ final class PfToolWatch {
     // Keeps one line, and lets the oldest ones go.
     private func keep(_ line: String) {
         lock.lock()
-        defer { lock.unlock() }
         lines.append(line)
         if lines.count > PfToolWatch.limit {
             lines.removeFirst(lines.count - PfToolWatch.limit)
         }
+        if !PfToolWatch.isOurs(line) {
+            linesOfOthers.append(line)
+            if linesOfOthers.count > PfToolWatch.limit {
+                linesOfOthers.removeFirst(linesOfOthers.count - PfToolWatch.limit)
+            }
+        }
+        let sink = self.sink
+        lock.unlock()
+
+        // The line is written down as it is seen.
+        //
+        // The memory of the helper is gone when the helper is restarted, and
+        // the one that changed the rules may do it once and never again: the
+        // line has to be in a file to be of any use the next day.
+        sink?(line)
     }
 }
