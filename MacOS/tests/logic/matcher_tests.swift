@@ -6,6 +6,7 @@ func matcher(_ p: String, _ h: String, _ pt: String) -> ProxyRule.Matcher {
 }
 var fails = 0
 func t(_ name: String, _ got: Bool, _ expected: Bool) { if got != expected { fails += 1; print("FAIL", name) } }
+func ts(_ name: String, _ got: String?, _ expected: String?) { if got != expected { fails += 1; print("FAIL", name, "got", got as Any, "expected", expected as Any) } }
 
 let chrome = ProxyRule.FlowProcess(bundleId: "com.google.Chrome", processName: "Google Chrome")
 let curl = ProxyRule.FlowProcess(bundleId: "curl-abc", processName: "curl")
@@ -50,6 +51,60 @@ t("domain exact", matcher("*", "example.com", "*").matchesHost(ip: "1.1.1.1", do
 t("list of ip and domain", matcher("*", "1.2.3.4;*.github.com", "*").matchesHost(ip: "9.9.9.9", domains: dom("api.github.com")), true)
 t("domain rule without any known name", matcher("*", "*.github.com", "*").matchesHost(ip: "9.9.9.9", domains: []), false)
 t("all hosts", matcher("*", "*", "*").matchesHost(ip: "9.9.9.9", domains: []), true)
+
+// The name that made the rule match.
+//
+// It is what the proxy that carries the traffic is told, so that the proxy can
+// route the traffic by the same name the rule was matched on. A rule that
+// matched by its address says nothing about a name, and a rule that names
+// everything says nothing either.
+ts("a rule that names a domain reports the name",
+  matcher("*", "*.github.com", "*").matchHost(ip: "1.1.1.1", domains: dom("api.github.com")).byName, "api.github.com")
+ts("the apex of a wildcard is the name as well",
+  matcher("*", "*.github.com", "*").matchHost(ip: "1.1.1.1", domains: dom("github.com")).byName, "github.com")
+ts("a rule that names an address reports no name",
+  matcher("*", "10.0.0.5", "*").matchHost(ip: "10.0.0.5", domains: dom("api.github.com")).byName, nil)
+ts("a rule that names everything reports no name",
+  matcher("*", "*", "*").matchHost(ip: "9.9.9.9", domains: dom("api.github.com")).byName, nil)
+ts("a rule that names a domain the name does not match reports no name",
+  matcher("*", "*.gitlab.com", "*").matchHost(ip: "1.1.1.1", domains: dom("api.github.com")).byName, nil)
+ts("a rule that matched by its address reports no name, even with a name at hand",
+  matcher("*", "1.1.1.1;*.github.com", "*").matchHost(ip: "1.1.1.1", domains: dom("api.github.com")).byName, nil)
+ts("the name is reported when the address does not match but the name does",
+  matcher("*", "*.github.com", "*").matchHost(ip: "9.9.9.9", domains: dom("api.github.com")).byName, "api.github.com")
+ts("no name at all reports no name",
+  matcher("*", "*.github.com", "*").matchHost(ip: "9.9.9.9", domains: []).byName, nil)
+t("the matching is the same as it was",
+  matcher("*", "*.github.com", "*").matchHost(ip: "9.9.9.9", domains: dom("api.github.com")).matched, true)
+t("a rule that does not match says so",
+  matcher("*", "*.gitlab.com", "*").matchHost(ip: "9.9.9.9", domains: dom("api.github.com")).matched, false)
+
+// The two pieces together: the name the rule matched is the name the proxy
+// server is told.
+//
+// The rule that took the traffic says "*.binance.com", the answer of the dns
+// proxy is eight minutes old, and the policy says the proxy server resolves
+// the name. The proxy has to be given the name: a proxy that routes by name -
+// Clash and its own rules, for one - cannot match a rule of its own against
+// an address.
+var remotePolicy = DNSPolicy()
+remotePolicy.mode = .remote
+let binanceRule = matcher("*", "*.binance.com", "*")
+let binanceMatch = binanceRule.matchHost(ip: "108.160.170.44", domains: dom("accounts.binance.com"))
+t("the name the rule matched is the name the proxy is told",
+  ProxyTargetName.decide(destination: "108.160.170.44",
+                         matchedByRule: binanceMatch.byName,
+                         newest: (name: "accounts.binance.com", age: 845.0),
+                         policy: remotePolicy,
+                         sendDomain: true) == "accounts.binance.com",
+  true)
+t("without the name of the rule the policy still sends the name of the map",
+  ProxyTargetName.decide(destination: "108.160.170.44",
+                         matchedByRule: nil,
+                         newest: (name: "accounts.binance.com", age: 845.0),
+                         policy: remotePolicy,
+                         sendDomain: true) == "accounts.binance.com",
+  true)
 
 // whether the rule names the programs it is for. it decides what the proxy
 // server is told about the traffic: a rule without a program filter says that

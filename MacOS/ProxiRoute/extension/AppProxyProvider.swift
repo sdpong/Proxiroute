@@ -368,16 +368,26 @@ extension ProxyRule {
             return false
         }
 
-        func matchesHost(ip: String, domains: [(name: String, chars: [Character])]) -> Bool {
-            if hostAll { return true }
+        // The host filter of the rule, and what made it match.
+        //
+        // The name is there when a name made it match: a rule that says
+        // "*.binance.com" is about that name, and the proxy that carries the
+        // traffic has to be told the name too. A proxy that is given only the
+        // address cannot route the traffic by the name of the rule.
+        func matchHost(ip: String, domains: [(name: String, chars: [Character])]) -> (matched: Bool, byName: String?) {
+            if hostAll { return (true, nil) }
             for p in hostPatterns {
-                if ProxyRule.matchIPPattern(p.raw, ipString: ip) { return true }
+                if ProxyRule.matchIPPattern(p.raw, ipString: ip) { return (true, nil) }
                 for d in domains {
-                    if ProxyRule.globMatch(p.glob, d.chars) { return true }
-                    if let apex = p.apex, d.name == apex { return true }
+                    if ProxyRule.globMatch(p.glob, d.chars) { return (true, d.name) }
+                    if let apex = p.apex, d.name == apex { return (true, d.name) }
                 }
             }
-            return false
+            return (false, nil)
+        }
+
+        func matchesHost(ip: String, domains: [(name: String, chars: [Character])]) -> Bool {
+            return matchHost(ip: ip, domains: domains).matched
         }
 
         func matchesPort(_ port: UInt16) -> Bool {
@@ -527,6 +537,19 @@ class AppProxyProvider: NETransparentProxyProvider {
     private var rules: [CompiledRule] = []
     private let rulesLock = NSLock()
     private var nextRuleId: UInt32 = 1
+
+    // The rule that matched, with what the matcher knows about it.
+    //
+    // The name is the name that made the rule match, when a name made it
+    // match. It is what the proxy that carries the traffic is told, so that
+    // the proxy can route the traffic by the same name the rule was matched
+    // on. A proxy that is given the address alone routes it by the address,
+    // and a rule of the proxy that names the site never sees the traffic.
+    private struct RuleMatch {
+        let rule: ProxyRule
+        let matcher: ProxyRule.Matcher
+        let byName: String?
+    }
     
     private struct StoredProxyConfig {
         let type: String
@@ -1843,6 +1866,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         // skipped whenever no proxy was configured, so a lone BLOCK rule did nothing)
         let matched = findMatchingRule(bundleId: processPath, processName: processName, path: identity?.path, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
         let matchedRule = matched?.rule
+        // The name that made the rule match, when a name made it match. It is
+        // what the proxy is told about the destination, so that the proxy can
+        // route the traffic by the same name the rule was matched on.
+        let matchedName = matched?.byName
         // The global mode sits above the rules: everything goes one way and the
         // rules are not looked at. It is the switch a "routing mode" is.
         let route = currentRouteOptions()
@@ -1963,7 +1990,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                         diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: "WARN")
                     }
                     sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: chainLabel(walk), rule: decidingRuleId)
-                    proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: walk, appIdentity: appIdentity)
+                    proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: walk, appIdentity: appIdentity, matchedName: matchedName)
                     return true
                 }
 
@@ -1975,7 +2002,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     return false
                 }
                 sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: proxyLabel(config), rule: decidingRuleId)
-                proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: [ChainHop(id: action, config: config, sendAppId: config.sendAppId)], appIdentity: appIdentity)
+                proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: [ChainHop(id: action, config: config, sendAppId: config.sendAppId)], appIdentity: appIdentity, matchedName: matchedName)
                 return true
             }
         } else {
@@ -3124,8 +3151,9 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
     
     // how long a DNS answer stays good enough to name a destination for the proxy
-    private static let dnsNameMaxAge: TimeInterval = 300
-
+    // is the question of ProxyTargetName: the rule that took the traffic and
+    // the DNS policy have the last word there, not the age of the answer.
+    
     // a connection walks through the proxies of a chain, one after the other.
     // the last hop is the one that talks to the destination, the hops before it
     // are asked to open a tunnel to the next proxy.
@@ -3134,7 +3162,7 @@ class AppProxyProvider: NETransparentProxyProvider {
     // A proxy server that refuses the authentication it was offered makes the
     // whole chain walk again without the id: the walk uses one connection, so
     // a hop that is in the middle of it cannot be asked again on its own.
-    private func proxyTCPFlow(_ flow: NEAppProxyTCPFlow, destination originalDestination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], appIdentity: ProxyAppIdentity.Payload?, allowAppIdRetry: Bool = true) {
+    private func proxyTCPFlow(_ flow: NEAppProxyTCPFlow, destination originalDestination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], appIdentity: ProxyAppIdentity.Payload?, matchedName: String? = nil, allowAppIdRetry: Bool = true) {
         guard let first = hops.first else {
             log("A chain has no proxy in it", level: "ERROR")
             flow.closeReadWithError(FlowFailure.refused)
@@ -3148,21 +3176,21 @@ class AppProxyProvider: NETransparentProxyProvider {
         // the proxy server does not want the authentication the id needs, so the walk
         // starts again without it. it happens once: the second refusal ends the flow.
         let onAuthRefused: ((UpstreamConnection) -> Void)? = allowAppIdRetry ? { [weak self] connection in
-            self?.retryChainWithoutAppId(flow, connection: connection, destination: originalDestination, displayDestination: displayDestination, port: port, process: process, hops: hops)
+            self?.retryChainWithoutAppId(flow, connection: connection, destination: originalDestination, displayDestination: displayDestination, port: port, process: process, hops: hops, matchedName: matchedName)
         } : nil
-        connectHop(flow: flow, proxyConnection: proxyConnection, hops: hops, index: 0, destination: originalDestination, port: port, appIdentity: appIdentity, onAuthRefused: onAuthRefused)
+        connectHop(flow: flow, proxyConnection: proxyConnection, hops: hops, index: 0, destination: originalDestination, port: port, appIdentity: appIdentity, matchedName: matchedName, onAuthRefused: onAuthRefused)
     }
 
     // The walk again, without the application id.
     //
     // The connection that was refused is given up, but the flow stays open: the new
     // walk needs it, and it uses a connection of its own.
-    private func retryChainWithoutAppId(_ flow: NEAppProxyTCPFlow, connection: UpstreamConnection, destination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop]) {
+    private func retryChainWithoutAppId(_ flow: NEAppProxyTCPFlow, connection: UpstreamConnection, destination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], matchedName: String? = nil) {
         abandonConnection(connection)
         let withoutId = hops.map { hop in
             ChainHop(id: hop.id, config: hop.config, sendAppId: false)
         }
-        proxyTCPFlow(flow, destination: destination, displayDestination: displayDestination, port: port, process: process, hops: withoutId, appIdentity: nil, allowAppIdRetry: false)
+        proxyTCPFlow(flow, destination: destination, displayDestination: displayDestination, port: port, process: process, hops: withoutId, appIdentity: nil, matchedName: matchedName, allowAppIdRetry: false)
     }
 
     // The connection is given up, but the flow it belongs to stays open.
@@ -3179,7 +3207,7 @@ class AppProxyProvider: NETransparentProxyProvider {
 
     // the handshake with one hop of the chain. the tunnel it opens is either the
     // way to the next proxy or, for the last hop, the way to the destination.
-    private func connectHop(flow: NEAppProxyTCPFlow, proxyConnection: UpstreamConnection, hops: [ChainHop], index: Int, destination: String, port: UInt16, appIdentity: ProxyAppIdentity.Payload?, onAuthRefused: ((UpstreamConnection) -> Void)? = nil) {
+    private func connectHop(flow: NEAppProxyTCPFlow, proxyConnection: UpstreamConnection, hops: [ChainHop], index: Int, destination: String, port: UInt16, appIdentity: ProxyAppIdentity.Payload?, matchedName: String? = nil, onAuthRefused: ((UpstreamConnection) -> Void)? = nil) {
         guard index < hops.count else { return }
         let hop = hops[index]
         let config = hop.config
@@ -3192,21 +3220,25 @@ class AppProxyProvider: NETransparentProxyProvider {
             // "let proxy resolve DNS", per proxy like the windows app: when the app
             // resolved this address through our DNS proxy, ask the proxy for the name
             // (socks5 domain address / CONNECT host:port) and fall back to the ip
-            if IPv4Address(destination) != nil || IPv6Address(destination) != nil,
-               let name = DNSMapStore.shared.latestDomain(forIP: destination, maxAge: AppProxyProvider.dnsNameMaxAge) {
-                // the DNS policy has the last word: in local mode the proxy server
-                // must not resolve names, in remote mode it must, and leak protection
-                // forces the name even when the proxy's own setting says otherwise
-                let addressing = DNSPolicyStore.shared.policy.addressing(for: name)
-                let sendName: Bool
-                switch addressing {
-                case .some(.hostname): sendName = true
-                case .some(.address): sendName = false
-                case .none: sendName = config.sendDomain
-                }
-                if sendName {
-                    targetHost = name
-                }
+            //
+            // The name is not only the one of a fresh answer. The rule that took
+            // the traffic may name it, and the DNS policy says who resolves it:
+            // when the proxy server resolves it, the answer of this machine is
+            // not used at all, and how old it is does not matter.
+            //
+            // Before, an answer that was older than five minutes was not used any
+            // more, and the proxy was given the address alone. The rules were
+            // matched on the names of the map whatever their age, so the traffic
+            // still went to the proxy the rule named - and the proxy, which
+            // routes by name, could no longer tell which site it was carrying:
+            // it fell into its default group, and the site saw another country.
+            let newest = DNSMapStore.shared.newestDomain(forIP: destination)
+            if let name = ProxyTargetName.decide(destination: destination,
+                                                  matchedByRule: matchedName,
+                                                  newest: newest,
+                                                  policy: DNSPolicyStore.shared.policy,
+                                                  sendDomain: config.sendDomain) {
+                targetHost = name
             }
         } else {
             // an intermediate hop is asked to open a tunnel to the next proxy.
@@ -3222,7 +3254,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             if index + 1 < hops.count {
                 // only a socks5 proxy may sit in the middle of a chain, so there
                 // is never a leftover to carry over
-                self.connectHop(flow: flow, proxyConnection: proxyConnection, hops: hops, index: index + 1, destination: destination, port: port, appIdentity: appIdentity, onAuthRefused: onAuthRefused)
+                self.connectHop(flow: flow, proxyConnection: proxyConnection, hops: hops, index: index + 1, destination: destination, port: port, appIdentity: appIdentity, matchedName: matchedName, onAuthRefused: onAuthRefused)
             } else {
                 self.relayData(clientFlow: flow, proxyConnection: proxyConnection, initialData: leftover)
             }
@@ -3626,7 +3658,7 @@ class AppProxyProvider: NETransparentProxyProvider {
     //
     // The matcher is needed as well: whether the rule names the programs it is
     // for decides what the proxy server is told about the traffic.
-    private func findMatchingRule(bundleId: String, processName: String?, path: String?, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> CompiledRule? {
+    private func findMatchingRule(bundleId: String, processName: String?, path: String?, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> RuleMatch? {
         rulesLock.lock()
         let currentRules = rules
         rulesLock.unlock()
@@ -3635,7 +3667,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName, path: path)
         let domainChars = domains.map { (name: $0, chars: Array($0)) }
 
-        var wildcardRule: CompiledRule? = nil
+        var wildcardRule: RuleMatch? = nil
 
         for (rule, m) in currentRules {
             guard rule.enabled else { continue }
@@ -3647,27 +3679,31 @@ class AppProxyProvider: NETransparentProxyProvider {
             if m.processAll {
                 if m.hasHostFilter || m.hasPortFilter {
                     // udp has no destination here, so a filtered wildcard can't match
-                    if checkIpPort, m.matchesHost(ip: destination, domains: domainChars), m.matchesPort(port) {
-                        return (rule, m)
+                    if checkIpPort {
+                        let host = m.matchHost(ip: destination, domains: domainChars)
+                        if host.matched && m.matchesPort(port) {
+                            return RuleMatch(rule: rule, matcher: m, byName: host.byName)
+                        }
                     }
                     continue
                 }
 
                 // pure wildcard, keep the first one as a fallback
                 if wildcardRule == nil {
-                    wildcardRule = (rule, m)
+                    wildcardRule = RuleMatch(rule: rule, matcher: m, byName: nil)
                 }
                 continue
             }
 
             if m.matchesProcess(flowProcess) {
                 if checkIpPort {
-                    if m.matchesHost(ip: destination, domains: domainChars) && m.matchesPort(port) {
-                        return (rule, m)
+                    let host = m.matchHost(ip: destination, domains: domainChars)
+                    if host.matched && m.matchesPort(port) {
+                        return RuleMatch(rule: rule, matcher: m, byName: host.byName)
                     }
                 } else {
                     // udp matches on process alone
-                    return (rule, m)
+                    return RuleMatch(rule: rule, matcher: m, byName: nil)
                 }
             }
         }

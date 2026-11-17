@@ -38,6 +38,17 @@ s.record(domain: "a.example.com", ips: ["1.1.1.1"], now: 500)
 t("a fresh answer refreshes the age", s.latestDomain(forIP: "1.1.1.1", maxAge: 300, now: 600) == "a.example.com")
 t("unknown address gives nil so the caller sends the ip", s.latestDomain(forIP: "8.8.4.4", maxAge: 300, now: 600) == nil)
 
+// the newest name of an address and the age of the answer behind it.
+//
+// The name is there whatever the age of the answer: a rule that says
+// "*.binance.com" is matched on it long after the answer came, and the proxy
+// that carries the traffic has to be told the same name.
+t("the newest name is there with its age", s.newestDomain(forIP: "1.1.1.1", now: 600)?.name == "a.example.com")
+t("the age of the answer is told too", s.newestDomain(forIP: "1.1.1.1", now: 600)?.age == 100)
+t("the newest name is there even when the answer is old", s.newestDomain(forIP: "1.1.1.1", now: 5000)?.name == "a.example.com")
+t("the age grows with the time", s.newestDomain(forIP: "1.1.1.1", now: 5000)?.age == 4500)
+t("an unknown address has no newest name", s.newestDomain(forIP: "8.8.4.4", now: 600) == nil)
+
 // the same address can be written in more than one way. the dns answer spells
 // an ipv6 address out in full, the flow spells it the short way, and both have
 // to become the same key or the map is never found again
@@ -50,6 +61,8 @@ t("the map is found with the short form", s.latestDomain(forIP: "fd00:696e::ffff
 t("the map is found with the long form", s.latestDomain(forIP: "fd00:696e:0:0:0:ffff:0:38", maxAge: 300, now: 2000) == "api.dia.es")
 s.record(domain: "api.dia.es", ips: ["0.0.0.56"], now: 2000)
 t("a fake ipv4 address is found", s.latestDomain(forIP: "0.0.0.56", maxAge: 300, now: 2000) == "api.dia.es")
+t("the newest name of an ipv6 address is found as well", s.newestDomain(forIP: "fd00:696e::ffff:0:38", now: 2000)?.name == "api.dia.es")
+t("the newest name of an ipv6 address has its age", s.newestDomain(forIP: "fd00:696e::ffff:0:38", now: 2100)?.age == 100)
 
 // names come out of DNS packets, only plain host names may reach a proxy
 let good = ["example.com", "a-b.c_d.example.org", "xn--bcher-kva.example", "localhost", "a"]

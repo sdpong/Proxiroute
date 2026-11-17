@@ -140,15 +140,27 @@ final class DNSMapStore {
         return domains.reversed().map { $0.name }
     }
 
+    // The newest name for this address, and how old the answer that mentioned
+    // it is.
+    //
+    // The age is what a caller needs when a name is only good while the answer
+    // is fresh. A name that is older than that is still the name of the
+    // address as far as the rules are concerned: they match on it whatever its
+    // age, and a rule that says "*.binance.com" is about that name.
+    func newestDomain(forIP ip: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (name: String, age: TimeInterval)? {
+        readMirrorIfStale()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let newest = map[DNSMapStore.canonicalAddress(ip)]?.last else { return nil }
+        return (newest.name, now - newest.seen)
+    }
+
     // the name a proxy should get instead of the ip ("let proxy resolve DNS"). the
     // newest name for this address, only if a DNS answer mentioned it within maxAge
     // seconds (the windows app uses the same 5 minutes), and only if it is a
     // plain host name that is safe to put in a CONNECT line
     func latestDomain(forIP ip: String, maxAge: TimeInterval, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
-        readMirrorIfStale()
-        lock.lock()
-        defer { lock.unlock() }
-        guard let newest = map[DNSMapStore.canonicalAddress(ip)]?.last, now - newest.seen <= maxAge,
+        guard let newest = newestDomain(forIP: ip, now: now), newest.age <= maxAge,
               DNSMapStore.isSafeHostname(newest.name) else { return nil }
         return newest.name
     }
