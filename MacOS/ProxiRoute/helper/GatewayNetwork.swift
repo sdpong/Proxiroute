@@ -57,6 +57,34 @@ enum GatewayNetwork {
         return Info(address: address, subnet: subnet)
     }
 
+    // Every address of one interface.
+    //
+    // The gateway has to know which addresses the card of the clients has
+    // now: the rules of the filter point at one of them, and a rule that
+    // points at an address the card does not have any more sends the traffic
+    // of the clients nowhere.
+    static func addresses(ofInterface name: String) -> [String] {
+        var out: [String] = []
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return out }
+        defer { freeifaddrs(pointer) }
+
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = current {
+            let ifa = entry.pointee
+            let interface = String(cString: ifa.ifa_name)
+            if interface == name, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET),
+               let address = host(of: ifa.ifa_addr), address != loopback {
+                out.append(address)
+            }
+            current = ifa.ifa_next
+        }
+
+        // the same address may be there twice
+        var seen = Set<String>()
+        return out.filter { seen.insert($0).inserted }
+    }
+
     // Every address of this machine.
     //
     // The rules of the gateway have to keep the traffic of this machine out

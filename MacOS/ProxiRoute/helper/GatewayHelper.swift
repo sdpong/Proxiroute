@@ -687,14 +687,25 @@ final class GatewayHelper {
         let armed = gatewayEnabled
         let address = redirectAddress
         let port = redirectPort
+        let card = interface ?? ""
         stateLock.unlock()
 
         // nothing is watched while the gateway is off: there is nothing to
         // take back, and nothing may be touched
         guard armed, let address, let port else { return }
 
-        switch isListening(address: address, port: port) {
-        case .some(true):
+        // Where is the app waiting for the traffic of the network?
+        //
+        // The card may have been given another address, and the app may have
+        // moved to it: the app is still there, and a gateway that is taken
+        // back because the app moved would be worse than a gateway whose
+        // rules point at an address of the past.
+        let cardAddresses = card.isEmpty ? [] : GatewayNetwork.addresses(ofInterface: card)
+        let appAddress = whereTheAppIsWaiting(port: port, rulesAddress: address,
+                                              cardAddresses: cardAddresses)
+
+        switch appAddress {
+        case .some(let where_):
             stateLock.lock()
             watchdogMisses = 0
             stateLock.unlock()
@@ -705,20 +716,30 @@ final class GatewayHelper {
             //
             // The question is asked of the filter itself, and the keeper
             // decides what is done with the answer.
-            keepTheRulesInPlace(address: address, port: port)
-        case .some(false):
-            stateLock.lock()
-            watchdogMisses += 1
-            let misses = watchdogMisses
-            stateLock.unlock()
-            if misses >= GatewayHelper.watchdogMissesAllowed {
-                takeTheGatewayBack()
-            }
+            keepTheRulesInPlace(address: address, port: port, appAddress: where_)
         case .none:
-            // The helper cannot tell, and it does not say that nobody is
-            // there: a gateway that is taken back because the helper could
-            // not look is worse than a gateway that stays.
-            break
+            // The table of the sockets does not show everything. The sure way
+            // is a connection to the address the rules point at.
+            switch isListening(address: address, port: port) {
+            case .some(true):
+                stateLock.lock()
+                watchdogMisses = 0
+                stateLock.unlock()
+                keepTheRulesInPlace(address: address, port: port, appAddress: nil)
+            case .some(false):
+                stateLock.lock()
+                watchdogMisses += 1
+                let misses = watchdogMisses
+                stateLock.unlock()
+                if misses >= GatewayHelper.watchdogMissesAllowed {
+                    takeTheGatewayBack()
+                }
+            case .none:
+                // The helper cannot tell, and it does not say that nobody is
+                // there: a gateway that is taken back because the helper could
+                // not look is worse than a gateway that stays.
+                break
+            }
         }
     }
 
@@ -736,7 +757,17 @@ final class GatewayHelper {
     // rules are only put back when they are really gone, and putting them
     // back reads the rules of the filter again - which drops the connections
     // that are open.
-    private func keepTheRulesInPlace(address: String, port: Int) {
+    private func keepTheRulesInPlace(address: String, port: Int, appAddress: String?) {
+        // What is known now: the rules the gateway was turned on with, the
+        // addresses the card has now, the network of the clients now, and the
+        // address the app is waiting on.
+        let facts = theFacts(rulesAddress: address, appAddress: appAddress)
+
+        // The address the rules should point at: where the app is waiting,
+        // when that is an address of the card; otherwise the address they
+        // point at now.
+        let wanted = facts.appAddress.flatMap { facts.cardAddresses.contains($0) ? $0 : nil } ?? facts.armedAddress
+
         // The question is asked of the filter, and it is asked again at once
         // when the first answer says that the rules are gone.
         //
@@ -746,9 +777,9 @@ final class GatewayHelper {
         // next one - the traffic of the clients goes straight to the router
         // of the network while they are not there, and every second of that
         // is a second of a broken network.
-        var inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+        var inPlace = GatewayFilter.rulesInPlace(address: wanted, port: port)
         if !inPlace {
-            inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+            inPlace = GatewayFilter.rulesInPlace(address: wanted, port: port)
         }
 
         // The watch sees every answer, and it writes down what it sees when
@@ -769,27 +800,105 @@ final class GatewayHelper {
 
         guard decision == .putBack else { return }
 
-        // the rules that are put back are the ones the gateway was turned on
-        // with: the network of the clients is read again by the app, and the
-        // app turns the gateway off and on when it changes
         stateLock.lock()
-        let rules = armedRules
+        let armed = armedRules
         stateLock.unlock()
-        guard let rules else { return }
+        guard let armed else { return }
+
+        // Which rules are put back.
+        //
+        // The rules the gateway was turned on with name the address this
+        // machine had at that moment. When the card has been given another
+        // address, those rules point at a place where nobody waits, and
+        // putting them back sends the traffic of the clients nowhere.
+        //
+        // So the rules that are put back are the ones that are right now:
+        // the rules of the gateway, made again for the address the app is
+        // waiting on, or - when nobody is waiting on an address of the card -
+        // nothing at all.
+        let rules: GatewayFilter.Rules
+        let what: String
+        switch GatewayRulesPlan.decide(facts) {
+        case .theArmedRules:
+            rules = armed
+            what = "the rules the gateway was turned on with"
+        case .rulesFor(let newAddress, let subnet):
+            rules = GatewayFilter.Rules(interface: armed.interface,
+                                        address: newAddress,
+                                        subnet: subnet,
+                                        redirectPort: armed.redirectPort,
+                                        // the addresses of this machine are
+                                        // read again: the machine may have
+                                        // been given another one
+                                        ownAddresses: GatewayNetwork.addresses(),
+                                        proxyAddresses: armed.proxyAddresses)
+            what = "rules made again for \(newAddress)"
+        case .nothing(let reason):
+            log("The rules of the gateway were not put back: \(reason).")
+            return
+        }
 
         switch GatewayFilter.enable(rules: rules) {
         case .success:
-            log("The rules of the gateway were put in place again: the machine had taken them back.")
+            log("The rules of the gateway were put in place again: \(what).")
+            // The helper now remembers the rules that are in place, so that
+            // the next look asks the filter about the address they point at.
+            stateLock.lock()
+            armedRules = rules
+            redirectAddress = rules.address
+            stateLock.unlock()
             // The question is asked again at once: a question that still says
             // that the rules are gone after they have just been put there by
             // this very helper is a question that cannot be believed.
-            let afterwards = GatewayFilter.rulesInPlace(address: address, port: port)
+            let afterwards = GatewayFilter.rulesInPlace(address: rules.address, port: port)
             stateLock.lock()
             rulesKeeper.noteTheRulesWerePutBack(rulesInPlaceAfterwards: afterwards, now: Date())
             stateLock.unlock()
         case .failure(let failure):
             log("The rules of the gateway could not be put in place again: \(failure.reason)")
         }
+    }
+
+    // What is known now about the rules, about the card and about the app.
+    private func theFacts(rulesAddress: String, appAddress: String?) -> GatewayRulesPlan.Facts {
+        stateLock.lock()
+        let armed = armedRules
+        let card = interface ?? ""
+        stateLock.unlock()
+
+        let cardAddresses = card.isEmpty ? [] : GatewayNetwork.addresses(ofInterface: card)
+        let cardSubnet = card.isEmpty ? "" : (GatewayNetwork.info(interface: card)?.subnet ?? "")
+
+        return GatewayRulesPlan.Facts(
+            armedAddress: armed?.address ?? rulesAddress,
+            armedSubnet: armed?.subnet ?? "",
+            cardAddresses: cardAddresses,
+            cardSubnet: cardSubnet,
+            appAddress: appAddress)
+    }
+
+    // Where is the app waiting for the traffic of the network?
+    //
+    // The answer is the address it is waiting on, or nothing when nobody is
+    // waiting. The table of the sockets is read first: it is cheap and it has
+    // no effect on anybody.
+    //
+    // The address the rules point at counts as well: the app may still be
+    // waiting there while the card has been given another address, and a
+    // gateway that is taken back because the app has not moved yet is worse
+    // than a gateway whose rules point at an address of the past.
+    private func whereTheAppIsWaiting(port: Int, rulesAddress: String,
+                                      cardAddresses: [String]) -> String? {
+        let waiting = waitingAddresses(on: port)
+        if waiting.contains(where: { $0 == rulesAddress || $0 == "*" || $0 == "0.0.0.0" || $0 == "::" }) {
+            return rulesAddress
+        }
+        // The app may have moved to another address of the card: it is still
+        // there, and the rules have to follow it.
+        if let onCard = waiting.first(where: { cardAddresses.contains($0) }) {
+            return onCard
+        }
+        return nil
     }
 
     // The watch of the rules of the filter.
