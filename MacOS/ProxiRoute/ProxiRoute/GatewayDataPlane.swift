@@ -1025,8 +1025,24 @@ final class GatewayDataPlane {
     }
 
     // The host of an http request.
+    //
+    // The headers of a request are text, and the body that may follow them
+    // is not: a request that carries a key or a picture is not text from the
+    // first byte to the last one.
+    //
+    // A reading that gives up on a byte that is not text throws the whole
+    // message away, and with it the name of the place the client wanted to
+    // go - and the gateway then closes the connection of a client that did
+    // nothing wrong. It was measured on the nineteenth of November: the
+    // phone of the network sent a POST of WeChat whose body was not text,
+    // and the gateway closed the connection three seconds later with "the
+    // name of the place is not in the first message".
+    //
+    // So the headers are taken and the body is left where it is: the message
+    // is cut where the headers end, and what is left is read without giving
+    // up on a byte.
     private static func httpHost(in first: Data) -> String? {
-        let text = String(data: first.prefix(2048), encoding: .utf8) ?? ""
+        let text = String(decoding: headers(of: first), as: UTF8.self)
         let verbs = ["GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "DELETE ", "PATCH "]
         guard verbs.contains(where: { text.hasPrefix($0) }) else { return nil }
         for line in text.split(separator: "\r\n") {
@@ -1039,6 +1055,18 @@ final class GatewayDataPlane {
             return host.isEmpty ? nil : host.lowercased()
         }
         return nil
+    }
+
+    // The headers of a message, without the body that may follow them.
+    //
+    // The headers end where the empty line is. A message that has not been
+    // read whole has no empty line yet, and what there is then is used as it
+    // is - the name of the place is looked for in it, and the bytes that
+    // were read are the bytes that are sent on.
+    private static func headers(of first: Data) -> Data {
+        let limited = Data(first.prefix(2048))
+        guard let end = limited.range(of: Data([13, 10, 13, 10]))?.lowerBound else { return limited }
+        return limited.subdata(in: 0..<end)
     }
 
     // The question to the helper.

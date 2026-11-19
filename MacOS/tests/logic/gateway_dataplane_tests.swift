@@ -450,4 +450,70 @@ check(GatewayDataPlane.name(in: Data("GET / HTTP/1.1\r\nHost: example.com:443\r\
 check(GatewayDataPlane.name(in: clientHello(nil)) == nil,
       "a first message that says no name has no name in it")
 
+// A request that carries a body that is not text.
+//
+// The headers of a request are text, and the body that may follow them is
+// not: a request that carries a key or a picture is not text from the first
+// byte to the last one.
+//
+// A reading that gives up on a byte that is not text throws the whole
+// message away, and with it the name of the place the client wanted to go -
+// and the gateway then closes the connection of a client that did nothing
+// wrong. It was measured on the nineteenth of November: the phone of the
+// network sent a POST of WeChat whose body was not text, and the gateway
+// closed the connection three seconds later with "the name of the place is
+// not in the first message".
+//
+// The bytes below are the first message of that phone, taken out of the
+// capture: the headers as they were, and the first four bytes of the body.
+var withBody = Data("POST /mmtls/0ed08f50 HTTP/1.1\r\nAccept: */*\r\nConnection: close\r\n"
+    .utf8)
+withBody += Data("Content-Length: 531\r\nContent-Type: application/octet-stream\r\n".utf8)
+withBody += Data("Host: dns.weixin.qq.com.cn\r\nUser-Agent: MicroMessenger Client\r\n\r\n".utf8)
+withBody += Data([0x19, 0xf1, 0x04, 0x00])
+check(GatewayDataPlane.name(in: withBody) == "dns.weixin.qq.com.cn",
+      "the host of a request whose body is not text is still the name of the place")
+
+// The same, with the body of the message of the phone: the whole first
+// message of that POST is in the capture, and it is not text either.
+check(GatewayDataPlane.name(in: Data([0x50, 0x4f, 0x53, 0x54]) + Data([0x19, 0xf1, 0x04, 0x00])) == nil,
+      "a message that is not a request at all has no name in it")
+
+// A body cannot say where the connection goes.
+//
+// The headers say where the client wanted to go, and the body does not. A
+// reading that looks at the body as well lets a client say it twice - and
+// the second time in a place it chose.
+var withBodyHost = Data("POST /x HTTP/1.1\r\nContent-Length: 22\r\n\r\n".utf8)
+withBodyHost += Data("\r\nHost: evil.example".utf8)
+check(GatewayDataPlane.name(in: withBodyHost) == nil,
+      "a body cannot say where the connection goes")
+
+// The first message of that phone, byte for byte.
+//
+// These are the seven hundred and sixty-one bytes that were in the capture
+// of the nineteenth of November, and nothing of them was changed: the
+// headers of a POST of WeChat and the beginning of its body. The name of
+// the place is in the headers, and the body is not text - and a reading
+// that gives up on a byte that is not text loses the name with it.
+let captured = [
+    "UE9TVCAvbW10bHMvMGVkMDhmNTAgSFRUUC8xLjENCkFjY2VwdDogKi8qDQpDYWNoZS1Db250",
+    "cm9sOiBuby1jYWNoZQ0KQ29ubmVjdGlvbjogY2xvc2UNCkNvbnRlbnQtTGVuZ3RoOiA1MzEN",
+    "CkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtDQpIb3N0OiBkbnMud2Vp",
+    "eGluLnFxLmNvbS5jbg0KVXBncmFkZTogbW10bHMNClVzZXItQWdlbnQ6IE1pY3JvTWVzc2Vu",
+    "Z2VyIENsaWVudA0KDQoZ8QQAoQAAAJ0BBPEBAKhcMptAm61BGfKimAemvzKxpxySiVT9z7Ve",
+    "S8jn618eJGr+jsYAAABvAQAAAGoADwEAAABjAQAJOoAAAAAAAEgADNRGEbKooXrBHSyGsABI",
+    "d55V5Reb9a3nKRqavF8u2gV5v+OqS/FwSUAtEcrJ7ujelsMe7ZA/2wRQbRBpqA+tugNXXI6k",
+    "oLD5Px28bf2bPJ62vBaNbrBDGfEEACRQSh2R2JqPwz0BPoTIyv87uYe9gws1t2MEv+7unDHL",
+    "rUX9iV4X8QQBIwCC/lvN3ojQvHfhlTj954TjMwjBQDv8MdlF8a+atXvS/Knk8k6Vkv4m2pVv",
+    "h1BIix0cl4xjdkNaIywkEGmqri4wGrTgz7w/i1LMoITcEwWEOE4C3lflkTMETnoWsZXaTuxi",
+    "O5BGJjLE5r6Z0xR2jB/jg678uWKOIyG/9F/4KnVEZe2nvDYcYaVE5XCvFVVczihXztxpsc1Q",
+    "WyKDDNgyU2dOuY8eDT6tL6Dhbv97/OSCXdE09P1VTrS1L3wDHpoCUv81rnWjfMfVZg5rN+z5",
+    "RMUEQ+FpghQH+kDtFDCZA/MLmPNYigjmNoWEVeassq1zqBFUX5+G0UEDhnRYx6g1BrDj7Ipk",
+    "tuE49wOe+J+z2ezSTx9UoiXsrsVNCPcRak1KInGIiBXxBAAXKQaHk5OC8TpzMBvQszonO0TQ",
+    "X6bxXL8=",
+].joined()
+check(GatewayDataPlane.name(in: Data(base64Encoded: captured) ?? Data()) == "dns.weixin.qq.com.cn",
+      "the host in the first message of the phone of the network is found")
+
 print("gateway data plane tests: ALL PASS")
