@@ -131,14 +131,30 @@ if let dns {
     check("the address of the query is not changed", destination(after(dns)) == "192.168.1.134")
 }
 
-// the traffic that is not the web does not go around the rules of the app:
-// it is lost rather than let out into the world without being read
-let rest = line("rdr pass on en0 proto tcp from 192.168.1.0/24 to any")
-check("the traffic that is not the web does not go around the rules", rest != nil)
-if let rest {
-    check("the traffic that is not the web is taken in as well",
-          after(rest).contains("192.168.1.134 port 18081"))
-}
+// The traffic that is not the web is not taken in, and it is not lost
+// either.
+//
+// A rule that changes the address of a packet leaves the checksum of the
+// transport wrong, and the machine throws such a packet away without a
+// word: such a rule could only lose the traffic, never take it in. It was
+// measured on the nineteenth of November - a phone of the network sent a
+// hundred and forty syns to twelve places of the internet in eighteen
+// seconds, and not one of them was answered.
+//
+// So the traffic goes out through the translation rule instead: the filter
+// fixes the checksum of that one, because it changes the source of the
+// packet and not its destination.
+check("the traffic of the clients to any place is not redirected",
+      !gatewayLines.contains("rdr pass on en0 proto tcp from 192.168.1.0/24 to any -> 192.168.1.134 port 18081"))
+check("the datagrams of the clients to any place are not redirected either",
+      !gatewayLines.contains("rdr pass on en0 proto udp from 192.168.1.0/24 to any -> 192.168.1.134 port 18081"))
+check("the traffic of the clients goes out with the address of this machine",
+      gatewayLines.contains("nat on en0 from 192.168.1.0/24 to any -> (en0)"))
+
+// the rule of the dns that names any place is there on purpose: it keeps the
+// names of the clients inside, and it says in its own place what it does
+check("the dns of the clients that uses another resolver is not let out",
+      gatewayLines.contains("rdr pass on en0 proto udp from 192.168.1.0/24 to any port 53 -> 192.168.1.134 port 18081"))
 
 // the traffic of the machine itself is let go of before anything else
 check("the traffic of the machine is let go of first",

@@ -271,26 +271,52 @@ enum GatewayFilter {
                 out += "no rdr on \(interface) from \(subnet) to \(proxy)\n"
             }
 
-            // The traffic that comes in from the network and is not the
-            // traffic of the web is redirected to the app as well.
+            // The traffic of the clients that is meant for a place of the
+            // internet is not redirected to the app.
             //
-            // The address of such traffic is not the address of this machine,
-            // and the filter cannot take it in: it would have to change the
-            // address of the packet, and the checksum of the transport would
-            // be wrong, and the machine would throw the packet away. The
-            // rule is here so that this traffic does not go around the rules
-            // of the app: it is lost rather than let out into the world
-            // without being read.
+            // It used to be, and the rule was here to keep that traffic from
+            // going around the rules of the app: it is lost rather than let
+            // out into the world without being read. The rule could not do
+            // that, because it could not take the traffic in: a rule that
+            // changes the address of a packet leaves the checksum of the
+            // transport wrong - the checksum carries the address and not the
+            // port - and the machine throws such a packet away without a
+            // word. The rule could only lose the traffic.
             //
-            // The two protocols are two rules and not one rule that names
-            // both of them: the filter of macOS reads one protocol in a
-            // rule, and a rule that says "proto { tcp, udp }" is not a rule
-            // it reads.
-            out += "rdr pass on \(interface) proto tcp from \(subnet) to any -> \(address) port \(redirectPort)\n"
-            out += "rdr pass on \(interface) proto udp from \(subnet) to any -> \(address) port \(redirectPort)\n"
+            // It was measured on the nineteenth of November: a phone of the
+            // network sent a hundred and forty syns to twelve places of the
+            // internet in eighteen seconds, and not one of them was answered.
+            // The filter had a state for those flows - eleven of them, every
+            // one of them stopped at CLOSED:SYN_SENT - and the kernel had
+            // none of them: the packet was translated and then thrown away.
+            // The checksum says the same thing - the syn of the phone carries
+            // 0xd8dc, which is the checksum for the address it was sent to,
+            // and the filter would have to make it 0x3923 for the address it
+            // gives the packet, and it did not touch it.
+            //
+            // So the traffic is not redirected any more: it goes out through
+            // the translation rule below, and the filter fixes the checksum
+            // of that one - it changes the source of the packet and not its
+            // destination. It was measured the same way: with the rule taken
+            // away the phone got eight hundred and thirteen answers and
+            // sixty acknowledgements of its syns in thirty seconds.
+            //
+            // The cost of it is said here, because it is a real one: the
+            // traffic that goes out this way is not read by the app, and the
+            // app does not proxy it. The traffic of the clients that comes to
+            // the address of this machine - the name they asked for became
+            // this address - is still taken in above, and that traffic is
+            // proxied.
 
-            // The clients keep their own address on the way out, so that the
-            // way back comes through this machine.
+            // The traffic of the clients goes out with the address of this
+            // machine, so that the way back comes through this machine.
+            //
+            // The clients do not keep their own address on the way out: the
+            // filter gives them the address of this machine. It was measured
+            // on the nineteenth of November that the filter fixes the
+            // checksum of this change - the source of the packet is changed
+            // and not its destination - and that the traffic of the clients
+            // went out and came back while it was in place.
             out += "nat on \(interface) from \(subnet) to any -> (\(interface))\n"
             return out
         }

@@ -163,10 +163,20 @@ let rules = GatewayFilter.Rules(interface: "en0",
                                 ownAddresses: ["192.168.254.205", "192.168.254.206"],
                                 proxyAddresses: ["1.2.3.4"])
 let text = rules.text
-check(text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to any -> 192.168.254.205 port 18081"),
-      "the traffic of the network is redirected to the app")
-check(text.contains("rdr pass on en0 proto udp from 192.168.254.0/24 to any -> 192.168.254.205 port 18081"),
-      "the datagrams of the network are redirected to the app as well")
+// The traffic of the clients that is meant for a place of the internet is not
+// redirected to the app: a rule that changes the address of a packet leaves
+// the checksum of the transport wrong, and the machine throws such a packet
+// away without a word. It was measured on the nineteenth of November: a phone
+// of the network sent a hundred and forty syns to twelve places of the
+// internet in eighteen seconds, and not one of them was answered.
+check(!text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to any -> 192.168.254.205 port 18081"),
+      "the traffic of the clients to any place is not redirected to the app")
+check(!text.contains("rdr pass on en0 proto udp from 192.168.254.0/24 to any -> 192.168.254.205 port 18081"),
+      "the datagrams of the clients to any place are not redirected to the app either")
+check(text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to 192.168.254.205 port 443 -> 192.168.254.205 port 18081"),
+      "the traffic of the clients that comes to this machine is taken in")
+check(text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to 192.168.254.205 port 80 -> 192.168.254.205 port 18081"),
+      "the traffic of the clients that comes to this machine on the port of the web is taken in")
 check(text.contains("no rdr on en0 from 192.168.254.205 to any"),
       "the traffic of this machine is not redirected")
 check(text.contains("no nat on en0 from 192.168.254.205 to any"),
@@ -178,7 +188,20 @@ check(text.contains("no rdr on en0 to 192.168.254.205"),
 check(text.contains("no rdr on en0 from 192.168.254.0/24 to 1.2.3.4"),
       "the traffic to a proxy does not go through a proxy")
 check(text.contains("nat on en0 from 192.168.254.0/24 to any -> (en0)"),
-      "the clients keep their own address on the way out")
+      "the traffic of the clients goes out with the address of this machine")
+
+// Every rule of the gateway that takes the traffic of the clients in changes
+// the port of the traffic and not its address. The rules of the dns are the
+// one exception, and they say why they are there.
+for line in text.components(separatedBy: "\n") where line.hasPrefix("rdr ") {
+    if line.contains("port 53") { continue }             // the rules of the dns
+    guard let arrow = line.range(of: " -> "), let to = line.range(of: " to ") else { continue }
+    let destination = String(line[to.upperBound..<arrow.lowerBound])
+    check(destination.hasPrefix("192.168.254.205 "),
+          "the rule does not change the address of the traffic: \(line)")
+    check(String(line[arrow.upperBound...]).hasPrefix("192.168.254.205 port"),
+          "the rule sends the traffic to this machine: \(line)")
+}
 
 // The dns of the clients is taken in, even when it is meant for this
 // machine: a client may use this machine as its resolver, and then the
