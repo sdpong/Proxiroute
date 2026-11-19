@@ -491,6 +491,19 @@ enum GatewayFilter {
     // there - so the rules of the gateway are applied, and they are applied
     // again every time the machine reads its own rules.
     private static func enableInAnchor(rules: Rules) -> Result<String, Failure> {
+        // The filter is turned on before the rules go into it.
+        //
+        // The rules go into /dev/pf, and that door is closed while the filter
+        // is off. The filter is off in exactly the moment the gateway mode
+        // took the gateway back and turned it off with it - and then the
+        // gateway could never be turned on again.
+        switch turnTheFilterOn() {
+        case .failure(let failure):
+            return .failure(failure)
+        case .success:
+            break
+        }
+
         // the rules are written into the file of the anchor, and the file is
         // loaded into the anchor: the filter reads a file and not a list of
         // rules.
@@ -516,7 +529,9 @@ enum GatewayFilter {
         // not applied
         try? FileManager.default.removeItem(atPath: gatewayRulesPath)
 
-        switch turnTheFilterOnAndTheForwardingOn() {
+        // and now the machine forwards: the traffic of the network is taken
+        // in by the rules, and it is carried out by the machine.
+        switch turnTheForwardingOn() {
         case .failure(let failure):
             return .failure(failure)
         case .success(let message):
@@ -551,6 +566,16 @@ enum GatewayFilter {
             return .failure(Failure("The rules of the gateway could not be written: \(error.localizedDescription)"))
         }
 
+        // The filter is turned on before the rules are loaded into it: the
+        // rules go into /dev/pf, and that door is closed while the filter is
+        // off.
+        switch turnTheFilterOn() {
+        case .failure(let failure):
+            return .failure(failure)
+        case .success:
+            break
+        }
+
         // the file is checked before it is loaded
         //
         // A tool that could not be started at all is a refusal as well: the
@@ -574,7 +599,8 @@ enum GatewayFilter {
         // the rules are in the rules of the machine now
         theRulesAreInAnAnchor = false
 
-        switch turnTheFilterOnAndTheForwardingOn() {
+        // and now the machine forwards.
+        switch turnTheForwardingOn() {
         case .failure(let failure):
             return .failure(failure)
         case .success(let message):
@@ -582,27 +608,38 @@ enum GatewayFilter {
         }
     }
 
-    // The filter has to be on for the rules to do anything, and the machine
-    // has to forward.
+    // Turns the filter of the machine on.
     //
-    // Both are the same in the two ways the rules can be in: the rules are
-    // in the filter or they are not, and the traffic of the network passes
-    // through this machine only when the machine forwards it.
-    private static func turnTheFilterOnAndTheForwardingOn() -> Result<String, Failure> {
-        // the filter has to be on for the rules to do anything
-        if !filterEnabled() {
-            let enableFilter = ToolRunner.run("/sbin/pfctl", ["-E"])
-            if enableFilter?.wasRefused ?? true {
-                // the filter could not be turned on: the rules are in place
-                // but nothing is going through them
-                return .failure(Failure("The filter could not be turned on: \(enableFilter?.text ?? "the filter could not be asked.")"))
-            }
-            // the gateway mode turned the filter on, so it is the one that has
-            // to turn it off again
-            filterEnabledByTheGateway = true
+    // The rules go into /dev/pf, and that door is closed while the filter is
+    // off: rules cannot be loaded into a filter that is not running.
+    //
+    // It was measured: the gateway mode took the gateway back because the app
+    // was gone, the filter went off with it, and from then on the app could
+    // not turn the gateway on again - every answer was
+    // "pfctl: /dev/pf: Permission denied", again and again, every twelve
+    // seconds. The filter is off in exactly the moment the rules are to be
+    // put in, so the filter is turned on first, and the rules go in after it.
+    private static func turnTheFilterOn() -> Result<String, Failure> {
+        if filterEnabled() {
+            return .success("The filter is on.")
         }
+        let enableFilter = ToolRunner.run("/sbin/pfctl", ["-E"])
+        if enableFilter?.wasRefused ?? true {
+            // the filter could not be turned on: the rules are in place
+            // but nothing is going through them
+            return .failure(Failure("The filter could not be turned on: \(enableFilter?.text ?? "the filter could not be asked.")"))
+        }
+        // the gateway mode turned the filter on, so it is the one that has
+        // to turn it off again
+        filterEnabledByTheGateway = true
+        return .success("The filter is on.")
+    }
 
-        // and the machine has to forward
+    // Turns the forwarding of the machine on.
+    //
+    // The forwarding goes on after the rules are in place: the traffic of the
+    // network has to be taken in before it is carried anywhere.
+    private static func turnTheForwardingOn() -> Result<String, Failure> {
         let forward = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=1"])
         if forward?.wasRefused ?? true {
             // the rules are in place and the traffic of the network is
@@ -610,8 +647,7 @@ enum GatewayFilter {
             // not a router, so the traffic goes nowhere
             return .failure(Failure("The forwarding of the machine could not be turned on: \(forward?.text ?? "the machine could not be asked.")"))
         }
-
-        return .success("The gateway is on.")
+        return .success("The machine forwards.")
     }
 
     // Put the machine back the way it was.

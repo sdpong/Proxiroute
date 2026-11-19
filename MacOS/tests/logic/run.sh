@@ -99,6 +99,8 @@ run_test gateway_anchor_tests.swift "$APP/GatewayProtocol.swift" "$HELPER/Gatewa
 run_test gateway_address_tests.swift "$APP/GatewayAddressMover.swift"
 run_test gateway_ruleskeeper_tests.swift "$HELPER/GatewayRulesKeeper.swift"
 run_test gateway_rulesplan_tests.swift "$HELPER/GatewayRulesPlan.swift"
+run_test gateway_sigpipe_tests.swift
+run_test gateway_filterorder_tests.swift
 run_test gateway_pfwatch_tests.swift "$HELPER/GatewayPfWatch.swift" "$APP/ToolRunner.swift"
 run_test gateway_pffiles_tests.swift "$HELPER/GatewayPfWatch.swift" "$HELPER/GatewayPfFiles.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift"
 run_test gateway_dataplane_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 

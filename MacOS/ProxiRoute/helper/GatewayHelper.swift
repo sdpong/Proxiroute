@@ -108,6 +108,23 @@ final class GatewayHelper {
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
 
+        // The app can go away while the helper is writing the answer to it.
+        //
+        // The other end of the socket is then closed, and the write of the
+        // answer goes into a pipe that has no reader any more. The machine
+        // answers that with SIGPIPE, and a program that has not said that it
+        // does not want that signal dies on the spot.
+        //
+        // It was measured: every time the app went away, the helper died a
+        // moment later with SIGPIPE, and the system put a new one in its
+        // place. The new one knows nothing: it thinks the gateway is off, it
+        // leaves the rules of the filter where they are, and the traffic of
+        // the clients keeps being sent to a port where nobody waits.
+        //
+        // The helper is a program that runs for days and the app is restarted
+        // now and then. The helper must not die when the app does.
+        signal(SIGPIPE, SIG_IGN)
+
         acceptLoop()
         close(listener)
         return 0
@@ -203,6 +220,14 @@ final class GatewayHelper {
             // hands over is only given back when a pool is emptied: without a
             // pool of its own, the helper would keep every buffer it ever read
             // for as long as it is up.
+            //
+            // The socket of the client is told not to raise a signal when it
+            // is written to and the other end is gone: the answer then does
+            // not arrive anywhere, and the helper stays where it is.
+            var noSignal: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
+                       socklen_t(MemoryLayout<Int32>.size))
+
             autoreleasepool {
                 handle(client: client)
             }
@@ -222,7 +247,10 @@ final class GatewayHelper {
             let refusal = GatewayProtocol.Response.failure(message: "This program may not talk to the helper.")
             if let data = GatewayProtocol.encode(refusal) {
                 _ = data.withUnsafeBytes { raw in
-                    Darwin.send(client, raw.baseAddress, raw.count, 0)
+                    // MSG_NOSIGNAL here as well: the program that is refused
+                    // may go away at once, and the refusal must not kill the
+                    // helper.
+                    Darwin.send(client, raw.baseAddress, raw.count, MSG_NOSIGNAL)
                 }
             }
             return
@@ -269,9 +297,17 @@ final class GatewayHelper {
             guard let base = raw.baseAddress else { return }
             var sent = 0
             while sent < raw.count {
-                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                // MSG_NOSIGNAL: the app may be gone, and the write of the
+                // answer must not take the helper down with it.
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, MSG_NOSIGNAL)
                 if n <= 0 {
                     if errno == EINTR { continue }
+                    if errno == EPIPE {
+                        // The app went away while the answer was on its way.
+                        // It is written down and not swallowed: this is the
+                        // moment the helper died, before it was told not to.
+                        log("The app is gone: the answer was written to nobody.")
+                    }
                     return
                 }
                 sent += n
