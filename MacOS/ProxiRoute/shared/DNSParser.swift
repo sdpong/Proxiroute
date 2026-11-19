@@ -346,6 +346,27 @@ enum DNSParser {
         return Data(out)
     }
 
+    // The time a client may keep the address of this machine.
+    //
+    // The address of this machine can change: the lease of the network is
+    // given to another machine, or the network is another network. A client
+    // that keeps the address it was given keeps an address that is nobody's,
+    // and its traffic goes nowhere until the answer it holds is old enough
+    // to be asked for again.
+    //
+    // It was measured on the nineteenth of November: a client was given
+    // 192.168.254.205 with a time of three hundred seconds, and the machine
+    // had been on 192.168.1.57 a quarter of an hour before. The client went
+    // on talking to an address that was nobody's for five minutes.
+    //
+    // The time of the upstream is not raised by this: an answer that may be
+    // kept for a second is still an answer that may be kept for a second.
+    //
+    // The cost of a short time is a question more often: every question of a
+    // client is asked of the resolvers of the policy again. It was measured
+    // on the same day - see the report of the thirty-fifth round.
+    static let clientTTL: UInt32 = 10
+
     // An answer in which every address points at one place.
     //
     // The gateway mode gives the clients of the network the address of this
@@ -357,8 +378,9 @@ enum DNSParser {
     // nothing else.
     //
     // The answer is built again: the a records get the address of this
-    // machine, the aaaa records are left out - this machine has no address of
-    // that kind on this network - and everything else is left as it was.
+    // machine and a short time, the aaaa records are left out - this machine
+    // has no address of that kind on this network - and everything else is
+    // left as it was.
     static func rewriteAddresses(_ data: Data, to address: String) -> Data? {
         let b = [UInt8](data)
         guard b.count >= 12 else { return nil }
@@ -392,8 +414,27 @@ enum DNSParser {
             i += rdlen
 
             if type == 1 && rdlen == 4 {
-                // the address of this machine
-                answers.append(contentsOf: b[start..<(i - rdlen)])
+                // The address of this machine.
+                //
+                // The name, the kind and the class are left as they were.
+                answers.append(contentsOf: b[start..<(i - rdlen - 6)])
+                // The time is the time of this machine and not the time of
+                // the upstream: the answer of the upstream was made for a
+                // place that does not move, and this one does.
+                //
+                // The four bytes of the time are the four before the length
+                // of the address.
+                let upstream = UInt32(b[i - rdlen - 6]) << 24
+                    | UInt32(b[i - rdlen - 5]) << 16
+                    | UInt32(b[i - rdlen - 4]) << 8
+                    | UInt32(b[i - rdlen - 3])
+                let ttl = min(upstream, DNSParser.clientTTL)
+                answers.append(UInt8((ttl >> 24) & 0xFF))
+                answers.append(UInt8((ttl >> 16) & 0xFF))
+                answers.append(UInt8((ttl >> 8) & 0xFF))
+                answers.append(UInt8(ttl & 0xFF))
+                // The length of the address is the one it had.
+                answers.append(contentsOf: b[(i - rdlen - 2)..<(i - rdlen)])
                 answers.append(contentsOf: newAddress)
                 kept += 1
             } else if type == 28 {

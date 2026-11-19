@@ -44,18 +44,35 @@ func wireName(_ name: String) -> [UInt8] {
 }
 
 // a response that answers the query with an A record and an optional AAAA record
-func response(_ name: String, ipv4: String, ipv6: String?) -> Data {
+func response(_ name: String, ipv4: String, ipv6: String?, time: UInt32 = 60) -> Data {
     var bytes = header(id: 0x1234, flags: 0x8180, qd: 1, an: ipv6 == nil ? 1 : 2)
     bytes += wireName(name)
     bytes += [0x00, 0x01, 0x00, 0x01]
-    // answer 1: a pointer back to the question name, type A, ttl 60, four bytes
-    bytes += [0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04]
+    // answer 1: a pointer back to the question name, type A, four bytes
+    bytes += [0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]
+    bytes += [UInt8((time >> 24) & 0xFF), UInt8((time >> 16) & 0xFF),
+              UInt8((time >> 8) & 0xFF), UInt8(time & 0xFF)]
+    bytes += [0x00, 0x04]
     bytes += ipv4.split(separator: ".").compactMap { UInt8($0) }
     if let v6 = ipv6 {
         // answer 2: type AAAA, sixteen bytes
         bytes += [0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10]
         bytes += v6.split(separator: ":").compactMap { UInt16($0, radix: 16) }.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] }
     }
+    return Data(bytes)
+}
+
+// an answer that says a name and then an address
+func cnameThenA() -> Data {
+    var bytes = header(id: 0x1234, flags: 0x8180, qd: 1, an: 2)
+    bytes += wireName("example.com")
+    bytes += [0x00, 0x01, 0x00, 0x01]
+    // answer 1: a cname, with a time of three hundred seconds
+    bytes += [0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x0F]
+    bytes += wireName("other.example")
+    // answer 2: an a record, with a time of three hundred seconds
+    bytes += [0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x04]
+    bytes += [0x01, 0x02, 0x03, 0x04]
     return Data(bytes)
 }
 
@@ -118,6 +135,101 @@ t("an empty message is not changed",
 // an address that is not an address is refused
 t("an address that is not an address is refused",
   DNSParser.rewriteAddresses(response("example.com", ipv4: "1.2.3.4", ipv6: nil), to: "not-an-address") == nil)
+
+// MARK: - the time a client may keep the answer
+
+// The time of the first record of a kind in a message.
+func timeOf(_ data: Data, kind: UInt16) -> UInt32? {
+    let b = [UInt8](data)
+    guard b.count >= 12 else { return nil }
+    let qdCount = Int(b[4]) << 8 | Int(b[5])
+    let anCount = Int(b[6]) << 8 | Int(b[7])
+    var i = 12
+    for _ in 0..<qdCount {
+        guard skipNameIn(b, &i), i + 4 <= b.count else { return nil }
+        i += 4
+    }
+    for _ in 0..<anCount {
+        guard skipNameIn(b, &i), i + 10 <= b.count else { return nil }
+        let type = UInt16(b[i]) << 8 | UInt16(b[i + 1])
+        let time = UInt32(b[i + 4]) << 24 | UInt32(b[i + 5]) << 16
+            | UInt32(b[i + 6]) << 8 | UInt32(b[i + 7])
+        let rdlen = Int(b[i + 8]) << 8 | Int(b[i + 9])
+        i += 10
+        guard i + rdlen <= b.count else { return nil }
+        i += rdlen
+        if type == kind { return time }
+    }
+    return nil
+}
+
+// advances the offset past a name, without decoding it
+func skipNameIn(_ b: [UInt8], _ i: inout Int) -> Bool {
+    var j = i
+    while j < b.count {
+        let len = b[j]
+        if len == 0 { i = j + 1; return true }
+        if len & 0xC0 == 0xC0 { i = j + 2; return true }
+        j += 1 + Int(len)
+    }
+    return false
+}
+
+// The address of this machine can change, and a client that keeps the
+// address it was given keeps an address that is nobody's.
+//
+// It was measured on the nineteenth of November: a client was given
+// 192.168.254.205 with a time of three hundred seconds, and the machine
+// had been on 192.168.1.57 a quarter of an hour before.
+
+if let rewritten = DNSParser.rewriteAddresses(response("example.com", ipv4: "1.2.3.4", ipv6: nil, time: 300),
+                                               to: "192.168.254.205") {
+    t("the answer the client is given is kept for a short time",
+      timeOf(rewritten, kind: 1) == DNSParser.clientTTL)
+} else {
+    t("the answer is changed", false)
+}
+
+// a time of the upstream that is shorter is not made longer
+if let rewritten = DNSParser.rewriteAddresses(response("example.com", ipv4: "1.2.3.4", ipv6: nil, time: 1),
+                                               to: "192.168.254.205") {
+    t("a short time of the upstream is not made longer",
+      timeOf(rewritten, kind: 1) == 1)
+} else {
+    t("the answer is changed", false)
+}
+
+// the records that are not addresses keep the time they had
+if let rewritten = DNSParser.rewriteAddresses(cnameThenA(), to: "192.168.254.205") {
+    t("the record that is not an address keeps its time",
+      timeOf(rewritten, kind: 5) == 300)
+    t("the address of the machine is kept for a short time",
+      timeOf(rewritten, kind: 1) == DNSParser.clientTTL)
+} else {
+    t("the answer with a name is changed", false)
+}
+
+// The answer of the phone of the network, byte for byte.
+//
+// These are the forty-seven bytes of the answer the phone of the network
+// got on the nineteenth of November: the address of this machine, and a
+// time of three hundred seconds. The address it really stood for is put
+// back in it, because that is the answer the resolver of the policy
+// gives - the same message with the real address in it.
+let fromThePhone = Data(base64Encoded:
+    "lNSBgAABAAEAAAAACXhpbmh1bzEyMwNjb20AAAEAAcAMAAEAAQAAASwABNiWAQE=") ?? Data()
+if let rewritten = DNSParser.rewriteAddresses(fromThePhone, to: "192.168.254.205") {
+    if let parsed = DNSParser.parse(rewritten) {
+        t("the answer of the phone of the network gets the address of the machine",
+          parsed.ips == ["192.168.254.205"])
+    } else {
+        t("the answer of the phone of the network is still an answer", false)
+    }
+    t("the answer of the phone of the network is kept for a short time",
+      timeOf(rewritten, kind: 1) == DNSParser.clientTTL)
+} else {
+    t("the answer of the phone of the network is changed", false)
+}
 
 // MARK: - the name in the first message
 
