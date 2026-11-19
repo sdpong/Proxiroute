@@ -612,6 +612,13 @@ final class GatewayController: ObservableObject {
             }
         } else {
             log("The rules of the gateway could not be put in place again: \(result.message)", level: "ERROR")
+            // The window says why the gateway is not there.
+            //
+            // A gateway that is not there and does not say why is a gateway
+            // that cannot be waited for: the person in front of the machine
+            // sees that the clients have no network, and the reason is in a
+            // log that nobody reads.
+            status = L10n.f("The gateway mode could not be turned on: %@", result.message)
         }
     }
 

@@ -60,7 +60,27 @@ enum GatewayFilter {
     // window, so it is kept as a value and not as a number.
     struct Failure: Error {
         let reason: String
-        init(_ reason: String) { self.reason = reason }
+        // What this attempt turned on and has to be put back when the
+        // gateway could not be turned on.
+        //
+        // The steps are named by the plan that decides what the machine
+        // looks like then, so that the decision and the action can be
+        // tried apart.
+        let putBack: [GatewayEnablePlan.Step]
+        init(_ reason: String, putBack: [GatewayEnablePlan.Step] = []) {
+            self.reason = reason
+            self.putBack = putBack
+        }
+    }
+
+    // Whether a switch of the machine was turned on by this attempt, or was
+    // on before it.
+    //
+    // The machine may have had the filter on before the gateway mode came up,
+    // and then it is not the gateway mode that may turn it off again.
+    enum SwitchState: Equatable {
+        case wasAlreadyOn
+        case wasTurnedOnHere
     }
 
     // MARK: - the rules
@@ -491,6 +511,9 @@ enum GatewayFilter {
     // there - so the rules of the gateway are applied, and they are applied
     // again every time the machine reads its own rules.
     private static func enableInAnchor(rules: Rules) -> Result<String, Failure> {
+        // What this attempt turns on and has to put back when it fails.
+        var putBack: [GatewayEnablePlan.Step] = []
+
         // The filter is turned on before the rules go into it.
         //
         // The rules go into /dev/pf, and that door is closed while the filter
@@ -499,9 +522,9 @@ enum GatewayFilter {
         // gateway could never be turned on again.
         switch turnTheFilterOn() {
         case .failure(let failure):
-            return .failure(failure)
-        case .success:
-            break
+            return .failure(Failure(failure.reason, putBack: putBack))
+        case .success(let state):
+            if state == .wasTurnedOnHere { putBack.append(.theFilterOfTheMachine) }
         }
 
         // the rules are written into the file of the anchor, and the file is
@@ -509,14 +532,15 @@ enum GatewayFilter {
         // rules.
         switch GatewayAnchor.write(rules.text) {
         case .failure(let failure):
-            return .failure(Failure(failure.reason))
+            putBack.append(.theFileOfTheRules)
+            return .failure(Failure(failure.reason, putBack: putBack))
         case .success:
-            break
+            putBack.append(.theFileOfTheRules)
         }
 
         switch GatewayAnchor.load() {
         case .failure(let failure):
-            return .failure(Failure(failure.reason))
+            return .failure(Failure(failure.reason, putBack: putBack))
         case .success:
             break
         }
@@ -533,10 +557,11 @@ enum GatewayFilter {
         // in by the rules, and it is carried out by the machine.
         switch turnTheForwardingOn() {
         case .failure(let failure):
-            return .failure(failure)
-        case .success(let message):
-            return .success(message)
+            return .failure(Failure(failure.reason, putBack: putBack))
+        case .success(let state):
+            if state == .wasTurnedOnHere { putBack.append(.theForwardingOfTheMachine) }
         }
+        return .success("The gateway is on.")
     }
 
     // Put the rules of the gateway into the rules of the machine.
@@ -566,14 +591,17 @@ enum GatewayFilter {
             return .failure(Failure("The rules of the gateway could not be written: \(error.localizedDescription)"))
         }
 
+        // What this attempt turns on and has to put back when it fails.
+        var putBack: [GatewayEnablePlan.Step] = [.theFileOfTheRules]
+
         // The filter is turned on before the rules are loaded into it: the
         // rules go into /dev/pf, and that door is closed while the filter is
         // off.
         switch turnTheFilterOn() {
         case .failure(let failure):
-            return .failure(failure)
-        case .success:
-            break
+            return .failure(Failure(failure.reason, putBack: putBack))
+        case .success(let state):
+            if state == .wasTurnedOnHere { putBack.append(.theFilterOfTheMachine) }
         }
 
         // the file is checked before it is loaded
@@ -582,18 +610,18 @@ enum GatewayFilter {
         // rules would not be in the filter, and the helper would say that the
         // gateway is on.
         guard let check = ToolRunner.run("/sbin/pfctl", ["-n", "-f", gatewayRulesPath]) else {
-            return .failure(Failure("The filter could not be asked whether it would take these rules."))
+            return .failure(Failure("The filter could not be asked whether it would take these rules.", putBack: putBack))
         }
         if check.wasRefused {
-            return .failure(Failure("The filter would not take these rules: \(check.text)"))
+            return .failure(Failure("The filter would not take these rules: \(check.text)", putBack: putBack))
         }
 
         // the rules go in
         guard let load = ToolRunner.run("/sbin/pfctl", ["-f", gatewayRulesPath]) else {
-            return .failure(Failure("The filter could not be asked to take these rules."))
+            return .failure(Failure("The filter could not be asked to take these rules.", putBack: putBack))
         }
         if load.wasRefused {
-            return .failure(Failure("The filter refused these rules: \(load.text)"))
+            return .failure(Failure("The filter refused these rules: \(load.text)", putBack: putBack))
         }
 
         // the rules are in the rules of the machine now
@@ -602,10 +630,11 @@ enum GatewayFilter {
         // and now the machine forwards.
         switch turnTheForwardingOn() {
         case .failure(let failure):
-            return .failure(failure)
-        case .success(let message):
-            return .success(message)
+            return .failure(Failure(failure.reason, putBack: putBack))
+        case .success(let state):
+            if state == .wasTurnedOnHere { putBack.append(.theForwardingOfTheMachine) }
         }
+        return .success("The gateway is on.")
     }
 
     // Turns the filter of the machine on.
@@ -613,15 +642,15 @@ enum GatewayFilter {
     // The rules go into /dev/pf, and that door is closed while the filter is
     // off: rules cannot be loaded into a filter that is not running.
     //
-    // It was measured: the gateway mode took the gateway back because the app
-    // was gone, the filter went off with it, and from then on the app could
-    // not turn the gateway on again - every answer was
-    // "pfctl: /dev/pf: Permission denied", again and again, every twelve
-    // seconds. The filter is off in exactly the moment the rules are to be
-    // put in, so the filter is turned on first, and the rules go in after it.
-    private static func turnTheFilterOn() -> Result<String, Failure> {
+    // So the filter is turned on before the rules go in, and not after. It
+    // was a way out of a refusal that was not understood at the time - the
+    // filter was on all the while, and the refusal came from somewhere
+    // else (see the twenty-seventh round of the report). The order is right
+    // all the same, and it is kept because it is right: the rules cannot go
+    // into a filter that is not running.
+    private static func turnTheFilterOn() -> Result<SwitchState, Failure> {
         if filterEnabled() {
-            return .success("The filter is on.")
+            return .success(.wasAlreadyOn)
         }
         let enableFilter = ToolRunner.run("/sbin/pfctl", ["-E"])
         if enableFilter?.wasRefused ?? true {
@@ -632,14 +661,18 @@ enum GatewayFilter {
         // the gateway mode turned the filter on, so it is the one that has
         // to turn it off again
         filterEnabledByTheGateway = true
-        return .success("The filter is on.")
+        return .success(.wasTurnedOnHere)
     }
 
     // Turns the forwarding of the machine on.
     //
     // The forwarding goes on after the rules are in place: the traffic of the
     // network has to be taken in before it is carried anywhere.
-    private static func turnTheForwardingOn() -> Result<String, Failure> {
+    private static func turnTheForwardingOn() -> Result<SwitchState, Failure> {
+        // whether the machine was already forwarding is asked before it is
+        // told to: a forwarding that was on before is not this attempt's to
+        // turn off again
+        let wasOn = forwardingEnabled()
         let forward = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=1"])
         if forward?.wasRefused ?? true {
             // the rules are in place and the traffic of the network is
@@ -647,7 +680,69 @@ enum GatewayFilter {
             // not a router, so the traffic goes nowhere
             return .failure(Failure("The forwarding of the machine could not be turned on: \(forward?.text ?? "the machine could not be asked.")"))
         }
-        return .success("The machine forwards.")
+        return .success(wasOn ? .wasAlreadyOn : .wasTurnedOnHere)
+    }
+
+    // Puts the machine back the way it was when the gateway could not be
+    // turned on.
+    //
+    // Only the steps that are named are undone: the filter and the
+    // forwarding of the machine are put back only when this attempt is the
+    // one that turned them on.
+    //
+    // What was put back is written down, so that the log says what was done
+    // and not only what was refused.
+    @discardableResult
+    static func putBack(_ steps: [GatewayEnablePlan.Step]) -> [String] {
+        var done: [String] = []
+        for step in steps {
+            switch step {
+            case .theFileOfTheRules:
+                // The file of the rules says that the rules are in the
+                // filter. They are not, so the file goes: a file that lies
+                // is worse than no file at all.
+                try? FileManager.default.removeItem(atPath: GatewayAnchor.rulesPath)
+                try? FileManager.default.removeItem(atPath: gatewayRulesPath)
+                done.append("the file of the rules")
+            case .theFilterOfTheMachine:
+                if filterEnabled() {
+                    _ = ToolRunner.run("/sbin/pfctl", ["-d"])
+                }
+                filterEnabledByTheGateway = false
+                done.append("the filter of the machine")
+            case .theForwardingOfTheMachine:
+                _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+                done.append("the forwarding of the machine")
+            }
+        }
+        return done
+    }
+
+    // What the file of the rules looks like now.
+    //
+    // It is written down when the gateway could not be turned on: a file
+    // that says that the rules are in the filter is the first thing that is
+    // looked at afterwards.
+    static func rulesFileState() -> String {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: GatewayAnchor.rulesPath) else {
+            return "the file of the rules is not there"
+        }
+        let size = (attributes[.size] as? Int) ?? 0
+        let written = (attributes[.modificationDate] as? Date) ?? Date()
+        return "the file of the rules: \(size) bytes, written at \(GatewayFilter.stamp(written))"
+    }
+
+    // The time, in a form that a person can read.
+    //
+    // It is here and not in the helper: the filter is a library that the
+    // helper is made of, and a library does not reach up into the program
+    // that uses it. The helper asks this one, so that both say the same
+    // thing about the same moment.
+    static func stamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: date)
     }
 
     // Put the machine back the way it was.

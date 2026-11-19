@@ -515,7 +515,82 @@ final class GatewayHelper {
             answer.redirectAddress = redirectAddress
             return answer
         case .failure(let failure):
-            return GatewayProtocol.Response.failure(message: failure.reason)
+            // The gateway could not be turned on.
+            //
+            // The machine is put back the way it was: **the gateway is either
+            // wholly on or wholly off**. A half-open gateway is the state the
+            // twenty-seventh round measured - the rules of the old address
+            // still in the filter, and nothing waiting on that address any
+            // more - and it is the worst of the three: the machine looks
+            // like a gateway and is not one.
+            //
+            // And the whole scene is written down: the words of pfctl are
+            // not enough to know what happened, and a refusal that nobody can
+            // explain is a refusal that comes back.
+            let plan = GatewayEnablePlan.decide(GatewayEnablePlan.Facts(
+                theRulesWentIn: false,
+                theGatewayWasOn: gatewayEnabled,
+                theFilterWasTurnedOnHere: failure.putBack.contains(.theFilterOfTheMachine),
+                theForwardingWasTurnedOnHere: failure.putBack.contains(.theForwardingOfTheMachine)))
+
+            var putBack: [String] = []
+            switch plan {
+            case .theGatewayIsOn:
+                break
+            case .theGatewayIsTakenBack:
+                // The gateway was on and could not be put in place again: it
+                // is taken back whole, so that the machine does not stay
+                // half-open.
+                let answer = disableLocked()
+                if answer.ok {
+                    // the watchdog stops here: there is nothing left to watch
+                    stopWatchdogLocked()
+                }
+                putBack.append(answer.message ?? "the gateway was taken back")
+            case .theGatewayStaysOff(let steps):
+                // It was off and it stays off: only what this attempt turned
+                // on is put back.
+                putBack = GatewayFilter.putBack(steps)
+            }
+
+            self.logTheSceneOfAFailure(failure, interface: interface,
+                                       address: redirectAddress,
+                                       subnet: network.subnet,
+                                       putBack: putBack)
+
+            var answer = GatewayProtocol.Response.failure(
+                message: "The gateway could not be turned on: \(failure.reason)")
+            answer.gatewayEnabled = gatewayEnabled
+            answer.interface = interface
+            answer.redirectPort = port
+            answer.redirectAddress = redirectAddress
+            return answer
+        }
+    }
+
+    // Writes down everything that is known about a gateway that could not be
+    // turned on.
+    //
+    // The words of pfctl are not enough: the same words come from a machine
+    // that says them for different reasons, and the twenty-seventh round
+    // could not understand a refusal of pfctl because only the refusal was
+    // written down. The next one has to be understandable.
+    private func logTheSceneOfAFailure(_ failure: GatewayFilter.Failure,
+                                       interface: String,
+                                       address: String,
+                                       subnet: String,
+                                       putBack: [String]) {
+        var lines: [String] = []
+        lines.append("The gateway could not be turned on: \(failure.reason)")
+        lines.append("the interface was \(interface), the address was \(address), the network of the clients was \(subnet)")
+        lines.append("the card has now: \(GatewayNetwork.addresses(ofInterface: interface).joined(separator: ", "))")
+        lines.append("the filter is on: \(GatewayFilter.filterEnabled()), the forwarding is on: \(GatewayFilter.forwardingEnabled())")
+        lines.append(GatewayFilter.rulesFileState())
+        if !putBack.isEmpty {
+            lines.append("what was put back: \(putBack.joined(separator: ", "))")
+        }
+        for line in lines {
+            log(line)
         }
     }
 
@@ -1248,9 +1323,6 @@ final class GatewayHelper {
     // The time of the machine is in the local time of the machine, and it is
     // the time that the log of the machine is read against.
     static func stamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: date)
+        return GatewayFilter.stamp(date)
     }
 }
