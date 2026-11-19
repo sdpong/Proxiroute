@@ -531,7 +531,8 @@ final class GatewayHelper {
                 theRulesWentIn: false,
                 theGatewayWasOn: gatewayEnabled,
                 theFilterWasTurnedOnHere: failure.putBack.contains(.theFilterOfTheMachine),
-                theForwardingWasTurnedOnHere: failure.putBack.contains(.theForwardingOfTheMachine)))
+                theForwardingWasTurnedOnHere: failure.putBack.contains(.theForwardingOfTheMachine),
+                theFileOfTheRules: failure.theFileOfTheRules))
 
             var putBack: [String] = []
             switch plan {

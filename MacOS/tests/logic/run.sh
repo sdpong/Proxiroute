@@ -102,6 +102,7 @@ run_test gateway_rulesplan_tests.swift "$HELPER/GatewayRulesPlan.swift"
 run_test gateway_sigpipe_tests.swift
 run_test gateway_filterorder_tests.swift
 run_test gateway_enableplan_tests.swift "$HELPER/GatewayEnablePlan.swift"
+run_test gateway_putback_tests.swift "$APP/GatewayProtocol.swift" "$HELPER/GatewayFilter.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift" "$HELPER/GatewayNetwork.swift" "$HELPER/GatewayEnablePlan.swift"
 run_test gateway_pfwatch_tests.swift "$HELPER/GatewayPfWatch.swift" "$APP/ToolRunner.swift"
 run_test gateway_pffiles_tests.swift "$HELPER/GatewayPfWatch.swift" "$HELPER/GatewayPfFiles.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift"
 run_test gateway_dataplane_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 

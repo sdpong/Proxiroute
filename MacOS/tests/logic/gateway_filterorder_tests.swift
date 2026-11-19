@@ -69,9 +69,9 @@ check("the source of the filter is there", !helperSource.isEmpty)
 let anchor = body(of: helperSource, named: "enableInAnchor")
 check("the way into the anchor is there", !anchor.isEmpty)
 
-let anchorFilter = place(of: "turnTheFilterOn()", in: anchor)
+let anchorFilter = place(of: "turnTheFilterOn(", in: anchor)
 let anchorLoad = place(of: "GatewayAnchor.load()", in: anchor)
-let anchorForwarding = place(of: "turnTheForwardingOn()", in: anchor)
+let anchorForwarding = place(of: "turnTheForwardingOn(", in: anchor)
 
 check("the filter is turned on before the rules are loaded into the anchor",
       anchorFilter != nil && anchorLoad != nil && anchorFilter! < anchorLoad!)
@@ -85,9 +85,9 @@ check("the forwarding is turned on after the rules are loaded into the anchor",
 let machine = body(of: helperSource, named: "enableInTheRulesOfTheMachine")
 check("the way into the rules of the machine is there", !machine.isEmpty)
 
-let machineFilter = place(of: "turnTheFilterOn()", in: machine)
+let machineFilter = place(of: "turnTheFilterOn(", in: machine)
 let machineLoad = place(of: "\"-f\", gatewayRulesPath]", in: machine)
-let machineForwarding = place(of: "turnTheForwardingOn()", in: machine)
+let machineForwarding = place(of: "turnTheForwardingOn(", in: machine)
 
 check("the filter is turned on before the rules are loaded into the machine",
       machineFilter != nil && machineLoad != nil && machineFilter! < machineLoad!)
@@ -103,9 +103,9 @@ check("the step that turns the filter on is a step of its own",
 check("the step that turns the forwarding on is a step of its own",
       body(of: helperSource, named: "turnTheForwardingOn").contains("net.inet.ip.forwarding=1"))
 check("the step that turns the filter on is called in both ways in",
-      countOfCalls("turnTheFilterOn()", in: helperSource) >= 2)
+      countOfCalls("turnTheFilterOn(", in: helperSource) >= 2)
 check("the step that turns the forwarding on is called in both ways in",
-      countOfCalls("turnTheForwardingOn()", in: helperSource) >= 2)
+      countOfCalls("turnTheForwardingOn(", in: helperSource) >= 2)
 
 if fails > 0 {
     print("gateway filter order tests: \(fails) FAIL")

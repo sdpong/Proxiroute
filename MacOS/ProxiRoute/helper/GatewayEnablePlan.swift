@@ -21,6 +21,22 @@ import Foundation
 // can be looked at and tried without a filter and without a root.
 enum GatewayEnablePlan {
 
+    // Where the rules of the gateway are written.
+    //
+    // There are two places for them, and they are not the same file: the
+    // anchor of the machine, and the rules of the machine itself.
+    //
+    // A file that is put back has to be the file that was written. The other
+    // one is not touched by this attempt, and taking it away as well takes
+    // away a file that never belonged to this attempt - and the file of the
+    // anchor is the one that holds the rules of a gateway that is working.
+    enum RulesFile: Equatable {
+        // the anchor of the machine: /etc/pf.anchors/com.sdpong.proxiroute
+        case theAnchor
+        // the rules of the machine: /var/run/com.sdpong.proxiroute.pf.rules
+        case theMachine
+    }
+
     // What is known when the gateway could not be turned on.
     struct Facts: Equatable {
         // did the rules of the gateway go into the filter
@@ -31,13 +47,19 @@ enum GatewayEnablePlan {
         let theFilterWasTurnedOnHere: Bool
         // did this attempt turn the forwarding of the machine on
         let theForwardingWasTurnedOnHere: Bool
+        // the file this attempt wrote the rules into: it is the only file of
+        // the rules that may be put back because of this attempt
+        let theFileOfTheRules: RulesFile
     }
 
     // What has to be put back.
     enum Step: Equatable {
         // the file of the rules says that the rules are in the filter, and
-        // they are not: a file that lies is worse than no file at all
-        case theFileOfTheRules
+        // they are not: a file that lies is worse than no file at all.
+        //
+        // The file is named, because there are two of them and only one of
+        // them was written.
+        case theFileOfTheRules(RulesFile)
         // the filter of the machine was turned on by this attempt
         case theFilterOfTheMachine
         // the forwarding of the machine was turned on by this attempt
@@ -81,8 +103,11 @@ enum GatewayEnablePlan {
         // attempt turned on is put back.
         //
         // The file of the rules goes in any case: it says that the rules
-        // are in the filter, and they are not.
-        var putBack: [Step] = [.theFileOfTheRules]
+        // are in the filter, and they are not. It is the file of this
+        // attempt and only that one: the file of the anchor and the file of
+        // the rules of the machine are two files, and the one that was not
+        // written is not put back.
+        var putBack: [Step] = [.theFileOfTheRules(facts.theFileOfTheRules)]
         if facts.theFilterWasTurnedOnHere {
             putBack.append(.theFilterOfTheMachine)
         }

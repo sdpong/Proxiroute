@@ -27,11 +27,13 @@ func check(_ name: String, _ ok: Bool) {
 func facts(rulesIn: Bool = false,
            wasOn: Bool = false,
            filterHere: Bool = false,
-           forwardingHere: Bool = false) -> GatewayEnablePlan.Facts {
+           forwardingHere: Bool = false,
+           file: GatewayEnablePlan.RulesFile = .theMachine) -> GatewayEnablePlan.Facts {
     return GatewayEnablePlan.Facts(theRulesWentIn: rulesIn,
                                    theGatewayWasOn: wasOn,
                                    theFilterWasTurnedOnHere: filterHere,
-                                   theForwardingWasTurnedOnHere: forwardingHere)
+                                   theForwardingWasTurnedOnHere: forwardingHere,
+                                   theFileOfTheRules: file)
 }
 
 // A line of code, and not a line that talks about it.
@@ -67,19 +69,19 @@ check("a gateway that was on and could not be put in place is taken back",
 
 check("a gateway that was off stays off, and the file of the rules goes",
       GatewayEnablePlan.decide(facts(rulesIn: false, wasOn: false))
-      == .theGatewayStaysOff(putBack: [.theFileOfTheRules]))
+      == .theGatewayStaysOff(putBack: [.theFileOfTheRules(.theMachine)]))
 
 check("the filter that this attempt turned on is turned off again",
       GatewayEnablePlan.decide(facts(filterHere: true))
-      == .theGatewayStaysOff(putBack: [.theFileOfTheRules, .theFilterOfTheMachine]))
+      == .theGatewayStaysOff(putBack: [.theFileOfTheRules(.theMachine), .theFilterOfTheMachine]))
 
 check("the forwarding that this attempt turned on is turned off again",
       GatewayEnablePlan.decide(facts(forwardingHere: true))
-      == .theGatewayStaysOff(putBack: [.theFileOfTheRules, .theForwardingOfTheMachine]))
+      == .theGatewayStaysOff(putBack: [.theFileOfTheRules(.theMachine), .theForwardingOfTheMachine]))
 
 check("both switches that this attempt turned on are turned off again",
       GatewayEnablePlan.decide(facts(filterHere: true, forwardingHere: true))
-      == .theGatewayStaysOff(putBack: [.theFileOfTheRules,
+      == .theGatewayStaysOff(putBack: [.theFileOfTheRules(.theMachine),
                                        .theFilterOfTheMachine,
                                        .theForwardingOfTheMachine]))
 
