@@ -51,9 +51,41 @@ enum GatewayProtocol {
         return socketPath
     }
 
+    // May a helper take the socket at this path?
+    //
+    // The helper of the gateway mode is a program of root, and the socket of
+    // the machine is where the app asks its questions.
+    //
+    // A helper that is run as somebody else may not take that socket: the
+    // socket of the machine belongs to the helper of the system, and a helper
+    // of another user that takes it answers the app with the answers of a
+    // program that cannot open /dev/pf - and the app takes that for the
+    // truth.
+    //
+    // It was measured on the nineteenth of November: a helper of a test was
+    // run as the user of the console without being told where its socket was,
+    // so it fell back to the socket of the machine and took it, and the app
+    // was told "Permission denied" every twelve seconds for forty seconds.
+    //
+    // So a helper that is not root has to be told where its socket is, and
+    // the path of the machine is not a path it may take.
+    static func socketPathIsAllowed(path: String, isRoot: Bool) -> Bool {
+        if isRoot { return true }
+        return path != socketPath
+    }
+
+    // Why the socket is not allowed, when it is not.
+    //
+    // It says what to do about it: a helper that is not root is not broken,
+    // it is only in the wrong place.
+    static func reasonTheSocketIsNotAllowed(path: String) -> String {
+        return "The helper is not root, and \(path) is the socket of the machine: "
+            + "a helper that is not root may not take it. "
+            + "Tell it where its socket is with \(socketPathVariable), and it will run there."
+    }
+
     // The name of the helper, the same in the launch daemon and in the log.
     static let helperLabel = "com.sdpong.proxiroute.helper"
-
     // The bundle of the helper, the same in the launch daemon and in the
     // privileged helper tools folder.
     static let helperBundleIdentifier = "com.sdpong.proxiroute.helper"

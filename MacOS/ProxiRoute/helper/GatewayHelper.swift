@@ -132,12 +132,34 @@ final class GatewayHelper {
 
     // Makes the socket and waits on it.
     private func listen() -> Int32 {
+        // The socket of the machine belongs to the helper of the system.
+        //
+        // A helper that is run as somebody else may not take it: the app asks
+        // its questions there, and a helper of another user that takes it
+        // answers with the answers of a program that cannot open /dev/pf -
+        // and the app takes that for the truth.
+        //
+        // It was measured on the nineteenth of November: a helper of a test
+        // was run as the user of the console without being told where its
+        // socket was, so it took the socket of the machine, and the app was
+        // told "Permission denied" for forty seconds.
+        //
+        // The check is here, before anything is made and before anything is
+        // taken away: a helper that is not root must not even be able to
+        // remove the socket of the machine.
+        let path = GatewayProtocol.socketPathInUse
+        guard GatewayProtocol.socketPathIsAllowed(path: path, isRoot: geteuid() == 0) else {
+            FileHandle.standardError.write(
+                Data((GatewayProtocol.reasonTheSocketIsNotAllowed(path: path) + "\n").utf8))
+            errno = EACCES
+            return -1
+        }
+
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return -1 }
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
-        let path = GatewayProtocol.socketPathInUse
         let pathBytes = Array(path.utf8)
         guard pathBytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
             Darwin.close(fd)
@@ -161,9 +183,14 @@ final class GatewayHelper {
 
         // the socket of a run that was killed is left behind, and the new one
         // cannot take its place. The file is only removed when it is really
-        // there: a helper that is not root cannot remove the socket of the
-        // helper that is, and pretending that it did would only hide the
-        // reason.
+        // there.
+        //
+        // It was measured on the nineteenth of November that a helper that is
+        // not root *can* remove the socket of the helper that is: the file is
+        // open to everybody, and the folder of /var/run is open to the group
+        // of the daemon. So this is not a protection, and taking it for one
+        // is how the accident of that day happened. The protection is the
+        // check above: a helper that is not root does not get this far.
         if access(path, F_OK) == 0 {
             if unlink(path) != 0 {
                 Darwin.close(fd)
