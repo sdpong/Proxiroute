@@ -214,6 +214,28 @@ enum GatewayDNS {
         logHandler?("The name of a place of the network was learned: \(message)", "INFO")
     }
 
+    // A resolver that the app cannot ask is said once, and not on every
+    // question.
+    //
+    // The file of the system is read for every question of a terminal, and a
+    // line that is said for every one of them is a wall of the same line.
+    private static let notedLock = NSLock()
+    private static var noted: Set<String> = []
+
+    // The note about a resolver that the app cannot ask.
+    //
+    // It is not a name that was learned, and it does not say so: a line that
+    // says "the name of a place of the network was learned" and then says
+    // that a resolver is not asked is a line that lies about itself.
+    static func noteResolverNotAsked(_ address: String) {
+        notedLock.lock()
+        let fresh = !noted.contains(address)
+        if fresh { noted.insert(address) }
+        notedLock.unlock()
+        guard fresh else { return }
+        logHandler?("The resolver \(address) is not asked: the app cannot ask it", "INFO")
+    }
+
     // The resolver of this machine.
     //
     // A client that asks this machine for a name cannot be answered by this
@@ -233,7 +255,12 @@ enum GatewayDNS {
         guard let text = try? String(contentsOfFile: GatewayDNS.resolvConfPath, encoding: .utf8) else {
             return []
         }
-        return GatewayDNS.resolvers(in: text)
+        let named = GatewayDNS.resolverAddresses(in: text)
+        let usable = named.filter { GatewayDNS.resolverIsUsable($0) }
+        for address in named where !usable.contains(address) {
+            GatewayDNS.noteResolverNotAsked(address)
+        }
+        return usable
     }
 
     // The resolvers a file of the system names.
@@ -241,6 +268,14 @@ enum GatewayDNS {
     // The file says one resolver per line, and the line says the word and
     // the address. The rest of the file is about other things.
     static func resolvers(in text: String) -> [String] {
+        return GatewayDNS.resolverAddresses(in: text).filter { GatewayDNS.resolverIsUsable($0) }
+    }
+
+    // The addresses of the resolvers a file of the system names.
+    //
+    // Every one of them is named, and the ones the app cannot ask are left to
+    // the one that decides which of them are used.
+    static func resolverAddresses(in text: String) -> [String] {
         var out: [String] = []
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -252,6 +287,30 @@ enum GatewayDNS {
             out.append(address)
         }
         return out
+    }
+
+    // Whether the app can ask this resolver.
+    //
+    // An address of v6 that carries a scope - "fe80::1%en0" - names a place
+    // and not only an address: the scope says which card of the machine the
+    // place is on. The socket of the app asks the system for the address, and
+    // the system gives back the address without the scope, because the scope
+    // is not a part of the address and the card is not chosen by the address.
+    // A datagram to such an address has nowhere to go.
+    //
+    // It was measured on this machine: the file of the system names the link
+    // local address of the router first, and every question to it timed out -
+    // with the scope and without it - while the resolver of the same file
+    // that is a plain address answered every question at once.
+    //
+    // A resolver that is left out is not a hole: the question of a terminal
+    // goes to the next one of the list.
+    static func resolverIsUsable(_ address: String) -> Bool {
+        let trimmed = address.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        // a scope is the name of a card after a percent sign
+        if trimmed.contains("%") { return false }
+        return true
     }
 
     // Where the system says its resolvers are.

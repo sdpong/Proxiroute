@@ -51,6 +51,34 @@ enum GatewayDNSChannel {
     // terminal waits for its answer.
     static let openWait: TimeInterval = 3
 
+    // How long the way out to the channel may take to open.
+    //
+    // A terminal waits for the answer of a name, and it asks again when the
+    // answer does not come: it was measured on this machine, where the first
+    // question of a terminal was asked again ten seconds later. The way out
+    // is opened by trying the servers of the policy one after the other, and
+    // every one of them is given a moment. Twenty-four servers and three
+    // seconds each are seventy-two seconds, and the question of the terminal
+    // goes to the resolver of the network only after all of them have been
+    // tried - long after the terminal has asked again.
+    //
+    // The way out is therefore given a budget, and the servers that are left
+    // when the budget is gone are not tried: the question goes to the
+    // resolver of the network, the way it went before. The budget and the
+    // wait of the resolvers are together less than the time a terminal
+    // waits.
+    static let openBudget: TimeInterval = 4
+
+    // How long one server of the policy may be given.
+    //
+    // The wait of a server is the wait that is left of the budget: a server
+    // that is given more would take the question past the time the terminal
+    // waits for the answer.
+    static func waitForServer(budgetLeft: TimeInterval) -> TimeInterval {
+        guard budgetLeft > 0 else { return 0 }
+        return min(openWait, budgetLeft)
+    }
+
     // The policy and the servers, as the window has them.
     private static let lock = NSLock()
     private static var policy = DNSPolicySettings()
@@ -180,9 +208,17 @@ enum GatewayDNSChannel {
         }
         GatewayDNSChannel.say("The dns of this app opens its way out through \(relays.count) server(s)")
 
+        // the way out is given a budget: a terminal does not wait for a minute
+        let deadline = Date().addingTimeInterval(GatewayDNSChannel.openBudget)
+
         for endpoint in GatewayDNSChannel.order(relays) {
+            let left = deadline.timeIntervalSinceNow
+            guard left > 0 else {
+                GatewayDNSChannel.say("The dns of this app did not open its way out in time: the question goes to the resolver of the network", "WARN")
+                break
+            }
             guard let association = LocalProxyDialer.udpAssociate(endpoint: endpoint,
-                                                                    timeout: GatewayDNSChannel.openWait) else {
+                                                                    timeout: GatewayDNSChannel.waitForServer(budgetLeft: left)) else {
                 GatewayDNSChannel.say("The dns of this app cannot answer: \(endpoint.label) did not give a udp relay", "WARN")
                 continue
             }
