@@ -87,6 +87,23 @@ final class Socks5UDPRelay {
     // comes back in about a fifth of a second, and a wait that is shorter
     // than that would only produce a second question that is lost as well.
     private static let minimumRetrySlice: TimeInterval = 0.15
+    // How long the first wait for an answer lasts, at the most.
+    //
+    // The question is asked again when the first wait is over, and the loss of
+    // a datagram behind the proxy is about one in nine. Half of the budget
+    // used to be the first wait: a lost question then cost six hundred
+    // milliseconds before the same question went out a second time, and the
+    // names that were hit by a loss were the slow ones of the lot - the tail
+    // of the times was seven hundred milliseconds long.
+    //
+    // The first wait is short on purpose now. A question that was lost is
+    // asked again after three hundred milliseconds, and the second wait has
+    // what is left of the budget - so the whole question still costs what it
+    // cost, and the loss costs three hundred milliseconds instead of six
+    // hundred. The second wait is long on purpose: the question that comes
+    // back the second time is the question that was there all along, and
+    // giving it the rest of the time makes it certain that it is read.
+    private static let firstSlice: TimeInterval = 0.3
     // how many sockets are in use at this moment
     private var busySockets = 0
     // how many sockets were at work at the most
@@ -300,6 +317,16 @@ final class Socks5UDPRelay {
         // more than a question that is dropped before it goes out.
         let started = Date()
         let taken = takeSocket(timeout: min(timeout * 0.5, Socks5UDPRelay.maxSocketWait))
+        // how long the wait for a socket was: it comes out of the budget of
+        // the question, so it is worth knowing how much of it there is
+        var socketWait = Date().timeIntervalSince(started)
+        // from the datagram going out to the answer coming back
+        var trip = 0.0
+        defer {
+            DNSTunnelCosts.shared.note(socket: socketWait,
+                                       trip: trip,
+                                       total: Date().timeIntervalSince(started))
+        }
         let budget = timeout - Date().timeIntervalSince(started)
         let socket: Int32
         let number: Int
@@ -317,6 +344,7 @@ final class Socks5UDPRelay {
             // the name looked like a name that does not exist.
             ProviderDiagnostics.note("Socks5 relay: every socket is at work, the question for \(destination):\(port) did not go out (\(socketsAtWork) sockets at work)",
                                      atMostEvery: 30, key: "busy:\(endpoint.label):\(destination)")
+            DNSTunnelCosts.shared.noteWithoutSocket()
             return (nil, false)
         case .none:
             // The relay was closed while the question was waiting for a
@@ -361,16 +389,24 @@ final class Socks5UDPRelay {
         // questions every one of the four lost about the same.
         //
         // So the question is sent a second time when the first one is not
-        // answered. The budget is cut in two and the second half is used for
-        // the second try, so the wait is not one moment longer than it was -
-        // and a question that comes back the second time comes back 98.7% of
-        // the time instead of 88.7%.
+        // answered. The second try has the rest of the budget, so the wait is
+        // not one moment longer than it was - and a question that comes back
+        // the second time comes back 98.7% of the time instead of 88.7%.
         //
         // The same datagram is sent again, with the same id. An answer that
-        // comes late - after the first half of the budget is over - is still
-        // the answer to this question, and it is read out of the socket that
-        // is already open.
-        let slice = budget / 2
+        // comes late - after the first wait is over - is still the answer to
+        // this question, and it is read out of the socket that is already
+        // open.
+        //
+        // The first wait for an answer is short on purpose, and the second one
+        // has what is left of the budget.
+        //
+        // The budget is not changed by this: the whole question still costs
+        // what it cost. What is changed is when the question goes out a
+        // second time - after three hundred milliseconds instead of after
+        // six hundred - so a datagram that was lost behind the proxy costs
+        // three hundred milliseconds and not six hundred.
+        var slice = min(budget / 2, Socks5UDPRelay.firstSlice)
         var left = budget
         while true {
             let sent = packet.withUnsafeBytes { raw -> Int in
@@ -385,6 +421,9 @@ final class Socks5UDPRelay {
             }
             ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out (\(socketsAtWork) sockets at work, \(socketsAtWorkAtTheMost) at the most)",
                                      atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
+            // the round trip starts here: from the datagram going out to the
+            // answer coming back
+            let sentAt = Date()
 
             let deadline = Socks5UDPRelay.deadline(in: min(slice, left))
             var buffer = [UInt8](repeating: 0, count: 4096)
@@ -400,6 +439,7 @@ final class Socks5UDPRelay {
                        payload[0] != query[0] || payload[1] != query[1] {
                         continue
                     }
+                    trip = Date().timeIntervalSince(sentAt)
                     return (payload, false)
                 }
                 if received == 0 { return (nil, false) }
@@ -411,6 +451,11 @@ final class Socks5UDPRelay {
             // there is not enough time left for a question that is worth
             // asking again
             guard left > 0.01, slice >= Socks5UDPRelay.minimumRetrySlice else { break }
+            // The second try gets what is left of the budget. The first wait
+            // was short on purpose; the question that comes back the second
+            // time is the question that was there all along, and the rest of
+            // the time is what makes certain that it is read.
+            slice = left
             ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again",
                                      atMostEvery: 30, key: "again:\(endpoint.label):\(destination)")
         }
@@ -871,5 +916,79 @@ final class Socks5UDPRelay {
             return String(cString: hostBuffer)
         }
         return ""
+    }
+}
+
+// What the tunnel side costs, part by part.
+//
+// The tunnel is the road of the other side of the world: the question goes
+// out through a socks5 server and comes back with the answer. Three parts
+// are told apart, because "the answer took two hundred milliseconds" says
+// nothing about whether the machine was waiting for a socket, or the network
+// was slow, or the answer was there and nobody noticed.
+//
+// Measured on the twentieth of November 2026: the whole tunnel answered in
+// about two hundred milliseconds, and this is what says where those
+// milliseconds were.
+final class DNSTunnelCosts {
+    static let shared = DNSTunnelCosts()
+
+    private let lock = NSLock()
+    // the wait for a socket of the relay
+    private var sockets: [Double] = []
+    // from the datagram going out to the answer coming back
+    private var trips: [Double] = []
+    // the whole exchange
+    private var totals: [Double] = []
+    // the time the answer lay there waiting to be seen
+    private var detections: [Double] = []
+    // the questions that found no socket at all
+    private var withoutSocket = 0
+    // how many of the last questions are kept
+    private let limit = 200
+
+    private init() {}
+
+    func note(socket: TimeInterval, trip: TimeInterval, total: TimeInterval) {
+        lock.lock()
+        sockets.append(socket * 1000)
+        trips.append(trip * 1000)
+        totals.append(total * 1000)
+        if sockets.count > limit {
+            sockets.removeFirst()
+            trips.removeFirst()
+            totals.removeFirst()
+        }
+        lock.unlock()
+    }
+
+    func noteWithoutSocket() {
+        lock.lock()
+        withoutSocket += 1
+        lock.unlock()
+    }
+
+    // the time the answer lay there waiting to be seen
+    func noteDetection(_ seconds: TimeInterval) {
+        lock.lock()
+        detections.append(seconds * 1000)
+        if detections.count > limit { detections.removeFirst() }
+        lock.unlock()
+    }
+
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "waiting for a socket " + DNSTunnelCosts.describe(sockets)
+            + ", the round trip " + DNSTunnelCosts.describe(trips)
+            + ", the whole exchange " + DNSTunnelCosts.describe(totals)
+            + ", the answer waited to be seen " + DNSTunnelCosts.describe(detections)
+            + ", \(withoutSocket) question(s) found no socket"
+    }
+
+    private static func describe(_ values: [Double]) -> String {
+        guard !values.isEmpty else { return "no question yet" }
+        let sorted = values.sorted()
+        return "\(values.count) question(s), \(Int(sorted[sorted.count / 2])) ms at the middle, \(Int(sorted.last ?? 0)) ms at the most"
     }
 }

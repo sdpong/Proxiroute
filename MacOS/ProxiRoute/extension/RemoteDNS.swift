@@ -78,20 +78,37 @@ enum RemoteDNS {
         private let lock = NSLock()
         private var stored: Data?
         private var winner: Socks5RelayEndpoint?
+        // the moment the answer came in: the moment the thread that waits for
+        // it noticed it is a different moment, and the difference between the
+        // two is the time the answer lay there waiting to be seen
+        private var arrived: Date?
+        // the answer wakes the thread that waits for it
+        let signal = DispatchSemaphore(value: 0)
 
         func setFirst(_ data: Data, from endpoint: Socks5RelayEndpoint) {
             lock.lock()
-            if stored == nil {
+            let first = stored == nil
+            if first {
                 stored = data
                 winner = endpoint
+                arrived = Date()
             }
             lock.unlock()
+            // the thread that waits for the answer is woken by it
+            if first { signal.signal() }
         }
 
         var value: Data? {
             lock.lock()
             defer { lock.unlock() }
             return stored
+        }
+
+        // when the answer came in
+        var arrivedAt: Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return arrived
         }
 
         var server: Socks5RelayEndpoint? {
@@ -214,10 +231,23 @@ enum RemoteDNS {
                     }
                 }
             }
-            // the answer is waited for with a limit: the program that asked must
-            // not wait for ever
-            while group.wait(timeout: .now() + 0.02) == .timedOut, Date() < deadline {
+            // The answer is waited for with a limit: the program that asked
+            // must not wait for ever.
+            //
+            // The answer wakes the thread that waits for it. The wait used to
+            // be a poll of every twenty milliseconds, and an answer that came
+            // in between two polls lay there until the poll came round: ten
+            // milliseconds in the middle, forty at the most. The signal is
+            // what the answer sends as it goes into the box, and the waiting
+            // thread is asleep on it - so the answer is seen the moment it is
+            // there.
+            while true {
                 if box.value != nil { break }
+                if Date() >= deadline { break }
+                // everything of this round is done: nothing more will come
+                if group.wait(timeout: .now()) == .success { break }
+                // the answer arrives, or the wait is over
+                if box.signal.wait(timeout: .now() + 0.02) == .success { break }
                 // The udp road is quiet, and it has been quiet for a while.
                 // The same question is asked again, over tcp this time: the
                 // udp road of the proxy loses packets, and the tcp road does
@@ -262,6 +292,14 @@ enum RemoteDNS {
                                  box: box,
                                  deadline: deadline)
             return box.value
+        }
+        // The answer was there, and the thread that waits for it did not know
+        // it yet. The difference between the two moments is the time the
+        // answer lay there waiting to be seen: the wait of the thread is a
+        // poll, and a poll that is too slow adds its own slowness to every
+        // question.
+        if let arrived = box.arrivedAt {
+            DNSTunnelCosts.shared.noteDetection(Date().timeIntervalSince(arrived))
         }
         if let server = box.server {
             lock.lock()

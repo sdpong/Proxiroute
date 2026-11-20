@@ -176,7 +176,8 @@ enum DNSOverTLS {
         // what the three parts of this question cost, in milliseconds
         DNSCosts.shared.note(opening: mark1.timeIntervalSince(mark0),
                              waiting: mark2.timeIntervalSince(mark1),
-                             closing: mark3.timeIntervalSince(mark2))
+                             closing: mark3.timeIntervalSince(mark2),
+                             limit: timeout)
         guard waited == .success else { return nil }
         // the answer of a resolver that was asked after another one had
         // answered is dropped: the first answer is the answer
@@ -460,31 +461,51 @@ final class DNSCosts {
     private var openings: [Double] = []
     private var waitings: [Double] = []
     private var closings: [Double] = []
+    // the limits that were given, and how much the wait went past them
+    private var limits: [Double] = []
+    private var overshoots: [Double] = []
     // how many of the last questions are kept
     private let limit = 200
 
     private init() {}
 
-    func note(opening: TimeInterval, waiting: TimeInterval, closing: TimeInterval) {
+    func note(opening: TimeInterval, waiting: TimeInterval, closing: TimeInterval,
+              limit given: TimeInterval) {
         lock.lock()
         openings.append(opening * 1000)
         waitings.append(waiting * 1000)
         closings.append(closing * 1000)
+        limits.append(given * 1000)
+        overshoots.append((waiting - given) * 1000)
         if openings.count > limit {
             openings.removeFirst()
             waitings.removeFirst()
             closings.removeFirst()
+            limits.removeFirst()
+            overshoots.removeFirst()
         }
         lock.unlock()
     }
 
     // What the three parts cost, said the way the provider says the rest.
+    //
+    // The limit and what it cost to wait are said together: a wait that goes
+    // past its own limit is not a wait that was given too much time, it is a
+    // wait that was not given the time it needed.
     func summary() -> String {
         lock.lock()
         defer { lock.unlock() }
         return "opening " + DNSCosts.describe(openings)
             + ", waiting " + DNSCosts.describe(waitings)
             + ", closing " + DNSCosts.describe(closings)
+            + ", " + DNSCosts.describe(limits) + " was given, the wait went past it by "
+            + DNSCosts.describe(overshoots)
+            + ", " + String(DNSCosts.countPast(overshoots)) + " went past it"
+    }
+
+    // How many of the waits went past the limit that was given for them.
+    private static func countPast(_ values: [Double]) -> Int {
+        values.filter { $0 > 0 }.count
     }
 
     private static func describe(_ values: [Double]) -> String {

@@ -338,6 +338,9 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // what the three parts of a question over tls cost: the opening of the
         // connection, the waiting for the answer, and the closing of it
         ProviderDiagnostics.note("DNS tls costs: \(DNSCosts.shared.summary())")
+        // what the tunnel side costs: the wait for a socket, the round trip,
+        // and the time the answer lay there waiting to be seen
+        ProviderDiagnostics.note("DNS tunnel costs: \(DNSTunnelCosts.shared.summary())")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
