@@ -270,6 +270,22 @@ enum DNSParser {
     // question the answer is about, and the id of the query, so the program
     // recognizes the answer as its own.
     static func nameError(_ query: Data) -> Data? {
+        return DNSParser.failure(query, code: 3)
+    }
+
+    // The answer that says the resolver could not answer.
+    //
+    // The code "no such name" is for a name that does not exist. A resolver
+    // that could not be reached - or that was not asked at all, because the
+    // name must not leave the machine - is a different thing, and the program
+    // that asked has to be able to tell them apart: one of them is worth
+    // trying again, the other one never will be.
+    static func serverFailure(_ query: Data) -> Data? {
+        return DNSParser.failure(query, code: 2)
+    }
+
+    // The answer that says the question could not be answered.
+    private static func failure(_ query: Data, code: UInt8) -> Data? {
         let b = [UInt8](query)
         guard b.count >= 12 else { return nil }
         let qdCount = Int(b[4]) << 8 | Int(b[5])
@@ -280,7 +296,7 @@ enum DNSParser {
         guard questionEnd <= b.count else { return nil }
         var out: [UInt8] = []
         out += [b[0], b[1]]                          // the id of the query
-        out += [0x80 | (b[2] & 0x01), 0x80 | 0x03]   // a response, and the code "no such name"
+        out += [0x80 | (b[2] & 0x01), 0x80 | code]   // a response, and the code
         out += [b[4], b[5]]                          // one question
         out += [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]  // no answer, no authority, nothing else
         out += b[12..<questionEnd]                   // the question itself

@@ -210,12 +210,12 @@ enum GatewayDNSChannel {
     // These are the ones a question of a terminal can be asked of without the
     // name going out in plain text: the name is inside the encrypted part
     // from the first byte to the last.
-    static func tlsEndpoints() -> [GatewayDNSOverTLS.Endpoint] {
+    static func tlsEndpoints() -> [DNSOverTLS.Endpoint] {
         lock.lock()
         let policy = GatewayDNSChannel.policy
         lock.unlock()
         let hosts = GatewayDNSChannel.resolvers(of: policy).map { $0.host }
-        return GatewayDNSOverTLS.endpoints(for: hosts)
+        return DNSOverTLS.endpoints(for: hosts)
     }
 
     // The way out of the channel.

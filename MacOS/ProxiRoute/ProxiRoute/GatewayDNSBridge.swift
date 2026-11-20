@@ -135,7 +135,7 @@ final class GatewayDNSBridge {
             return nil
         }
         for endpoint in endpoints {
-            let answer = GatewayDNSOverTLS.ask(query: question, endpoint: endpoint,
+            let answer = DNSOverTLS.ask(query: question, endpoint: endpoint,
                                                timeout: GatewayDNSBridge.resolverWait)
             if let answer {
                 GatewayDNSChannel.say("The name \(name ?? "of the question") is answered by \(endpoint.label) over tls")

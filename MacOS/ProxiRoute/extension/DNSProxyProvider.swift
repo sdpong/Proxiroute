@@ -369,94 +369,226 @@ class DNSProxyProvider: NEDNSProxyProvider {
             excluded = false
         }
 
+        // The way out.
+        //
+        // In the remote mode the names of this machine must not leave the
+        // machine in plain text, so the resolver of the network is not asked at
+        // all: the question goes to a resolver that speaks tls, and the answer
+        // comes back over the tls.
+        //
+        // The names that are on the exclusion list, and the names that only
+        // mean something on this network, are still answered by the resolver
+        // of the system: that is what they are on the list for, and a name
+        // that is meant to stay here does not leave here.
+        let encrypted = policy.resolvesRemotely && !excluded
+            && !(name.map { AppProxyProvider.isLocalOnlyLookup($0) } ?? false)
+        if encrypted {
+            answerOverTLS(query: query, name: name, to: server, on: flow)
+            return
+        }
+
         let session = state.session(for: target, create: { createUDPSession(to: target, from: nil) }, onNew: { fresh in
             // replies are parsed for the ip -> domain map, then handed back to the app
             fresh.setReadHandler({ [weak self] responses, _ in
                 guard let responses = responses else { return }
                 for response in responses {
-                    // A resolver that cannot read the question at all answers
-                    // "format error".
-                    //
-                    // For a reverse lookup that is the same answer as "no such
-                    // name": the question was about an address, and there is
-                    // no name for it. A program that reads "format error"
-                    // may try the question again, and it will not find a name
-                    // any better - and the resolver of this machine answers
-                    // that way for every address that is not of this network,
-                    // which is most of them.
-                    var reply = response
-                    if DNSParser.responseCode(response) == 1,
-                       let asked = DNSParser.questionName(response),
-                       DNSParser.reverseLookupAddress(asked) != nil,
-                       let none = DNSParser.nameError(response) {
-                        reply = none
-                    }
-                    var needsRemote = false
-                    if let parsed = DNSParser.parse(response) {
-                        // an excluded name must not become a proxy destination, so
-                        // it is not recorded at all
-                        if !excluded && !DNSPolicyStore.shared.policy.isExcluded(parsed.domain) {
-                            DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
-                            self?.counters.countAnswer(name: parsed.domain, addresses: parsed.ips)
-                            if DNSProxyProvider.noteAnswers <= 20 {
-                                ProviderDiagnostics.note("DNS answer: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
-                            }
-                        }
-                    }
-                    // Whether the name has to be asked again from a resolver that
-                    // is reached through the proxy.
-                    //
-                    // An address that only means something on this machine
-                    // cannot be the address the proxy connects to: some
-                    // resolvers answer a name with such an address, and the
-                    // traffic would never arrive.
-                    //
-                    // And a name the resolver of this Mac has nothing to say
-                    // about may be known by a resolver somewhere else: a
-                    // resolver inside China answers "no such name" for a name
-                    // that a resolver outside can see, and the app gives up
-                    // before it ever opens a connection. The remote mode says
-                    // that the proxy server is the one that resolves the name.
-                    //
-                    // An answer that holds records but no address is not one of
-                    // them: the resolver answered, the question was about
-                    // another kind of record, and asking it again somewhere
-                    // else gives the same kind of answer.
-                    needsRemote = AppProxyProvider.needsRemoteAnswer(response: response)
-                    if needsRemote {
-                        // The answer of the resolver of this machine is empty, so the
-                        // name has to be asked again from a resolver that is reached
-                        // through the proxy.
-                        //
-                        // When it is not asked again, the reason is said out loud.
-                        // Before, nothing was written: the empty answer of the
-                        // network was handed to the program that asked, and the
-                        // browser said that the site does not exist - with no
-                        // trace anywhere of the fact that the name was never
-                        // asked a second time. That is the hardest kind of fault
-                        // to find, so it is written down now.
-                        let name = DNSParser.questionName(response)
-                        let reason = DNSPolicyStore.shared.policy.remoteFallbackReason(name: name, excluded: excluded)
-                        if let reason {
-                            ProviderDiagnostics.note("DNS: \(name ?? "a name") is not asked again: \(reason)",
-                                                     atMostEvery: DNSProxyProvider.sayInterval,
-                                                     key: "skip:\(name ?? "-")")
-                        } else {
-                            // The question goes out to the other side of the world
-                            // and the answer is waited for with a limit: the
-                            // program that asked must not wait for ever, and the
-                            // answer of this Mac is written when there is none.
-                            let answered = self?.answerRemotely(response: response, excluded: excluded)
-                            flow.writeDatagrams([answered ?? reply], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
-                            continue
-                        }
-                    }
-                    flow.writeDatagrams([reply], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                    // What is done with an answer does not depend on where the
+                    // answer came from.
+                    guard let out = self?.answer(response: response, to: server,
+                                                 excluded: excluded) else { continue }
+                    flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
                 }
                 self?.writeStatus(running: true)
             }, maxDatagrams: 16)
         })
         session?.writeDatagram(query) { _ in }
+    }
+
+    // The answer of a resolver comes in.
+    //
+    // What is done with it does not depend on where it came from: the address
+    // of the name is remembered, and the name is asked again from a resolver
+    // that is reached through the proxy when this answer is not good enough.
+    //
+    // The answer to write back is nil when the name could not be resolved and
+    // the question must not go to the resolver of the network. That is the
+    // case when the answer came over tls and the resolver that is reached
+    // through the proxy did not answer either.
+    private func answer(response: Data, to server: NWHostEndpoint,
+                        excluded: Bool) -> Data? {
+        // A resolver that cannot read the question at all answers "format error".
+        //
+        // For a reverse lookup that is the same answer as "no such name": the
+        // question was about an address, and there is no name for it. A program
+        // that reads "format error" may try the question again, and it will not
+        // find a name any better - and the resolver of this machine answers
+        // that way for every address that is not of this network, which is
+        // most of them.
+        var reply = response
+        if DNSParser.responseCode(response) == 1,
+           let asked = DNSParser.questionName(response),
+           DNSParser.reverseLookupAddress(asked) != nil,
+           let none = DNSParser.nameError(response) {
+            reply = none
+        }
+        if let parsed = DNSParser.parse(response) {
+            // an excluded name must not become a proxy destination, so
+            // it is not recorded at all
+            if !excluded && !DNSPolicyStore.shared.policy.isExcluded(parsed.domain) {
+                DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
+                counters.countAnswer(name: parsed.domain, addresses: parsed.ips)
+                if DNSProxyProvider.noteAnswers <= 20 {
+                    ProviderDiagnostics.note("DNS answer: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
+                }
+            }
+        }
+        // Whether the name has to be asked again from a resolver that
+        // is reached through the proxy.
+        //
+        // An address that only means something on this machine
+        // cannot be the address the proxy connects to: some
+        // resolvers answer a name with such an address, and the
+        // traffic would never arrive.
+        //
+        // And a name the resolver of this Mac has nothing to say
+        // about may be known by a resolver somewhere else: a
+        // resolver inside China answers "no such name" for a name
+        // that a resolver outside can see, and the app gives up
+        // before it ever opens a connection. The remote mode says
+        // that the proxy server is the one that resolves the name.
+        //
+        // An answer that holds records but no address is not one of
+        // them: the resolver answered, the question was about
+        // another kind of record, and asking it again somewhere
+        // else gives the same kind of answer.
+        if AppProxyProvider.needsRemoteAnswer(response: response) {
+            // The answer of the resolver of this machine is empty, so the
+            // name has to be asked again from a resolver that is reached
+            // through the proxy.
+            //
+            // When it is not asked again, the reason is said out loud.
+            // Before, nothing was written: the empty answer of the
+            // network was handed to the program that asked, and the
+            // browser said that the site does not exist - with no
+            // trace anywhere of the fact that the name was never
+            // asked a second time. That is the hardest kind of fault
+            // to find, so it is written down now.
+            let name = DNSParser.questionName(response)
+            let reason = DNSPolicyStore.shared.policy.remoteFallbackReason(name: name, excluded: excluded)
+            if let reason {
+                ProviderDiagnostics.note("DNS: \(name ?? "a name") is not asked again: \(reason)",
+                                         atMostEvery: DNSProxyProvider.sayInterval,
+                                         key: "skip:\(name ?? "-")")
+            } else {
+                // The question goes out to the other side of the world
+                // and the answer is waited for with a limit: the
+                // program that asked must not wait for ever.
+                if let answered = answerRemotely(response: response, excluded: excluded) {
+                    return answered
+                }
+                // There was no answer there either. The answer that is in hand
+                // is still the answer of a resolver, and it is written back:
+                // the resolver of the network is not asked for it, because a
+                // name that goes out in plain text is a name the network
+                // knows, and that is the one thing the remote mode is there
+                // to prevent.
+                ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by the answer that came over tls: there was no answer on the other side of the world",
+                                         atMostEvery: DNSProxyProvider.sayInterval,
+                                         key: "noanswer:\(name ?? "-")")
+            }
+        }
+        return reply
+    }
+
+    // The question goes to a resolver that speaks tls, and the answer comes
+    // back over the tls.
+    //
+    // The resolver of the network is not asked at all: the name of this
+    // machine would leave the machine in plain text with it, and the network
+    // would know every name that is looked up here.
+    //
+    // The resolvers are asked one after the other, and the first one that
+    // answers is the one that is used. The ones that are reachable without a
+    // proxy are asked first: they answer in about ten milliseconds, while
+    // the ones that are only reachable through the proxy would each cost a
+    // timeout before they are given up on.
+    private func answerOverTLS(query: Data, name: String?, to server: NWHostEndpoint,
+                                on flow: NEAppProxyUDPFlow) {
+        let policy = DNSPolicyStore.shared.policy
+        let endpoints = DNSProxyProvider.tlsEndpoints(policy: policy)
+        guard !endpoints.isEmpty else {
+            ProviderDiagnostics.note("DNS: \(name ?? "a name") is not asked: there is no resolver that speaks tls",
+                                     atMostEvery: DNSProxyProvider.sayInterval,
+                                     key: "notls:\(name ?? "-")")
+            writeFailure(query: query, name: name, to: server, on: flow)
+            return
+        }
+        DNSProxyProvider.remoteQueue.async { [weak self] in
+            guard let self else { return }
+            var answer: Data?
+            for endpoint in endpoints {
+                if let got = DNSOverTLS.ask(query: query, endpoint: endpoint,
+                                            timeout: DNSProxyProvider.tlsWait) {
+                    answer = got
+                    ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by \(endpoint.label) over tls",
+                                             atMostEvery: DNSProxyProvider.sayInterval,
+                                             key: "tls:\(name ?? "-")")
+                    break
+                }
+                ProviderDiagnostics.note("DNS: the resolver \(endpoint.label) did not answer in time",
+                                         atMostEvery: DNSProxyProvider.sayInterval,
+                                         key: "tlsno:\(endpoint.label)")
+            }
+            guard let answer else {
+                // No resolver that speaks tls answered. The other side of the
+                // world is asked before the question is given up: that road
+                // is encrypted as well, and it is the road that knows the
+                // names that a resolver here does not know.
+                if let far = self.answerRemotely(query: query, excluded: false) {
+                    flow.writeDatagrams([far], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                    self.writeStatus(running: true)
+                    return
+                }
+                // Neither road answered. The resolver of the network is not
+                // asked: the name would leave the machine in plain text, and
+                // that is the one thing this way out exists to prevent.
+                self.writeFailure(query: query, name: name, to: server, on: flow)
+                return
+            }
+            guard let out = self.answer(response: answer, to: server,
+                                        excluded: false) else {
+                self.writeFailure(query: query, name: name, to: server, on: flow)
+                return
+            }
+            flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+            self.writeStatus(running: true)
+        }
+    }
+
+    // The answer that says the name could not be resolved.
+    //
+    // It is not the answer "no such name": that one says the name does not
+    // exist, and this one says that the question was not answered. The
+    // program that asked can tell the two apart, and it can try again.
+    private func writeFailure(query: Data, name: String?, to server: NWHostEndpoint,
+                              on flow: NEAppProxyUDPFlow) {
+        guard let failure = DNSParser.serverFailure(query) else { return }
+        ProviderDiagnostics.note("DNS: \(name ?? "a name") is not answered: the question was not asked of anyone",
+                                 atMostEvery: DNSProxyProvider.sayInterval,
+                                 key: "failed:\(name ?? "-")")
+        flow.writeDatagrams([failure], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+    }
+
+    // The resolvers that can be asked over tls, and are reachable without a
+    // proxy.
+    //
+    // They are asked before the ones of the policy: the ones of the policy
+    // are the ones that are reached through the proxy, and asking one of them
+    // from here costs a timeout before it is given up on.
+    private static func tlsEndpoints(policy: DNSPolicy) -> [DNSOverTLS.Endpoint] {
+        var list = DNSOverTLS.direct
+        list.append(contentsOf: policy.remoteResolvers)
+        return DNSOverTLS.endpoints(for: list)
     }
 
     // The queue the questions that go to the other side of the world are asked
@@ -468,6 +600,14 @@ class DNSProxyProvider: NEDNSProxyProvider {
 
     // How long the answer of the other side of the world is waited for.
     private static let remoteWait: TimeInterval = 3
+
+    // How long a resolver that speaks tls is given to answer.
+    //
+    // It is asked over a connection of its own, and the handshake of that
+    // connection is part of the wait: the resolver of AliDNS answered in about
+    // nine milliseconds on the 20th of November 2026, and the whole question
+    // came back in less than twenty.
+    private static let tlsWait: TimeInterval = 1.5
     // how often the same thing is said in the log
     private static let sayInterval: TimeInterval = 30
 
@@ -497,14 +637,22 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // through the proxy, so the network of this machine never sees it, and the
     // resolver that answers is one that knows the name.
     private func answerRemotely(response: Data, excluded: Bool) -> Data? {
+        // the question of the answer is the question to ask again
+        guard let query = DNSParser.query(from: response) else { return nil }
+        return answerRemotely(query: query, excluded: excluded)
+    }
+
+    // The question is asked of a resolver that is reached through the proxy.
+    //
+    // The question itself is the parameter and not the answer, because the
+    // way out that has no answer at all yet has to be able to use it too.
+    private func answerRemotely(query: Data, excluded: Bool) -> Data? {
         guard !excluded else { return nil }
         let policy = DNSPolicyStore.shared.policy
-        guard policy.resolvesRemotely, let name = DNSParser.questionName(response) else { return nil }
+        guard policy.resolvesRemotely, let name = DNSParser.questionName(query) else { return nil }
         // the exclusion list is about names, not about the query that carried
         // them: the name of this answer is the one that decides
         guard !policy.isExcluded(name) else { return nil }
-        // the question of the answer is the question to ask again
-        guard let query = DNSParser.query(from: response) else { return nil }
 
         // The line is not written every time: the names that no resolver
         // answers are asked again and again, and a line for every attempt

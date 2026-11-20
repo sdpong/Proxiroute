@@ -4,14 +4,15 @@ import Security
 
 // A name that is asked of a resolver over tls.
 //
-// The names of the terminals of the network must not go out in plain text.
-// A question that is asked of the resolver of the network leaves the machine
-// with the name in it, and the network sees it: every name of every terminal
-// of the network is a name the network knows.
+// The names of the terminals of the network must not go out in plain text, and
+// neither must the names that the programs of this machine ask about. A
+// question that is asked of the resolver of the network leaves the machine
+// with the name in it, and the network sees it: every name is a name the
+// network knows.
 //
-// The question is therefore asked of the resolvers of the policy over tls.
-// The name is inside the encrypted part from the first byte to the last, and
-// the only thing the network sees is a connection to a resolver.
+// The question is therefore asked of the resolvers of the policy over tls. The
+// name is inside the encrypted part from the first byte to the last, and the
+// only thing the network sees is a connection to a resolver.
 //
 // A resolver that speaks tls is told by the name its certificate carries, and
 // the name is the one that is said in the handshake. The table below says
@@ -22,7 +23,7 @@ import Security
 // on this machine on the 20th of November 2026 - the resolver of AliDNS
 // answers under "dns.alidns.com" and refuses every question that is asked
 // under "dot.alidns.com", with the same address and the same port.
-enum GatewayDNSOverTLS {
+enum DNSOverTLS {
 
     // One resolver that can be asked over tls.
     struct Endpoint {
@@ -58,6 +59,26 @@ enum GatewayDNSOverTLS {
         "149.112.112.112": "dns.quad9.net",
     ]
 
+    // The resolvers that can be asked over tls and are reachable without a
+    // proxy.
+    //
+    // They are the ones that can hold the place of the resolver of the
+    // network: the question goes out encrypted, and the answer comes back
+    // encrypted, and the network sees nothing but a connection to a resolver.
+    //
+    // Measured on this machine on the 20th of November 2026, with the name of
+    // the certificate in the handshake:
+    //
+    //   223.5.5.5   dns.alidns.com    answers in about 9 ms
+    //   223.6.6.6   dns.alidns.com    answers in about 5 ms
+    //   1.12.12.12  dot.pub            answers in about 30 ms
+    //
+    // 8.8.8.8, 9.9.9.9 and 1.1.1.1 are in the table of the names above, but
+    // they are not reachable from this machine without a proxy: they are the
+    // resolvers that are asked through the proxy, not the ones that are asked
+    // from here.
+    static let direct = ["223.5.5.5", "223.6.6.6", "1.12.12.12"]
+
     // The resolvers of the policy that can be asked over tls.
     //
     // A resolver that is not in the table is left out: it cannot be asked
@@ -71,9 +92,9 @@ enum GatewayDNSOverTLS {
             // an address with a port of its own is still the address of the
             // resolver: the port of tls is the port of tls
             let address = host.split(separator: ":").first.map(String.init) ?? host
-            guard let name = GatewayDNSOverTLS.known[address] else { continue }
+            guard let name = DNSOverTLS.known[address] else { continue }
             if out.contains(where: { $0.address == address }) { continue }
-            out.append(Endpoint(address: address, name: name, port: GatewayDNSOverTLS.port))
+            out.append(Endpoint(address: address, name: name, port: DNSOverTLS.port))
         }
         return out
     }
@@ -116,7 +137,7 @@ enum GatewayDNSOverTLS {
                         finished.signal()
                         return
                     }
-                    GatewayDNSOverTLS.receive(connection: connection, into: Data(),
+                    DNSOverTLS.receive(connection: connection, into: Data(),
                                              answer: answer, finished: finished)
                 })
             case .failed, .cancelled:
@@ -157,7 +178,7 @@ enum GatewayDNSOverTLS {
                 finished.signal()
                 return
             }
-            GatewayDNSOverTLS.receive(connection: connection, into: buffer,
+            DNSOverTLS.receive(connection: connection, into: buffer,
                                       answer: answer, finished: finished)
         }
     }
