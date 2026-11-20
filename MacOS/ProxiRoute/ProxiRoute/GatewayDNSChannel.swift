@@ -97,7 +97,11 @@ enum GatewayDNSChannel {
         let resolvers = GatewayDNSChannel.resolvers(of: GatewayDNSChannel.policy)
         let relays = GatewayDNSChannel.relays
         lock.unlock()
-        GatewayDNSChannel.say("The dns of this app: resolution \(mode), \(resolvers.count) resolver(s), \(relays.count) server(s) that can carry a datagram")
+        let encrypted = GatewayDNSChannel.tlsEndpoints()
+        GatewayDNSChannel.say("The dns of this app: resolution \(mode), \(resolvers.count) resolver(s), "
+            + "\(relays.count) server(s) that can carry a datagram, "
+            + "\(encrypted.count) resolver(s) that speak tls: "
+            + (encrypted.isEmpty ? "none" : encrypted.map { $0.label }.joined(separator: ", ")))
     }
 
     // What the log says.
@@ -110,12 +114,35 @@ enum GatewayDNSChannel {
     private static var said = 0
     private static let sayLimit = 50
 
+    // The lines that are always said, however many lines were said before.
+    //
+    // The limit above is there because the names come and go with every
+    // question of a terminal, and a line for every one of them is a wall of
+    // the same line. But the reason why the channel does not answer is not
+    // such a line: it is the reason why the names of the terminals go out in
+    // plain text, and it must be seen every time it is there.
+    private static let alwaysLimit = 500
+
     static func say(_ message: String, _ level: String = "INFO") {
         sayLock.lock()
         let count = said
         said += 1
         sayLock.unlock()
         guard count < GatewayDNSChannel.sayLimit else { return }
+        GatewayDNSChannel.logHandler?(message, level)
+    }
+
+    // A line that says why the channel did not do its work.
+    //
+    // It is said every time, and not only for the first fifty lines: a
+    // person who sees the names of the terminals go out in plain text needs
+    // to see why the channel did not keep them in.
+    static func sayAlways(_ message: String, _ level: String = "WARN") {
+        sayLock.lock()
+        let count = said
+        said += 1
+        sayLock.unlock()
+        guard count < GatewayDNSChannel.alwaysLimit else { return }
         GatewayDNSChannel.logHandler?(message, level)
     }
 
@@ -134,23 +161,23 @@ enum GatewayDNSChannel {
         // names. The other two say that a resolver of this machine answers,
         // and the query goes the way it went before.
         guard policy.mode == .remote else {
-            GatewayDNSChannel.say("The dns of this app does not answer: the policy resolves names \(policy.mode.rawValue)", "INFO")
+            GatewayDNSChannel.sayAlways("The dns of this app does not answer: the policy resolves names \(policy.mode.rawValue)")
             return false
         }
         // An excluded name is answered by the resolver of the network: it must
         // never become a proxy destination, and the names of the local network
         // are only known there.
         if let name, !name.isEmpty, policy.isExcluded(name) {
-            GatewayDNSChannel.say("The dns of this app does not answer \(name): the name is on the exclusion list", "INFO")
+            GatewayDNSChannel.sayAlways("The dns of this app does not answer \(name): the name is on the exclusion list")
             return false
         }
         guard !GatewayDNSChannel.resolvers(of: policy).isEmpty else {
-            GatewayDNSChannel.say("The dns of this app does not answer: the policy names no resolver", "INFO")
+            GatewayDNSChannel.sayAlways("The dns of this app does not answer: the policy names no resolver")
             return false
         }
         // There is no way out without a server that can carry the question.
         guard !relays.isEmpty else {
-            GatewayDNSChannel.say("The dns of this app does not answer: there is no server that can carry a datagram", "INFO")
+            GatewayDNSChannel.sayAlways("The dns of this app does not answer: there is no server that can carry a datagram")
             return false
         }
         return true
@@ -178,6 +205,19 @@ enum GatewayDNSChannel {
         }
     }
 
+    // The resolvers of the policy that speak tls.
+    //
+    // These are the ones a question of a terminal can be asked of without the
+    // name going out in plain text: the name is inside the encrypted part
+    // from the first byte to the last.
+    static func tlsEndpoints() -> [GatewayDNSOverTLS.Endpoint] {
+        lock.lock()
+        let policy = GatewayDNSChannel.policy
+        lock.unlock()
+        let hosts = GatewayDNSChannel.resolvers(of: policy).map { $0.host }
+        return GatewayDNSOverTLS.endpoints(for: hosts)
+    }
+
     // The way out of the channel.
     //
     // The association of the proxy carries the question, and every resolver
@@ -203,7 +243,7 @@ enum GatewayDNSChannel {
 
         let resolvers = GatewayDNSChannel.resolvers(of: policy)
         guard !resolvers.isEmpty else {
-            GatewayDNSChannel.say("The dns of this app cannot answer: the policy names no resolver", "WARN")
+            GatewayDNSChannel.sayAlways("The dns of this app cannot answer: the policy names no resolver")
             return nil
         }
         GatewayDNSChannel.say("The dns of this app opens its way out through \(relays.count) server(s)")
@@ -214,12 +254,12 @@ enum GatewayDNSChannel {
         for endpoint in GatewayDNSChannel.order(relays) {
             let left = deadline.timeIntervalSinceNow
             guard left > 0 else {
-                GatewayDNSChannel.say("The dns of this app did not open its way out in time: the question goes to the resolver of the network", "WARN")
+                GatewayDNSChannel.sayAlways("The dns of this app did not open its way out in time: the question goes to the resolver of the network")
                 break
             }
             guard let association = LocalProxyDialer.udpAssociate(endpoint: endpoint,
                                                                     timeout: GatewayDNSChannel.waitForServer(budgetLeft: left)) else {
-                GatewayDNSChannel.say("The dns of this app cannot answer: \(endpoint.label) did not give a udp relay", "WARN")
+                GatewayDNSChannel.sayAlways("The dns of this app cannot answer: \(endpoint.label) did not give a udp relay")
                 continue
             }
             let headers = resolvers.map { LocalProxyDialer.udpHeader(host: $0.host, port: $0.port) }

@@ -67,9 +67,6 @@ final class GatewayUDPSession {
     // in time, the next one is asked; when there is no next one, the question
     // goes to the resolver the terminal asked, the way it went before.
     private var channelDeadline: Date?
-    // where the question goes when the channel gives up
-    private var directHost: String = ""
-    private var directPort: Int = 0
 
     // The datagrams that are waiting to go out.
     private var pending: [Data] = []
@@ -440,8 +437,6 @@ final class GatewayUDPSession {
 
         isDNS = GatewayDNS.isDNS(port: plan.target.port)
         flowID = plan.flow
-        directHost = plan.target.directHost
-        directPort = plan.target.port
         // the window is told which flow of the window this flow of datagrams
         // is, so that the row of the terminal can be closed from the window
         onOpened?(plan.flow)
@@ -451,22 +446,37 @@ final class GatewayUDPSession {
             // a rule blocks the traffic: the datagrams are dropped, and the
             // flow is not opened
             return false
-        case .direct:
-            // A query for a name is answered by the dns of this app.
-            //
-            // The question goes to the resolvers of the policy, and they are
-            // reached through the proxy: the network of this machine never
-            // sees the name. The answer comes back as it is, the name is
-            // remembered with the addresses it stood for, and the traffic that
-            // follows is matched against the name.
-            //
-            // When the proxy is not there, or does not answer, the question
-            // goes to the resolver the terminal asked: a network without our
-            // dns still has a dns.
-            if plan.answersWithDNS {
-                GatewayDNSChannel.say("A query of a terminal goes to the dns of this app")
+        default:
+            break
+        }
+
+        // A query for a name is answered by the dns of this app.
+        //
+        // The question goes to the resolvers of the policy over tls: the
+        // network of this machine never sees the name, and the answer is one
+        // that the traffic of the terminal can be routed by.
+        //
+        // The rule of the app is not asked about it. A question of a name is
+        // not traffic that goes to a place: it is a question that the app
+        // answers itself, and the place the question was going to is of no
+        // use to it. The resolver of the network is not asked either - the
+        // question was rewritten to it before, and the name of every terminal
+        // of the network went out in plain text because of it.
+        if plan.answersWithDNS {
+            GatewayDNSChannel.say("A query of a terminal goes to the dns of this app")
+            // the door: the question goes out over tls and the answer comes
+            // back as a datagram
+            if GatewayDNSBridge.shared.open() {
+                let port = GatewayDNSBridge.shared.datagramPort
+                if port > 0,
+                   let socket = LocalProxySocket.connectUDP(host: GatewayDNSBridge.host, port: port) {
+                    upstreamSocket = socket
+                    return true
+                }
             }
-            if plan.answersWithDNS, let way = GatewayDNSChannel.open() {
+            // there is no resolver that speaks tls: the question goes to the
+            // resolvers of the policy through a server that can carry it
+            if let way = GatewayDNSChannel.open() {
                 upstreamSocket = way.association.socket
                 controlSocket = way.association.control
                 relayAddress = GatewayUDPSession.address(host: way.association.host, port: way.association.port)
@@ -478,6 +488,19 @@ final class GatewayUDPSession {
                 channelDeadline = Date().addingTimeInterval(GatewayDNSChannel.resolverWait)
                 return true
             }
+            // There is no way out that keeps the name, and the question is not
+            // asked at all. The resolver of the network is not asked either:
+            // a name that goes out in plain text is a name the network knows,
+            // and that is the one thing this way out exists to prevent.
+            GatewayDNSChannel.sayAlways("The dns of this app has no way out that keeps the name: the question is not asked")
+            return false
+        }
+
+        switch plan.upstream {
+        case .blocked:
+            return false
+        case .direct:
+            // the traffic goes straight out
             guard let socket = LocalProxySocket.connectUDP(host: plan.target.directHost,
                                                            port: plan.target.port) else {
                 return false
@@ -508,10 +531,14 @@ final class GatewayUDPSession {
 
     // The channel gave up.
     //
-    // None of the resolvers answered in time, so the question goes to the
-    // resolver the terminal asked, the way it went before. The question is
-    // sent again, because the answer that is waited for is the answer of the
-    // resolver of the network now.
+    // None of the resolvers answered in time. The question is not asked
+    // again: the resolver of the network is not asked either, for the same
+    // reason it is not asked in the first place - the name of the terminal
+    // would go out in plain text, and that is the one thing this way out
+    // exists to prevent.
+    //
+    // The terminal asks again when it gets no answer, and the question is
+    // asked over tls then.
     private func giveUpChannel() {
         guard channelDeadline != nil else { return }
         channelDeadline = nil
@@ -519,7 +546,7 @@ final class GatewayUDPSession {
         headers = []
         headerIndex = 0
         carriesHeader = false
-        GatewayDNSChannel.say("The dns of this app did not answer in time: the question goes to the resolver of the network", "WARN")
+        GatewayDNSChannel.sayAlways("The dns of this app did not answer in time: the question is not asked in plain text")
         if upstreamSocket >= 0 {
             Darwin.close(upstreamSocket)
             upstreamSocket = -1
@@ -527,13 +554,6 @@ final class GatewayUDPSession {
         if controlSocket >= 0 {
             Darwin.close(controlSocket)
             controlSocket = -1
-        }
-        guard !directHost.isEmpty else { return }
-        guard let socket = LocalProxySocket.connectUDP(host: directHost, port: directPort) else { return }
-        upstreamSocket = socket
-        // the question goes out again, to the resolver of the network
-        if let question = lastQuestion {
-            sendUpstream(question)
         }
     }
 

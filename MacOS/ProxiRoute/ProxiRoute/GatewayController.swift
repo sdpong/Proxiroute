@@ -167,6 +167,12 @@ final class GatewayController: ObservableObject {
         // went: a question that was answered by the network and a question
         // that was answered by the app have to be told apart.
         GatewayDNSChannel.logHandler = dataPlane.logHandler
+        // A datagram that goes out in plain text is said as well: the names
+        // of the terminals must not leave the machine in plain text, and a
+        // person in front of the app has to see it when one does.
+        LocalProxySocket.datagramNoteHandler = { message in
+            AppLog.write(message, level: "WARN")
+        }
     }
 
     // The gateway is asked to start.

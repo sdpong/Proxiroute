@@ -924,6 +924,16 @@ final class GatewayDataPlane {
             for other in GatewayDNS.names(for: address) where other != name {
                 names.append(other)
             }
+        } else if GatewayDNS.isDNS(port: originalPort), isOwnAddress(originalAddress) {
+            // A question of a name that came over tcp.
+            //
+            // The dns of this app answers it: the name goes out inside the
+            // encrypted part, and the answer is the one the traffic of the
+            // terminal can be routed by.
+            if answerQuestionOverTCP(fd: fd, peer: peer.address) { return }
+            // The question is not one of ours: it goes the way it went
+            // before, to the resolver of the network.
+            names = GatewayDNS.names(for: originalAddress)
         } else {
             // The names the address is known by. They were learned from the
             // dns of the clients, and they are what a rule that names a host
@@ -974,6 +984,97 @@ final class GatewayDataPlane {
 
         log("The connection of \(peer.address) to \(plan.target.text) goes \(description(of: plan.upstream))", level: "INFO")
         relay(client: fd, upstream: upstreamFD, dns: GatewayDNS.isDNS(port: plan.target.port), head: head, flow: flow)
+    }
+
+    // A question of a name that came over tcp.
+    //
+    // The question is asked of the resolvers of the policy over tls, and the
+    // answer is given to the terminal: the name goes out inside the
+    // encrypted part, and the answer is the one the traffic of the terminal
+    // can be routed by.
+    //
+    // The question is read whole: a question of dns over tcp has its two
+    // byte length in front of it, and the name is in the message that
+    // follows.
+    //
+    // The answer is false when the question is not ours to answer: a name on
+    // the exclusion list is answered by the resolver of the network, and the
+    // policy of the app may say that the app answers no name at all.
+    private func answerQuestionOverTCP(fd: Int32, peer: String) -> Bool {
+        guard let framed = readDNSMessage(fd) else { return false }
+        let question = Data(framed.dropFirst(2))
+        let name = DNSParser.questionName(question)
+        guard GatewayDNSChannel.answers(name: name) else { return false }
+        guard let answer = GatewayDNSBridge.shared.askOverTLS(question, name: name) else {
+            log("The question of \(peer) for \(name ?? "a name") was not answered: "
+                + "the name was not asked in plain text", level: "WARN")
+            return true
+        }
+        // The answer of a resolver is where the name and the address are said
+        // together. The gateway mode remembers it, and the rules that name a
+        // host have something to match against afterwards.
+        GatewayDNS.record(answer: answer)
+        var payload = answer
+        // The clients are given the address of this machine, so that the
+        // filter of the system only has to change the port of the traffic and
+        // not its address. The answer is changed to match.
+        if let given = GatewayDNS.addressGivenToClients,
+           let rewritten = DNSParser.rewriteAddresses(payload, to: given) {
+            payload = rewritten
+        }
+        // The answer goes back with its two byte length in front: that is
+        // what dns over tcp is.
+        var out = Data()
+        out.append(UInt8((payload.count >> 8) & 0xFF))
+        out.append(UInt8(payload.count & 0xFF))
+        out.append(payload)
+        out.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = Darwin.write(fd, base, raw.count)
+        }
+        log("The question of \(peer) for \(name ?? "a name") is answered over tls", level: "INFO")
+        return true
+    }
+
+    // One message of dns over tcp.
+    //
+    // The two bytes in front say how long the message is. The socket waits a
+    // moment and gives up: a client that connects and says nothing is not a
+    // client that can be answered.
+    private func readDNSMessage(_ fd: Int32) -> Data? {
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        defer {
+            tv = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        }
+        var head = [UInt8](repeating: 0, count: 2)
+        var got = 0
+        while got < 2 {
+            let count = Darwin.read(fd, &head[got], 2 - got)
+            if count > 0 {
+                got += count
+                continue
+            }
+            if count < 0, errno == EINTR { continue }
+            return nil
+        }
+        let length = (Int(head[0]) << 8) | Int(head[1])
+        guard length > 0, length <= 65535 else { return nil }
+        var message = [UInt8](repeating: 0, count: length)
+        got = 0
+        while got < length {
+            let count = Darwin.read(fd, &message[got], length - got)
+            if count > 0 {
+                got += count
+                continue
+            }
+            if count < 0, errno == EINTR { continue }
+            return nil
+        }
+        var out = Data(head)
+        out.append(contentsOf: message)
+        return out
     }
 
     // The first bytes of a connection.

@@ -248,6 +248,10 @@ enum LocalProxySocket {
     // The socket that reaches a host with udp. The socket is connected, so
     // that only the datagrams of that host come in.
     static func connectUDP(host: String, port: Int) -> Int32? {
+        // A question for a name that goes out in plain text is a hole in the
+        // dns of the network, and the person in front of the app has to be
+        // able to see where it came from.
+        LocalProxySocket.noteUDPConnection(host: host, port: port)
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_DGRAM
@@ -279,6 +283,32 @@ enum LocalProxySocket {
             candidate = addr.pointee.ai_next
         }
         return nil
+    }
+
+    // Where the datagrams of a question for a name went out.
+    //
+    // The line says which of the places that open a datagram it was, so that
+    // the reason why the names of the terminals go out in plain text is a
+    // thing that can be seen and not only guessed at.
+    static var datagramNoteHandler: ((String) -> Void)?
+
+    private static let noteLock = NSLock()
+    private static var noted = 0
+    private static let noteLimit = 200
+
+    static func noteUDPConnection(host: String, port: Int) {
+        guard port == 53 else { return }
+        noteLock.lock()
+        let count = noted
+        noted += 1
+        noteLock.unlock()
+        guard count < noteLimit else { return }
+        // the place that opened it is told by the caller of the caller
+        let place = Thread.callStackSymbols.first { line in
+            line.contains("GatewayUDPSession") || line.contains("LocalProxyUDPRelay")
+        } ?? "a place that is not known"
+        let short = place.split(separator: " ").last.map(String.init) ?? place
+        LocalProxySocket.datagramNoteHandler?("A datagram goes out in plain text to \(host):\(port) from \(short)")
     }
 
     // Writes everything, or says that it could not.
