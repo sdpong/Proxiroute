@@ -124,6 +124,59 @@ phase() {
   say "phase $tag closes"
 }
 
+# one phase: the door of the app is asked, and nothing else
+#
+# The door is on the loopback, and its port is not fixed: it is chosen when
+# the app starts, so the port is looked for every time. The door is what the
+# terminals of the network ask, and it has only one road: the resolvers that
+# speak tls. When that road is closed, the door has nothing to say.
+#
+# The time of the question is measured here and not taken from dig: dig says
+# nothing about the time it waited when there was no answer at all, and the
+# time it waited is exactly what this phase is about.
+door_phase() {
+  local tag="$1" secs="$2" cap="$3"
+  say "phase $tag opens"
+  date "+%H:%M:%S" > "$OUT/marks_$tag.txt"
+  echo "start_epoch $(date +%s)" >> "$OUT/marks_$tag.txt"
+  echo "own_ip $OWN_IP" >> "$OUT/marks_$tag.txt"
+
+  ( tcpdump -i en0 -n -s 0 -U -e -w "$cap" \
+      'port 53 or port 853' >/dev/null 2>&1 & echo $! > "$OUT/tcp.pid" )
+  sleep 1
+
+  local end_ts=$(( $(date +%s) + secs ))
+  while [ "$(date +%s)" -lt "$end_ts" ]; do
+    local door_port
+    door_port=$(lsof -nP -a -p "$(pgrep -f 'ProxiRoute.app/Contents/MacOS' | head -1)" \
+                -iUDP 2>/dev/null | grep '127\.0\.0\.1:' | head -1 \
+                | sed -E 's/.*127\.0\.0\.1:([0-9]+).*/\1/')
+    if [ -z "$door_port" ]; then
+      echo "$(date '+%H:%M:%S') phase=$tag name=door:- status=none ms=none answers=0 door=notfound" \
+        >> "$OUT/probes_$tag.txt"
+    else
+      for name in "$NAME_REAL" "$NAME_FAKE"; do
+        local out status qtime answers started ended
+        started=$(perl -MTime::HiRes -e 'printf "%.0f", Time::HiRes::time()*1000')
+        out=$(dig @127.0.0.1 -p "$door_port" "$name" A +tries=1 +time=5 2>&1)
+        ended=$(perl -MTime::HiRes -e 'printf "%.0f", Time::HiRes::time()*1000')
+        status=$(echo "$out" | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)
+        qtime=$(echo "$out" | sed -n 's/;; Query time: \([0-9]*\) msec.*/\1/p' | head -1)
+        answers=$(echo "$out" | grep -c "^$name\." || true)
+        echo "$(date '+%H:%M:%S') phase=$tag name=door:$name status=${status:-none} ms=$((ended-started)) answers=$answers qtime=${qtime:-none} door=$door_port" \
+          >> "$OUT/probes_$tag.txt"
+      done
+    fi
+    sleep 2
+  done
+
+  kill -9 "$(cat "$OUT/tcp.pid")" 2>/dev/null
+  sleep 2
+  echo "end_epoch $(date +%s)" >> "$OUT/marks_$tag.txt"
+  date "+%H:%M:%S" >> "$OUT/marks_$tag.txt"
+  say "phase $tag closes"
+}
+
 # the logs of the extension and of the app, cut by the marks of the run
 collect_logs() {
   local tag="$1"
@@ -161,6 +214,14 @@ door_state
 phase B "$SECONDS_PER_PHASE" "$OUT/B.pcap"
 collect_logs B
 say "phase B is done"
+
+# ---------------------------------------------------------------- phase D
+# The door of the app is asked while the road of the resolvers that speak
+# tls is still closed. The rule is still in place, and the door is asked
+# directly on the loopback.
+door_phase D 150 "$OUT/D.pcap"
+collect_logs D
+say "phase D is done"
 
 # ---------------------------------------------------------------- phase C
 say "the rule comes out"

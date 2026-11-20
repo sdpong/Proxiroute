@@ -341,6 +341,9 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // what the tunnel side costs: the wait for a socket, the round trip,
         // and the time the answer lay there waiting to be seen
         ProviderDiagnostics.note("DNS tunnel costs: \(DNSTunnelCosts.shared.summary())")
+        // the same numbers, with the questions that were answered apart from
+        // the questions that were lost
+        ProviderDiagnostics.note("DNS tunnel answers: \(DNSTunnelCosts.shared.answeredSummary())")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {

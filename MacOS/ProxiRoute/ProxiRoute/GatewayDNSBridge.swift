@@ -223,7 +223,7 @@ final class GatewayDNSBridge {
     // The answer goes back the way the question came.
     private func answerDatagram(_ question: Data, to sender: sockaddr_in, from fd: Int32) {
         let name = DNSParser.questionName(question)
-        guard let answer = self.askOverTLS(question, name: name) else { return }
+        guard let answer = self.answerTo(question, name: name) else { return }
         var to = sender
         answer.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -237,6 +237,26 @@ final class GatewayDNSBridge {
     }
 
     // MARK: - the streams
+
+    // The answer to a question, or the answer that says the question was not
+    // answered.
+    //
+    // When the road of the resolvers that speak tls is closed, the question
+    // was not answered by anybody. The old answer to that was silence: the
+    // client waited for its own timeout, which is five seconds for a command
+    // and half a minute for a browser, and it learned nothing about why.
+    //
+    // The answer that says "the question was not answered" is much better:
+    // the client is told at once, and it can ask again or say that the name
+    // does not work. It is not the answer "no such name": that one says the
+    // name does not exist, and this one says that nobody answered.
+    private func answerTo(_ question: Data, name: String?) -> Data? {
+        if let answer = self.askOverTLS(question, name: name) { return answer }
+        guard let failure = DNSParser.serverFailure(question) else { return nil }
+        GatewayDNSChannel.sayAlways("The question of \(name ?? "a name") was not answered: "
+                                    + "the client is told that the question could not be answered")
+        return failure
+    }
 
     // A question of a stream comes in.
     private func serveTCP(_ fd: Int32) {
@@ -266,7 +286,7 @@ final class GatewayDNSBridge {
         defer { Darwin.close(fd) }
         guard let question = GatewayDNSBridge.readMessage(fd) else { return }
         let name = DNSParser.questionName(question)
-        guard let answer = self.askOverTLS(question, name: name) else { return }
+        guard let answer = self.answerTo(question, name: name) else { return }
         var framed = Data()
         framed.append(UInt8((answer.count >> 8) & 0xFF))
         framed.append(UInt8(answer.count & 0xFF))

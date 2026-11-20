@@ -1008,6 +1008,21 @@ final class GatewayDataPlane {
         guard let answer = GatewayDNSBridge.shared.askOverTLS(question, name: name) else {
             log("The question of \(peer) for \(name ?? "a name") was not answered: "
                 + "the name was not asked in plain text", level: "WARN")
+            // The client is told that the question could not be answered.
+            //
+            // The old answer to that was nothing at all, and a client of dns
+            // over tcp that gets nothing waits for its own timeout. The
+            // answer that says "the question was not answered" ends the wait
+            // at once, and the client can ask again.
+            guard let failure = DNSParser.serverFailure(question) else { return true }
+            var out = Data()
+            out.append(UInt8((failure.count >> 8) & 0xFF))
+            out.append(UInt8(failure.count & 0xFF))
+            out.append(failure)
+            out.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = Darwin.write(fd, base, raw.count)
+            }
             return true
         }
         // The answer of a resolver is where the name and the address are said

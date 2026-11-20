@@ -322,10 +322,16 @@ final class Socks5UDPRelay {
         var socketWait = Date().timeIntervalSince(started)
         // from the datagram going out to the answer coming back
         var trip = 0.0
+        // whether the question was answered at all
+        var answered = false
+        // whether the question was asked a second time
+        var retried = false
         defer {
             DNSTunnelCosts.shared.note(socket: socketWait,
                                        trip: trip,
-                                       total: Date().timeIntervalSince(started))
+                                       total: Date().timeIntervalSince(started),
+                                       answered: answered,
+                                       retried: retried)
         }
         let budget = timeout - Date().timeIntervalSince(started)
         let socket: Int32
@@ -440,6 +446,7 @@ final class Socks5UDPRelay {
                         continue
                     }
                     trip = Date().timeIntervalSince(sentAt)
+                    answered = true
                     return (payload, false)
                 }
                 if received == 0 { return (nil, false) }
@@ -456,6 +463,7 @@ final class Socks5UDPRelay {
             // time is the question that was there all along, and the rest of
             // the time is what makes certain that it is read.
             slice = left
+            retried = true
             ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again",
                                      atMostEvery: 30, key: "again:\(endpoint.label):\(destination)")
         }
@@ -944,16 +952,44 @@ final class DNSTunnelCosts {
     private var detections: [Double] = []
     // the questions that found no socket at all
     private var withoutSocket = 0
+    // The same two things, but only for the questions that were answered.
+    //
+    // The middle of all of them together says little: a question that got no
+    // answer at all has a round trip of zero, and it drags the middle of the
+    // round trips down. The two sets are kept apart, so that the middle of
+    // the answered ones is the middle of the questions that really were
+    // answered, and the questions that were lost are counted on their own.
+    private var answeredTrips: [Double] = []
+    private var answeredTotals: [Double] = []
+    // how many questions were answered
+    private var answered = 0
+    // how many questions got no answer
+    private var lost = 0
+    // how many questions were asked a second time
+    private var retried = 0
     // how many of the last questions are kept
     private let limit = 200
 
     private init() {}
 
-    func note(socket: TimeInterval, trip: TimeInterval, total: TimeInterval) {
+    func note(socket: TimeInterval, trip: TimeInterval, total: TimeInterval,
+              answered: Bool, retried: Bool) {
         lock.lock()
         sockets.append(socket * 1000)
         trips.append(trip * 1000)
         totals.append(total * 1000)
+        if answered {
+            self.answered += 1
+            answeredTrips.append(trip * 1000)
+            answeredTotals.append(total * 1000)
+            if answeredTrips.count > limit {
+                answeredTrips.removeFirst()
+                answeredTotals.removeFirst()
+            }
+        } else {
+            lost += 1
+        }
+        if retried { self.retried += 1 }
         if sockets.count > limit {
             sockets.removeFirst()
             trips.removeFirst()
@@ -984,6 +1020,23 @@ final class DNSTunnelCosts {
             + ", the whole exchange " + DNSTunnelCosts.describe(totals)
             + ", the answer waited to be seen " + DNSTunnelCosts.describe(detections)
             + ", \(withoutSocket) question(s) found no socket"
+    }
+
+    // The same numbers, but with the questions that were answered apart from
+    // the questions that were not.
+    //
+    // The line above is kept as it was, so that the numbers of one build can
+    // be read next to the numbers of the build before it. This one is the one
+    // that can be understood: the middle of the answered ones is the middle
+    // of the questions that really were answered.
+    func answeredSummary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "\(answered) question(s) were answered, their round trip "
+            + DNSTunnelCosts.describe(answeredTrips)
+            + ", their whole exchange " + DNSTunnelCosts.describe(answeredTotals)
+            + ", \(lost) question(s) got no answer"
+            + ", \(retried) question(s) were asked a second time"
     }
 
     private static func describe(_ values: [Double]) -> String {
