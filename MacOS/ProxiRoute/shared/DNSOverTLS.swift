@@ -168,6 +168,115 @@ enum DNSOverTLS {
         return answer.value
     }
 
+    // Asks one resolver with a short time, and does not ask the others.
+    //
+    // It is used when the road is known to be closed: the other resolvers are
+    // closed as well, and asking them costs time for nothing. The question
+    // goes to the road of the other side of the world instead.
+    static func askFirstOnly(query: Data, endpoints: [Endpoint],
+                             timeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
+        guard let first = endpoints.first else { return nil }
+        guard let got = ask(query: query, endpoint: first, timeout: timeout) else { return nil }
+        return (got, first)
+    }
+
+    // The moment the road of the resolvers that speak tls was found closed.
+    //
+    // A road that is closed stays closed for a while, and every question that
+    // waits for it to be found closed all over again is a question that waits
+    // for nothing: two seconds for the first resolver, and another eight
+    // tenths for the rest of them.
+    //
+    // So the moment the road was found closed is remembered, and the questions
+    // that follow do not wait for it again: they give it a quarter of a second
+    // and go to the road of the other side of the world.
+    //
+    // The memory is short. A road that opens again has to be found open again
+    // quickly, and the quarter of a second is enough for the resolver of
+    // AliDNS, which answers in about a hundred milliseconds.
+    //
+    // The memory alone was not enough, and the reason was measured: the
+    // questions of a machine come about ten seconds apart, and a memory of ten
+    // seconds was over before the next question came. So the memory is kept
+    // fresh by a check that goes on in the background, and the questions
+    // themselves never pay for the check.
+    private static let roadLock = NSLock()
+    private static var closedUntil: TimeInterval = 0
+
+    // how long the road is believed to be closed
+    static let closedMemory: TimeInterval = 10
+
+    // The road did not answer: it is closed, or it is broken.
+    static func noteRoadClosed(now: TimeInterval = Date().timeIntervalSince1970) {
+        roadLock.lock()
+        closedUntil = now + DNSOverTLS.closedMemory
+        roadLock.unlock()
+    }
+
+    // The road answered: it is open.
+    static func noteRoadOpen() {
+        roadLock.lock()
+        closedUntil = 0
+        roadLock.unlock()
+    }
+
+    // Whether the road is believed to be closed.
+    static func roadIsClosed(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        roadLock.lock()
+        defer { roadLock.unlock() }
+        return closedUntil > now
+    }
+
+    // The check of the road that goes on in the background.
+    //
+    // The question that finds the road closed must not pay for the finding
+    // again, and again, and again. So the check goes on in the background:
+    // the question that follows finds the answer of the check waiting for it,
+    // and the road is either known to be closed or known to be open.
+    //
+    // Only one check goes on at a time. A second one would ask the same
+    // question of the same resolvers and learn nothing new, and the road is
+    // the same for everybody on this machine.
+    private static let probeLock = NSLock()
+    private static var probeRunning = false
+
+    // The queue the check goes on. It is a queue of its own: the check waits
+    // for answers, and a queue that waits is not a queue that carries other
+    // questions at the same time.
+    private static let probeQueue = DispatchQueue(label: "com.sdpong.proxiroute.gateway.dns.road.probe",
+                                                   qos: .utility)
+
+    // Starts the check of the road in the background.
+    //
+    // The question is asked again, with the time of a resolver that is there.
+    // The answer of that question is not used - the question at hand was
+    // answered already - only the state of the road matters here: the road is
+    // either open, and the questions go to it, or it is closed, and the
+    // questions go to the road of the other side of the world.
+    static func startRoadProbe(query: Data, endpoints: [Endpoint]) {
+        guard !endpoints.isEmpty else { return }
+        probeLock.lock()
+        if probeRunning {
+            probeLock.unlock()
+            return
+        }
+        probeRunning = true
+        probeLock.unlock()
+
+        probeQueue.async {
+            let got = askFirstThenRest(query: query, endpoints: endpoints,
+                                       timeout: 1.2, restTimeout: 0.8)
+            if got == nil {
+                noteRoadClosed()
+            } else {
+                noteRoadOpen()
+            }
+            probeLock.lock()
+            probeRunning = false
+            probeLock.unlock()
+        }
+    }
+
     // The queue the resolvers are asked on when they are asked at the same
     // time. It is one queue for the whole program: a queue for every question
     // would be a queue for every question.

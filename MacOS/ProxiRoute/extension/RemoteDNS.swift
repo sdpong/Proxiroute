@@ -216,7 +216,7 @@ enum RemoteDNS {
             }
             // the answer is waited for with a limit: the program that asked must
             // not wait for ever
-            while group.wait(timeout: .now() + 0.05) == .timedOut, Date() < deadline {
+            while group.wait(timeout: .now() + 0.02) == .timedOut, Date() < deadline {
                 if box.value != nil { break }
                 // The udp road is quiet, and it has been quiet for a while.
                 // The same question is asked again, over tcp this time: the
@@ -403,7 +403,7 @@ enum RemoteDNS {
         // the answer is waited for, but the wait ends as soon as there is one:
         // the udp road may have answered in the meantime, and that answer is
         // as good as this one
-        while group.wait(timeout: .now() + 0.05) == .timedOut {
+        while group.wait(timeout: .now() + 0.02) == .timedOut {
             if box.value != nil { return }
             if Date() >= deadline { return }
         }
