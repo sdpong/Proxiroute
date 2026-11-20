@@ -39,7 +39,16 @@ final class GatewayDNSBridge {
 
     // The resolvers are asked one after the other, and each of them is given
     // this part of the time.
-    private static let resolverWait: TimeInterval = 1.5
+    //
+    // The first one is asked alone with this time, and the rest are asked at
+    // the same time with the time below. It was a second and a half for
+    // every resolver in turn: with four resolvers a road that is closed cost
+    // six seconds before it was certain that nobody answers.
+    private static let resolverWait: TimeInterval = 1.2
+
+    // How long the rest of the resolvers are given, when they are asked at the
+    // same time.
+    private static let resolverRestWait: TimeInterval = 0.8
 
     private let lock = NSLock()
     private var udpFD: Int32 = -1
@@ -121,26 +130,43 @@ final class GatewayDNSBridge {
 
     // Asks the resolvers of the policy one question.
     //
-    // The resolvers that speak tls are asked one after the other, and the
-    // answer that comes first is the answer. A resolver that is not asked
-    // within its time is left alone, and the next one is asked.
+    // The cache is asked first: a name that was answered a moment ago has
+    // very likely the same answer now, and the question does not have to
+    // leave the machine at all.
+    //
+    // The resolvers are then asked at the same time, and the answer that
+    // comes first is the answer. A resolver that is not asked within its
+    // time is left alone, and the next one is asked.
     //
     // Nothing is asked of the resolver of the network here: the name must not
     // go out in plain text, and a name that goes out in plain text is a name
     // the network knows.
     func askOverTLS(_ question: Data, name: String?) -> Data? {
+        let key = DNSCache.key(for: question)
+        if let key,
+           let cached = DNSCache.answer(for: key),
+           let id = DNSParser.id(of: question),
+           let out = DNSParser.setID(cached, to: id) {
+            GatewayDNSChannel.say("The name \(name ?? "of the question") is answered from the cache")
+            return out
+        }
         let endpoints = GatewayDNSChannel.tlsEndpoints()
         guard !endpoints.isEmpty else {
             GatewayDNSChannel.sayAlways("The dns of this app has no resolver that speaks tls: the name is not asked")
             return nil
         }
+        // The resolvers are asked in two steps: the first one alone, the way
+        // it was always asked, and the rest at the same time when it does not
+        // answer. Asked one after the other, a closed road costs the time of
+        // all of them before it is certain that nobody answers.
+        if let first = DNSOverTLS.askFirstThenRest(query: question, endpoints: endpoints,
+                                                   timeout: GatewayDNSBridge.resolverWait,
+                                                   restTimeout: GatewayDNSBridge.resolverRestWait) {
+            GatewayDNSChannel.say("The name \(name ?? "of the question") is answered by \(first.endpoint.label) over tls")
+            if let key { DNSCache.remember(first.answer, for: key) }
+            return first.answer
+        }
         for endpoint in endpoints {
-            let answer = DNSOverTLS.ask(query: question, endpoint: endpoint,
-                                               timeout: GatewayDNSBridge.resolverWait)
-            if let answer {
-                GatewayDNSChannel.say("The name \(name ?? "of the question") is answered by \(endpoint.label) over tls")
-                return answer
-            }
             GatewayDNSChannel.sayAlways("The resolver \(endpoint.label) did not answer in time")
         }
         return nil

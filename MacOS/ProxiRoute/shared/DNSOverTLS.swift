@@ -105,7 +105,12 @@ enum DNSOverTLS {
     // tls of the handshake did not go through. Nothing is asked of the
     // resolver of the network when this is nil: the caller decides what to
     // do, and the name must not go out in plain text on the way.
-    static func ask(query: Data, endpoint: Endpoint, timeout: TimeInterval) -> Data? {
+    //
+    // The stop is asked once in a while: when several resolvers are asked at
+    // the same time, the one that is left out is of no use once another one
+    // has answered, and the connection of it is taken back.
+    static func ask(query: Data, endpoint: Endpoint, timeout: TimeInterval,
+                    shouldStop: (() -> Bool)? = nil) -> Data? {
         let tls = NWProtocolTLS.Options()
         // The name the resolver is asked under. The certificate is checked
         // against it, and a resolver that is asked under another name refuses
@@ -125,6 +130,12 @@ enum DNSOverTLS {
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
+                // another resolver has answered already: this one is of no use
+                if shouldStop?() == true {
+                    connection.cancel()
+                    finished.signal()
+                    return
+                }
                 // the question, with its two byte length in front: that is
                 // what dns over tcp is, and dns over tls is the same inside
                 // the tls
@@ -151,7 +162,74 @@ enum DNSOverTLS {
         let waited = finished.wait(timeout: .now() + timeout)
         connection.cancel()
         guard waited == .success else { return nil }
+        // the answer of a resolver that was asked after another one had
+        // answered is dropped: the first answer is the answer
+        if shouldStop?() == true { return nil }
         return answer.value
+    }
+
+    // The queue the resolvers are asked on when they are asked at the same
+    // time. It is one queue for the whole program: a queue for every question
+    // would be a queue for every question.
+    private static let parallelQueue = DispatchQueue(label: "com.sdpong.proxiroute.gateway.dns.tls.parallel",
+                                                      qos: .utility, attributes: .concurrent)
+
+    // Asks several resolvers at the same time and takes the answer of the
+    // first one that answers.
+    //
+    // Asking one after the other is slow when the road is closed: six
+    // resolvers with a second and a half each are nine seconds of waiting
+    // before it is certain that nobody answers. Asked at the same time, the
+    // wait is the time of one of them.
+    //
+    // The answer that comes first is the answer, and the connections of the
+    // others are taken back as soon as it is here.
+    static func askFirst(query: Data, endpoints: [Endpoint],
+                         timeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
+        guard !endpoints.isEmpty else { return nil }
+        let box = FirstAnswer()
+        for endpoint in endpoints {
+            DNSOverTLS.parallelQueue.async {
+                let got = DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: timeout,
+                                         shouldStop: { box.filled })
+                if let got {
+                    box.set(got, endpoint)
+                }
+            }
+        }
+        // the wait is for the first answer, not for all of them: the ones that
+        // are left out give up on their own and take their connections back
+        _ = box.signal.wait(timeout: .now() + timeout + 0.2)
+        return box.value
+    }
+
+    // Asks the first resolver, and if it does not answer, the others at the
+    // same time.
+    //
+    // Asking all of them at the same time is the fastest way to find out that
+    // nobody answers, but it is six connections for every question, and the
+    // resolver is a machine that is asked a lot. On the twentieth of November
+    // 2026 that load was enough to make questions fail that should not have
+    // failed: the resolver of AliDNS, which answers in about a hundred
+    // milliseconds, did not answer within half a second once, and the name
+    // was given up on.
+    //
+    // So the road is walked in two steps. The first resolver is asked alone,
+    // the way it was always asked, and only when it does not answer the rest
+    // are asked at the same time. The load of an ordinary question stays what
+    // it was, and the wait of a closed road is the wait of one resolver plus
+    // the wait of all of them at once.
+    static func askFirstThenRest(query: Data, endpoints: [Endpoint], timeout: TimeInterval,
+                                 restTimeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
+        guard let first = endpoints.first else { return nil }
+        if let got = ask(query: query, endpoint: first, timeout: timeout) {
+            return (got, first)
+        }
+        let rest = Array(endpoints.dropFirst())
+        if let got = askFirst(query: query, endpoints: rest, timeout: restTimeout) {
+            return got
+        }
+        return nil
     }
 
     // The answer comes in.
@@ -202,6 +280,41 @@ enum DNSOverTLS {
             lock.lock()
             defer { lock.unlock() }
             return stored
+        }
+    }
+
+    // The answer of the first resolver that answers, and the name of it.
+    //
+    // It is also the sign for the ones that are left out: they see that
+    // somebody has answered already and they take their connections back.
+    private final class FirstAnswer {
+        private let lock = NSLock()
+        private var stored: Data?
+        private var who: Endpoint?
+        let signal = DispatchSemaphore(value: 0)
+
+        var filled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored != nil
+        }
+
+        func set(_ data: Data, _ endpoint: Endpoint) {
+            lock.lock()
+            let first = stored == nil
+            if first {
+                stored = data
+                who = endpoint
+            }
+            lock.unlock()
+            if first { signal.signal() }
+        }
+
+        var value: (answer: Data, endpoint: Endpoint)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let stored, let who else { return nil }
+            return (stored, who)
         }
     }
 }

@@ -123,6 +123,16 @@ enum GatewayDNSChannel {
     // plain text, and it must be seen every time it is there.
     private static let alwaysLimit = 500
 
+    // The counter of the lines that are always said.
+    //
+    // It is a counter of its own. It was the counter of both before, and the
+    // fifty lines of the ordinary ones used it up: on the twentieth of
+    // November 2026 the channel was silent from half past seven in the
+    // evening, and the door of the encrypted way was closed three hours
+    // later without a word in the log. A failure that says nothing is a
+    // failure without a witness.
+    private static var alwaysSaid = 0
+
     static func say(_ message: String, _ level: String = "INFO") {
         sayLock.lock()
         let count = said
@@ -139,8 +149,8 @@ enum GatewayDNSChannel {
     // to see why the channel did not keep them in.
     static func sayAlways(_ message: String, _ level: String = "WARN") {
         sayLock.lock()
-        let count = said
-        said += 1
+        let count = alwaysSaid
+        alwaysSaid += 1
         sayLock.unlock()
         guard count < GatewayDNSChannel.alwaysLimit else { return }
         GatewayDNSChannel.logHandler?(message, level)

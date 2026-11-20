@@ -126,7 +126,8 @@ phase() {
 
 # the logs of the extension and of the app, cut by the marks of the run
 collect_logs() {
-  local tag="$1" marks="$OUT/marks_$tag.txt"
+  local tag="$1"
+  local marks="$OUT/marks_$tag.txt"
   [ -f "$marks" ] || return 0
   local start end
   start=$(date -r "$(grep '^start_epoch' "$marks" | awk '{print $2}')" "+%Y-%m-%d %H:%M:%S")

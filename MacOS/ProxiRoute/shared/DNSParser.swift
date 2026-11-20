@@ -331,6 +331,29 @@ enum DNSParser {
         return Int(b[3]) & 0x0F
     }
 
+    // The number of a message.
+    //
+    // The program that asked recognizes its answer by it: an answer with the
+    // number of another question is thrown away without being read.
+    static func id(of data: Data) -> UInt16? {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return nil }
+        return (UInt16(b[0]) << 8) | UInt16(b[1])
+    }
+
+    // The same message with another number.
+    //
+    // An answer that was kept from an earlier question carries the number of
+    // that question. It is given the number of the question it is used for,
+    // so that the program that asked now recognizes it as its own.
+    static func setID(_ data: Data, to id: UInt16) -> Data? {
+        var b = [UInt8](data)
+        guard b.count >= 12 else { return nil }
+        b[0] = UInt8((id >> 8) & 0xFF)
+        b[1] = UInt8(id & 0xFF)
+        return Data(b)
+    }
+
     // Does the answer carry an address of any kind?
     static func hasAddress(_ data: Data) -> Bool {
         return parse(data) != nil
