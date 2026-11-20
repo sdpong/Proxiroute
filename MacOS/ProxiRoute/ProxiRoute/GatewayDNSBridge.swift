@@ -50,9 +50,6 @@ final class GatewayDNSBridge {
     // same time.
     private static let resolverRestWait: TimeInterval = 0.8
 
-    // How long the road is given when it is known to be closed.
-    private static let resolverClosedWait: TimeInterval = 0.25
-
     private let lock = NSLock()
     private var udpFD: Int32 = -1
     private var tcpFD: Int32 = -1
@@ -163,15 +160,18 @@ final class GatewayDNSBridge {
         // answer. Asked one after the other, a closed road costs the time of
         // all of them before it is certain that nobody answers.
         //
-        // When the road was found closed a moment ago, it is given a quarter
-        // of a second and the rest of the resolvers are not asked at all.
+        // When the road was found closed a moment ago, it is not asked at all:
+        // the check that says whether it is still closed goes on in the
+        // background, and the question does not wait for it.
         let closed = DNSOverTLS.roadIsClosed()
-        let first = closed
-            ? DNSOverTLS.askFirstOnly(query: question, endpoints: endpoints,
-                                      timeout: GatewayDNSBridge.resolverClosedWait)
-            : DNSOverTLS.askFirstThenRest(query: question, endpoints: endpoints,
-                                          timeout: GatewayDNSBridge.resolverWait,
-                                          restTimeout: GatewayDNSBridge.resolverRestWait)
+        let first: (answer: Data, endpoint: DNSOverTLS.Endpoint)?
+        if closed {
+            first = nil
+        } else {
+            first = DNSOverTLS.askFirstThenRest(query: question, endpoints: endpoints,
+                                                 timeout: GatewayDNSBridge.resolverWait,
+                                                 restTimeout: GatewayDNSBridge.resolverRestWait)
+        }
         if let first {
             DNSOverTLS.noteRoadOpen()
             GatewayDNSChannel.say("The name \(name ?? "of the question") is answered by \(first.endpoint.label) over tls")

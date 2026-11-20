@@ -111,6 +111,7 @@ enum DNSOverTLS {
     // has answered, and the connection of it is taken back.
     static func ask(query: Data, endpoint: Endpoint, timeout: TimeInterval,
                     shouldStop: (() -> Bool)? = nil) -> Data? {
+        let mark0 = Date()
         let tls = NWProtocolTLS.Options()
         // The name the resolver is asked under. The certificate is checked
         // against it, and a resolver that is asked under another name refuses
@@ -125,7 +126,6 @@ enum DNSOverTLS {
 
         let answer = Answer()
         let finished = DispatchSemaphore(value: 0)
-        let queue = DispatchQueue(label: "com.sdpong.proxiroute.gateway.dns.tls")
 
         connection.stateUpdateHandler = { state in
             switch state {
@@ -157,10 +157,26 @@ enum DNSOverTLS {
                 break
             }
         }
-        connection.start(queue: queue)
+        // The connection lives on the queue of the whole program, and not on a
+        // queue of its own.
+        //
+        // A queue of its own for every question is a queue of its own for
+        // every question, and every one of them wants a thread of its own.
+        // Measured on the twentieth of November 2026: the questions that found
+        // the road of the resolvers that speak tls closed waited a quarter of
+        // a second and then spent about a hundred and forty milliseconds more
+        // on a connection that was opened and thrown away again.
+        connection.start(queue: DNSOverTLS.tlsQueue)
+        let mark1 = Date()
 
         let waited = finished.wait(timeout: .now() + timeout)
+        let mark2 = Date()
         connection.cancel()
+        let mark3 = Date()
+        // what the three parts of this question cost, in milliseconds
+        DNSCosts.shared.note(opening: mark1.timeIntervalSince(mark0),
+                             waiting: mark2.timeIntervalSince(mark1),
+                             closing: mark3.timeIntervalSince(mark2))
         guard waited == .success else { return nil }
         // the answer of a resolver that was asked after another one had
         // answered is dropped: the first answer is the answer
@@ -168,17 +184,14 @@ enum DNSOverTLS {
         return answer.value
     }
 
-    // Asks one resolver with a short time, and does not ask the others.
+    // The queue the tls connections live on.
     //
-    // It is used when the road is known to be closed: the other resolvers are
-    // closed as well, and asking them costs time for nothing. The question
-    // goes to the road of the other side of the world instead.
-    static func askFirstOnly(query: Data, endpoints: [Endpoint],
-                             timeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
-        guard let first = endpoints.first else { return nil }
-        guard let got = ask(query: query, endpoint: first, timeout: timeout) else { return nil }
-        return (got, first)
-    }
+    // It is one queue for the whole program, and it takes many connections at
+    // the same time. The connections of the questions that are asked at the
+    // same time are told apart by the connection itself, not by the queue.
+    private static let tlsQueue = DispatchQueue(label: "com.sdpong.proxiroute.gateway.dns.tls",
+                                                qos: .utility,
+                                                attributes: .concurrent)
 
     // The moment the road of the resolvers that speak tls was found closed.
     //
@@ -425,5 +438,58 @@ enum DNSOverTLS {
             guard let stored, let who else { return nil }
             return (stored, who)
         }
+    }
+}
+
+// What one question over tls cost, part by part.
+//
+// A question that costs a lot is not always a question that waited a lot:
+// the connection that is opened and thrown away again costs as much as the
+// waiting does. The three parts are told apart so that the two are not
+// mistaken for one another.
+//
+// Measured on the twentieth of November 2026, with the build of round 48
+// (app 36, extension 50): a question that found the road of the resolvers
+// that speak tls closed waited a quarter of a second and then spent about a
+// hundred and forty milliseconds more on the opening and the closing of a
+// connection that was never going to answer.
+final class DNSCosts {
+    static let shared = DNSCosts()
+
+    private let lock = NSLock()
+    private var openings: [Double] = []
+    private var waitings: [Double] = []
+    private var closings: [Double] = []
+    // how many of the last questions are kept
+    private let limit = 200
+
+    private init() {}
+
+    func note(opening: TimeInterval, waiting: TimeInterval, closing: TimeInterval) {
+        lock.lock()
+        openings.append(opening * 1000)
+        waitings.append(waiting * 1000)
+        closings.append(closing * 1000)
+        if openings.count > limit {
+            openings.removeFirst()
+            waitings.removeFirst()
+            closings.removeFirst()
+        }
+        lock.unlock()
+    }
+
+    // What the three parts cost, said the way the provider says the rest.
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "opening " + DNSCosts.describe(openings)
+            + ", waiting " + DNSCosts.describe(waitings)
+            + ", closing " + DNSCosts.describe(closings)
+    }
+
+    private static func describe(_ values: [Double]) -> String {
+        guard !values.isEmpty else { return "no question yet" }
+        let sorted = values.sorted()
+        return "\(values.count) question(s), \(Int(sorted[sorted.count / 2])) ms at the middle, \(Int(sorted.last ?? 0)) ms at the most"
     }
 }

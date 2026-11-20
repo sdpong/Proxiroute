@@ -120,11 +120,20 @@ class DNSProxyProvider: NEDNSProxyProvider {
         private let lock = NSLock()
         private var tls: [Double] = []
         private var remote: [Double] = []
+        // the questions that did not open a connection at all, because the
+        // road was known to be closed
+        private var skipped = 0
 
         func addTLS(_ ms: Double) {
             lock.lock()
             tls.append(ms)
             if tls.count > 200 { tls.removeFirst() }
+            lock.unlock()
+        }
+
+        func skipTLS() {
+            lock.lock()
+            skipped += 1
             lock.unlock()
         }
 
@@ -140,6 +149,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
             defer { lock.unlock() }
             return "the resolvers that speak tls: " + Roads.describe(tls)
                 + ", the other side of the world: " + Roads.describe(remote)
+                + ", \(skipped) question(s) went without asking anybody"
         }
 
         private static func describe(_ values: [Double]) -> String {
@@ -325,6 +335,9 @@ class DNSProxyProvider: NEDNSProxyProvider {
         ProviderDiagnostics.note("DNS cache: \(cache.hits) hit(s), \(cache.misses) miss(es)")
         // how long the two roads took
         ProviderDiagnostics.note("DNS roads: \(self.roads.summary())")
+        // what the three parts of a question over tls cost: the opening of the
+        // connection, the waiting for the answer, and the closing of it
+        ProviderDiagnostics.note("DNS tls costs: \(DNSCosts.shared.summary())")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
@@ -609,22 +622,30 @@ class DNSProxyProvider: NEDNSProxyProvider {
         DNSProxyProvider.remoteQueue.async { [weak self] in
             guard let self else { return }
             // The road of the resolvers that speak tls was found closed a
-            // moment ago. It is given a quarter of a second and the rest of
-            // the resolvers are not asked at all, and the road of the other
-            // side of the world is asked right away.
+            // moment ago. It is not asked at all.
             //
-            // Without this, every question of a closed road waits two seconds
-            // for a resolver that is not there, and then goes to the other side
-            // of the world anyway.
+            // The check that says whether it is still closed goes on in the
+            // background, and the question does not wait for it: it goes to
+            // the road of the other side of the world at once.
+            //
+            // Without this, every question of a closed road opened a
+            // connection to a resolver that is not there, waited a quarter of
+            // a second for it, and threw the connection away again - about
+            // three hundred and ninety milliseconds for a connection that
+            // could not answer. The road is either open or closed, and the
+            // check in the background is the one that finds out which.
             let closed = DNSOverTLS.roadIsClosed()
             let tlsStart = Date()
-            let first = closed
-                ? DNSOverTLS.askFirstOnly(query: query, endpoints: endpoints,
-                                          timeout: DNSProxyProvider.tlsClosedWait)
-                : DNSOverTLS.askFirstThenRest(query: query, endpoints: endpoints,
-                                              timeout: DNSProxyProvider.tlsWait,
-                                              restTimeout: DNSProxyProvider.tlsRestWait)
-            self.roads.addTLS(Date().timeIntervalSince(tlsStart) * 1000)
+            let first: (answer: Data, endpoint: DNSOverTLS.Endpoint)?
+            if closed {
+                first = nil
+                self.roads.skipTLS()
+            } else {
+                first = DNSOverTLS.askFirstThenRest(query: query, endpoints: endpoints,
+                                                    timeout: DNSProxyProvider.tlsWait,
+                                                    restTimeout: DNSProxyProvider.tlsRestWait)
+                self.roads.addTLS(Date().timeIntervalSince(tlsStart) * 1000)
+            }
             guard let first else {
                 if closed {
                     // the road was found closed a moment ago and it is still
@@ -746,13 +767,6 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // first one, because the first one has already had its share.
     private static let tlsRestWait: TimeInterval = 0.8
 
-    // How long the road is given when it is known to be closed.
-    //
-    // The road was found closed a moment ago, so it is not asked at all
-    // beyond the first resolver, and it is given a quarter of a second: the
-    // resolver of AliDNS answers in about a hundred milliseconds, so a road
-    // that opened again is still found open.
-    private static let tlsClosedWait: TimeInterval = 0.25
     // how often the same thing is said in the log
     private static let sayInterval: TimeInterval = 30
 
