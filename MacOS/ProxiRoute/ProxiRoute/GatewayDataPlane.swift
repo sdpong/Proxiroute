@@ -1005,7 +1005,7 @@ final class GatewayDataPlane {
         let question = Data(framed.dropFirst(2))
         let name = DNSParser.questionName(question)
         guard GatewayDNSChannel.answers(name: name) else { return false }
-        guard let answer = GatewayDNSBridge.shared.askOverTLS(question, name: name) else {
+        guard let answer = GatewayDNSBridge.shared.ask(question, name: name) else {
             log("The question of \(peer) for \(name ?? "a name") was not answered: "
                 + "the name was not asked in plain text", level: "WARN")
             // The client is told that the question could not be answered.

@@ -245,7 +245,13 @@ enum GatewayDNSChannel {
     /// Nothing when there is no server that can carry the question, or when no
     /// server answers the greeting. The caller then goes the way it went
     /// before.
-    static func open() -> Way? {
+    ///
+    /// The budget is the time the way out may take to open. The channel gives
+    /// it four seconds, because a terminal asks again when the answer does not
+    /// come. The door of the app gives it less: the door has a road of its own
+    /// behind it, and the client waits for the answer of the door and not for
+    /// the door.
+    static func open(budget: TimeInterval = GatewayDNSChannel.openBudget) -> Way? {
         lock.lock()
         let policy = GatewayDNSChannel.policy
         let relays = GatewayDNSChannel.relays
@@ -259,9 +265,9 @@ enum GatewayDNSChannel {
         GatewayDNSChannel.say("The dns of this app opens its way out through \(relays.count) server(s)")
 
         // the way out is given a budget: a terminal does not wait for a minute
-        let deadline = Date().addingTimeInterval(GatewayDNSChannel.openBudget)
+        let deadline = Date().addingTimeInterval(budget)
 
-        for endpoint in GatewayDNSChannel.order(relays) {
+        for endpoint in GatewayDNSChannel.candidates(relays) {
             let left = deadline.timeIntervalSinceNow
             guard left > 0 else {
                 GatewayDNSChannel.sayAlways("The dns of this app did not open its way out in time: the question goes to the resolver of the network")
@@ -273,6 +279,7 @@ enum GatewayDNSChannel {
                 continue
             }
             let headers = resolvers.map { LocalProxyDialer.udpHeader(host: $0.host, port: $0.port) }
+            GatewayDNSChannel.noteWayOut(endpoint.label)
             GatewayDNSChannel.say("The dns of this app answers through \(endpoint.label): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
             return Way(association: association, headers: headers)
         }
@@ -291,6 +298,38 @@ enum GatewayDNSChannel {
             if left != right { return left && !right }
             return lhs.label < rhs.label
         }
+    }
+
+    // The servers in the order they are asked, with the one that worked the
+    // last time at the front.
+    //
+    // The servers that are dead are asked again with every question, and every
+    // one of them is a connection that is refused and a line in the log. The
+    // one that gave a relay the last time is asked first now: the question
+    // should not pay for the dead ones.
+    //
+    // The memory is only a beginning: when the server it names is dead too,
+    // the question walks down the list as it did before.
+    private static func candidates(_ relays: [ProxyEndpoint]) -> [ProxyEndpoint] {
+        var list = GatewayDNSChannel.order(relays)
+        lock.lock()
+        let last = GatewayDNSChannel.lastWayOut
+        lock.unlock()
+        guard let last, let index = list.firstIndex(where: { $0.label == last }), index > 0 else {
+            return list
+        }
+        list.insert(list.remove(at: index), at: 0)
+        return list
+    }
+
+    // The server that gave a relay the last time.
+    private static var lastWayOut: String?
+
+    // The server that gave a relay is remembered.
+    private static func noteWayOut(_ label: String) {
+        lock.lock()
+        GatewayDNSChannel.lastWayOut = label
+        lock.unlock()
     }
 
     // Whether a server is on this machine.

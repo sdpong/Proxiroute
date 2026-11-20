@@ -35,7 +35,12 @@ final class GatewayDNSBridge {
     // again when there is none. The door gives every resolver of the policy a
     // part of that time, and the whole of it is shorter than the wait of the
     // terminal.
-    private static let answerWait: TimeInterval = 3
+    //
+    // It is four seconds now, and it was three before: the road that speaks
+    // tls can take two and a half of them, and the tunnel that is behind it
+    // needs the rest. dig waits five seconds and a browser waits thirty, so
+    // the door is still faster than the one that asks.
+    private static let answerWait: TimeInterval = 4
 
     // The resolvers are asked one after the other, and each of them is given
     // this part of the time.
@@ -49,6 +54,31 @@ final class GatewayDNSBridge {
     // How long the rest of the resolvers are given, when they are asked at the
     // same time.
     private static let resolverRestWait: TimeInterval = 0.8
+
+    // How long the tunnel of the door may take.
+    //
+    // The tunnel is the road of the last resort: the road that speaks tls is
+    // closed, and the question still has to be answered somewhere. It gets
+    // three seconds of the four, and the road that speaks tls gets what is
+    // left of what it did not use.
+    private static let tunnelWait: TimeInterval = 3
+
+    // How long the opening of the tunnel may take.
+    //
+    // The servers of the policy are tried one after the other, and a server
+    // somewhere else takes a timeout to say that it is not there. The door
+    // cannot wait for that: it has an answer to give. The servers on this
+    // machine come first, and they open at once.
+    private static let tunnelOpenWait: TimeInterval = 1
+
+    // How long one resolver of the tunnel may take.
+    //
+    // The resolvers are asked one after the other on one association: a proxy
+    // that gets two questions at once on one socket does not answer either of
+    // them. Measured through the tunnel of this machine, a resolver answers in
+    // about 190 milliseconds, and the one that is in the country of the proxy
+    // takes about 640.
+    private static let tunnelResolverWait: TimeInterval = 1.2
 
     private let lock = NSLock()
     private var udpFD: Int32 = -1
@@ -195,6 +225,133 @@ final class GatewayDNSBridge {
         return nil
     }
 
+    // The answer to a question: the road that speaks tls first, and the
+    // tunnel of a server when that road says nothing.
+    //
+    // The two roads are asked in this order for a reason: the one that speaks
+    // tls keeps the name inside the encrypted part, and it is the one that
+    // works when the network lets it. The tunnel is the road of the last
+    // resort, and it is only there so that a question is never left without
+    // an answer.
+    func ask(_ question: Data, name: String?) -> Data? {
+        let mark0 = Date()
+        if let answer = self.askOverTLS(question, name: name) { return answer }
+        // The road that speaks tls is closed. The question goes through the
+        // tunnel before it is given up on, and the time it has is what is left
+        // of the time of the door.
+        let used = Date().timeIntervalSince(mark0)
+        let budget = min(max(GatewayDNSBridge.answerWait - used, 1),
+                         GatewayDNSBridge.tunnelWait)
+        if let answer = self.askOverTunnel(question, name: name, budget: budget) {
+            return answer
+        }
+        return nil
+    }
+
+    // Asks the resolvers of the policy through the tunnel of a server.
+    //
+    // The road of the resolvers that speak tls is closed, and the question
+    // must still be answered somewhere. It is not asked of the resolver of the
+    // network: the name would go out in plain text, and that is the one thing
+    // this way out exists to prevent.
+    //
+    // It goes through a server of the policy instead. The server carries the
+    // question as a datagram, and the name is inside that datagram: the
+    // network of this machine sees the server and not the name.
+    //
+    // The servers of the policy are tried one after the other, and the first
+    // one that gives a relay is the one that carries the question. The
+    // resolvers are then asked one after the other on that one association:
+    // a proxy that gets two questions at once on one socket does not answer
+    // either of them, and the answer of the question is the answer of
+    // whoever gives it first.
+    private func askOverTunnel(_ question: Data, name: String?, budget: TimeInterval) -> Data? {
+        let mark0 = Date()
+        guard let way = GatewayDNSChannel.open(budget: min(GatewayDNSBridge.tunnelOpenWait, budget)) else {
+            GatewayDoorTunnelCosts.shared.noteNoWayOut()
+            GatewayDoorTunnelCosts.shared.sayStatusIfDue()
+            GatewayDNSChannel.sayAlways("The dns of this app cannot go through the tunnel: "
+                                        + "no server of the policy carried the question")
+            return nil
+        }
+        defer {
+            Darwin.close(way.association.socket)
+            Darwin.close(way.association.control)
+        }
+        let relay = GatewayUDPSession.address(host: way.association.host, port: way.association.port)
+        let id = DNSParser.id(of: question)
+        let markOpen = Date()
+        GatewayDoorTunnelCosts.shared.noteWayOut(opening: markOpen.timeIntervalSince(mark0))
+
+        for header in way.headers {
+            let left = budget - Date().timeIntervalSince(mark0)
+            guard left > 0.05 else { break }
+            let wait = min(GatewayDNSBridge.tunnelResolverWait, left)
+            var datagram = header
+            datagram.append(question)
+            guard GatewayDNSBridge.send(datagram, to: relay, on: way.association.socket) else { continue }
+            let mark1 = Date()
+            guard let answer = GatewayDNSBridge.waitForAnswer(on: way.association.socket,
+                                                               id: id, timeout: wait) else {
+                continue
+            }
+            GatewayDoorTunnelCosts.shared.noteAnswered(seconds: Date().timeIntervalSince(mark1))
+            GatewayDoorTunnelCosts.shared.sayStatusIfDue()
+            GatewayDNSChannel.say("The name \(name ?? "of the question") is answered through the tunnel")
+            if let key = DNSCache.key(for: question) { DNSCache.remember(answer, for: key) }
+            return answer
+        }
+        GatewayDoorTunnelCosts.shared.noteNoAnswer()
+        GatewayDoorTunnelCosts.shared.sayStatusIfDue()
+        GatewayDNSChannel.sayAlways("The dns of this app went through the tunnel and nobody answered")
+        return nil
+    }
+
+    // One datagram goes out to the relay of the proxy.
+    private static func send(_ datagram: Data, to address: sockaddr_in, on fd: Int32) -> Bool {
+        var to = address
+        return datagram.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            let sent = withUnsafePointer(to: &to) { pointer -> Int in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.sendto(fd, base, raw.count, 0, generic,
+                                  socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            return sent == datagram.count
+        }
+    }
+
+    // The answer comes back on the association.
+    //
+    // The answer of a proxy carries the address it came from in front of it,
+    // and the part that is behind is the answer of the resolver. An answer
+    // that belongs to another question is thrown away: the number in front of
+    // the question says which answer is ours.
+    private static func waitForAnswer(on fd: Int32, id: UInt16?, timeout: TimeInterval) -> Data? {
+        let deadline = Date().addingTimeInterval(timeout)
+        var buffer = [UInt8](repeating: 0, count: 65535)
+        while true {
+            let left = deadline.timeIntervalSinceNow
+            guard left > 0 else { return nil }
+            var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let milliseconds = Int32(min(max(left * 1000, 1), 60_000))
+            guard poll(&entry, 1, milliseconds) > 0 else { return nil }
+            var from = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
+                }
+            }
+            guard count > 0 else { continue }
+            let datagram = Data(buffer[0..<count])
+            guard let bare = LocalProxyDialer.stripUDPHeader(datagram) else { continue }
+            if let id, let got = DNSParser.id(of: bare), got != id { continue }
+            return bare
+        }
+    }
+
     // MARK: - the datagrams
 
     // The datagrams of a flow come in.
@@ -251,7 +408,7 @@ final class GatewayDNSBridge {
     // does not work. It is not the answer "no such name": that one says the
     // name does not exist, and this one says that nobody answered.
     private func answerTo(_ question: Data, name: String?) -> Data? {
-        if let answer = self.askOverTLS(question, name: name) { return answer }
+        if let answer = self.ask(question, name: name) { return answer }
         guard let failure = DNSParser.serverFailure(question) else { return nil }
         GatewayDNSChannel.sayAlways("The question of \(name ?? "a name") was not answered: "
                                     + "the client is told that the question could not be answered")
@@ -397,5 +554,107 @@ final class GatewayDNSBridge {
             return (-1, 0)
         }
         return (fd, Int(UInt16(bigEndian: actual.sin_port)))
+    }
+}
+
+// What the tunnel of the door cost.
+//
+// The door has two roads: the one that speaks tls, and the tunnel of a server.
+// The first one is closed now and then, and then every question of the
+// terminals pays for the second one. These numbers say how many questions
+// went that way, how many of them were answered, and how long the answers
+// took.
+//
+// The line is said every ten questions, and the first time the tunnel is
+// used: a person who watches the machine wants to see that the questions go
+// through the tunnel at once, and not after ten of them.
+final class GatewayDoorTunnelCosts {
+    static let shared = GatewayDoorTunnelCosts()
+
+    // how many questions go through the tunnel before the line is said again
+    private static let sayEvery = 10
+
+    // how many of the last questions are kept
+    private let limit = 200
+
+    private let lock = NSLock()
+    // the questions that went through the tunnel
+    private var questions = 0
+    // the questions that found no server that carried them
+    private var noWayOut = 0
+    // the questions that were answered
+    private var answered = 0
+    // the questions that nobody answered
+    private var noAnswer = 0
+    // from the datagram going out to the answer coming back
+    private var trips: [Double] = []
+    // the opening of the way out of the tunnel
+    private var openings: [Double] = []
+
+    private init() {}
+
+    // The way out was opened and the question went out through it.
+    func noteWayOut(opening: TimeInterval) {
+        lock.lock()
+        questions += 1
+        openings.append(opening * 1000)
+        if openings.count > limit { openings.removeFirst() }
+        lock.unlock()
+    }
+
+    // There was no server of the policy that carried the question.
+    func noteNoWayOut() {
+        lock.lock()
+        questions += 1
+        noWayOut += 1
+        lock.unlock()
+    }
+
+    // The question went out and an answer came back.
+    func noteAnswered(seconds: TimeInterval) {
+        lock.lock()
+        answered += 1
+        trips.append(seconds * 1000)
+        if trips.count > limit { trips.removeFirst() }
+        lock.unlock()
+    }
+
+    // The question went out and nobody answered.
+    func noteNoAnswer() {
+        lock.lock()
+        noAnswer += 1
+        lock.unlock()
+    }
+
+    // The line is said when the questions that went through the tunnel reach a
+    // multiple of ten, and the first time it is used.
+    func sayStatusIfDue() {
+        lock.lock()
+        let count = questions
+        guard count > 0, count == 1 || count % GatewayDoorTunnelCosts.sayEvery == 0 else {
+            lock.unlock()
+            return
+        }
+        let line = GatewayDoorTunnelCosts.summary(questions: count, noWayOut: noWayOut,
+                                                   answered: answered, noAnswer: noAnswer,
+                                                   trips: trips, openings: openings)
+        lock.unlock()
+        AppLog.write(line)
+    }
+
+    private static func summary(questions: Int, noWayOut: Int, answered: Int,
+                                 noAnswer: Int, trips: [Double], openings: [Double]) -> String {
+        return "DNS door tunnel: \(questions) question(s) went through the tunnel, "
+            + "\(answered) were answered, their round trip " + describe(trips)
+            + ", the opening of the way out " + describe(openings)
+            + ", \(noAnswer) question(s) got no answer"
+            + ", \(noWayOut) question(s) found no server"
+    }
+
+    private static func describe(_ values: [Double]) -> String {
+        guard !values.isEmpty else { return "no question yet" }
+        let sorted = values.sorted()
+        return "\(values.count) question(s), \(Int(sorted[sorted.count / 2])) ms at the middle, "
+            + "\(Int(sorted.last ?? 0)) ms at the most"
     }
 }
