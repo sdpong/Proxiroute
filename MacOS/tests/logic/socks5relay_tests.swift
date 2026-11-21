@@ -5,7 +5,7 @@ import Foundation
 import Darwin
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // the header of a datagram to an address of this network
 if let header = Socks5UDPRelay.udpHeader(destination: "1.1.1.1", port: 53) {

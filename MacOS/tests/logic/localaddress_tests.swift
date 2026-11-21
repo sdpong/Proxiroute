@@ -9,8 +9,10 @@ import Foundation
 
 func expect(_ condition: Bool, _ message: String) {
     if !condition {
-        print("FAIL: \(message)")
+        print("  FAIL \(message)")
         exit(1)
+    } else {
+        print("  ok   \(message)")
     }
 }
 

@@ -3,7 +3,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // a request for an address
 if let req = Socks4Request.build(destination: "1.2.3.4", port: 8080, username: nil) {

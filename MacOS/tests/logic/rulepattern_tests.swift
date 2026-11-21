@@ -4,8 +4,8 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ got: Bool, _ expected: Bool) { if got != expected { fails += 1; print("FAIL", name) } }
-func eq<T: Equatable>(_ name: String, _ got: T, _ expected: T) { if got != expected { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ got: Bool, _ expected: Bool) { if got != expected { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
+func eq<T: Equatable>(_ name: String, _ got: T, _ expected: T) { if got != expected { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // MARK: - splitting the text into entries
 

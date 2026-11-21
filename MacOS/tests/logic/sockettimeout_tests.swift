@@ -18,11 +18,29 @@ import Foundation
 import Darwin
 
 var fails = 0
+// Every check that was made is said out loud, in the same shape as the other
+// tests of the list.
+//
+// The other tests print a line for each thing they checked, and this one
+// printed nothing when it passed. The book of the tests counts those lines,
+// so this test was counted as zero checks: a day when it would check nothing
+// at all, the book would still say zero and nothing would be said. The hole
+// was in the way this test told the truth, not in the book.
 func t(_ name: String, _ got: Bool, _ expected: Bool) {
-    if got != expected { fails += 1; print("FAIL", name) }
+    if got != expected {
+        fails += 1
+        print("  FAIL \(name)")
+    } else {
+        print("  ok   \(name)")
+    }
 }
 func ok(_ name: String, _ condition: Bool) {
-    if !condition { fails += 1; print("FAIL", name) }
+    if !condition {
+        fails += 1
+        print("  FAIL \(name)")
+    } else {
+        print("  ok   \(name)")
+    }
 }
 
 setvbuf(stdout, nil, _IONBF, 0)
@@ -306,15 +324,26 @@ ok("the c of the helper is in the places that are looked at",
 
 // The places where the timeout of a socket is cleared on purpose.
 //
-// The place is the file and the function. A line number would drift with
-// every change of the file, and a file on its own is not a place: a file
-// may hold more than one function, and more than one zero.
+// The place is the file and the function, and the number of the zero inside
+// that function. A line number would drift with every change of the file,
+// and a file on its own is not a place: a file may hold more than one
+// function, and more than one zero. The number is there for the same reason:
+// a function may hold more than one zero, and then the number tells which
+// one is which.
 let clearedOnPurpose = [
-    "GatewayDataPlane.swift:readDNSMessage",   // the defer that puts the timeout back
-    "GatewayDataPlane.swift:peek",              // the defer that puts the timeout back
-    "LocalProxySocket.swift:clearTimeout",
+    "GatewayDataPlane.swift:readDNSMessage#1",   // the defer that puts the timeout back
+    "GatewayDataPlane.swift:peek#1",              // the defer that puts the timeout back
+    "LocalProxySocket.swift:clearTimeout#1",
 ]
 let marker = "cleared on purpose"
+
+// The number of the zeros that were found in a place.
+var zerosInPlace: [String: Int] = [:]
+
+// The text of a place: the file, the function, and the number of the zero.
+func place(_ file: URL, _ function: String, _ number: Int) -> String {
+    return "\(file.lastPathComponent):\(function)#\(number)"
+}
 
 // The function that a line is in.
 func swiftFunction(ofLine number: Int, in lines: [Substring]) -> String {
@@ -349,11 +378,6 @@ func cFunction(ofLine number: Int, in lines: [Substring]) -> String {
     return "?"
 }
 
-// The text of a place: the file and the function.
-func place(_ file: URL, _ function: String) -> String {
-    return "\(file.lastPathComponent):\(function)"
-}
-
 var made: [String] = []
 var cleared: [String] = []
 for file in sources
@@ -384,7 +408,11 @@ for file in sources
                 around += "\n" + lines[index]
             }
             if around.contains(marker) {
-                cleared.append(place(file, swiftFunction(ofLine: number, in: lines)))
+                let function = swiftFunction(ofLine: number, in: lines)
+                let key = "\(file.lastPathComponent):\(function)"
+                let nth = (zerosInPlace[key] ?? 0) + 1
+                zerosInPlace[key] = nth
+                cleared.append(place(file, function, nth))
             } else {
                 made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)"
                             + " (and it does not say that it is cleared on purpose)")
@@ -426,7 +454,11 @@ for file in sources where file.pathExtension == "c" || file.pathExtension == "h"
                 around += "\n" + lines[index]
             }
             if around.contains(marker) {
-                cleared.append(place(file, cFunction(ofLine: number, in: lines)))
+                let function = cFunction(ofLine: number, in: lines)
+                let key = "\(file.lastPathComponent):\(function)"
+                let nth = (zerosInPlace[key] ?? 0) + 1
+                zerosInPlace[key] = nth
+                cleared.append(place(file, function, nth))
             } else {
                 made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)"
                             + " (and it does not say that it is cleared on purpose)")
@@ -554,6 +586,182 @@ for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
     }
 }
 ok("no place of the program makes a time of milliseconds by itself\(oldWays.isEmpty ? "" : ": " + oldWays.joined(separator: " | "))", oldWays.isEmpty)
+
+// The other ways of waiting.
+//
+// There are three shapes of a wait:
+//
+//   - a wait that is given a number: usleep, sleep, Thread.sleep and
+//     Task.sleep. The number has to be more than zero: a wait of nothing is
+//     a spin, and a number that is made out of a variable can be rounded
+//     down to nothing.
+//   - a wait that is given a timespec: nanosleep and
+//     pthread_cond_timedwait. The two parts of the timespec must not both
+//     be zero.
+//   - a wait that is given nothing at all: pthread_cond_wait, sem_wait and
+//     a semaphore that is waited for without a limit. Those wait for ever,
+//     and a wait for ever has to say so on purpose.
+//
+// A definition is not a call: `override func sleep(completionHandler:)` is a
+// method of the program, and it waits for nothing.
+let forEverMarker = "for ever on purpose"
+var otherWaits: [String] = []
+
+// Whether a place in the text is a call and not a definition.
+func isCall(_ text: String, at location: Int) -> Bool {
+    let characters = Array(text)
+    var index = location - 1
+    while index >= 0 {
+        let character = characters[index]
+        if character == " " || character == "\t" || character == "\n" { index -= 1; continue }
+        // a letter or a number in front of it: it is the name of something
+        if character.isLetter || character.isNumber || character == "_" { return false }
+        return true
+    }
+    return true
+}
+
+// Whether the line a place is in is a comment.
+//
+// A wait that is only written down is not a wait. The scan of the times of
+// the sockets already skips the lines that are comments, and this one has to
+// do the same, or a line that says `// nanosleep(&ts, NULL)` would be taken
+// for a wait that never ends.
+func isCommentLine(_ text: String, at location: Int) -> Bool {
+    let ns = text as NSString
+    let lineRange = ns.lineRange(for: NSRange(location: location, length: 0))
+    let line = ns.substring(with: lineRange).trimmingCharacters(in: .whitespaces)
+    return line.hasPrefix("//") || line.hasPrefix("*") || line.hasPrefix("/*")
+}
+
+// Whether a text is a number, and whether it is more than zero.
+func isNumber(_ text: String) -> Bool {
+    let value = text.trimmingCharacters(in: .whitespaces)
+        .replacingOccurrences(of: "_", with: "")
+    return Double(value) != nil
+}
+
+func isMoreThanZero(_ text: String) -> Bool {
+    let value = text.trimmingCharacters(in: .whitespaces)
+        .replacingOccurrences(of: "_", with: "")
+    guard let number = Double(value) else { return false }
+    return number > 0
+}
+
+// The number of a wait, out of the text of its argument.
+func numberOfWait(_ argument: String) -> String {
+    var value = argument.trimmingCharacters(in: .whitespaces)
+    if let colon = value.lastIndex(of: ":") {
+        value = String(value[value.index(after: colon)...])
+    }
+    return value.trimmingCharacters(in: .whitespaces)
+}
+
+// usleep(2000), sleep(2), Thread.sleep(forTimeInterval: 0.5),
+// Task.sleep(nanoseconds: 1000000000)
+let numberWaits = [
+    try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])usleep\\s*\\(\\s*([^),]+)"),
+    try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])sleep\\s*\\(\\s*([^),]+)"),
+    try! NSRegularExpression(pattern: "Thread\\.sleep\\s*\\(\\s*([^),]+)"),
+    try! NSRegularExpression(pattern: "Task\\.sleep\\s*\\(\\s*([^),]+)"),
+]
+// nanosleep(&tv, 0) and pthread_cond_timedwait(cond, mutex, &tv)
+let timespecWaits = [
+    try! NSRegularExpression(pattern: "nanosleep\\s*\\(\\s*&([A-Za-z_][A-Za-z0-9_]*)"),
+    try! NSRegularExpression(pattern: "pthread_cond_timedwait\\s*\\([^,]+,[^,]+,\\s*&([A-Za-z_][A-Za-z0-9_]*)"),
+]
+// pthread_cond_wait(cond, mutex), sem_wait(sem), a semaphore without a limit
+let forEverWaits = [
+    try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])(pthread_cond_wait|sem_wait)\\s*\\("),
+    try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*\\)"),
+    try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*timeout:\\s*\\.distantFuture"),
+]
+
+for file in sources {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    let range = NSRange(location: 0, length: (text as NSString).length)
+
+    // a wait that is given a number
+    for pattern in numberWaits {
+        for match in pattern.matches(in: text, range: range) {
+            guard isCall(text, at: match.range.location) else { continue }
+            guard !isCommentLine(text, at: match.range.location) else { continue }
+            let call = (text as NSString).substring(with: match.range(at: 0))
+                .trimmingCharacters(in: .whitespaces)
+            let argument = numberOfWait((text as NSString).substring(with: match.range(at: 1)))
+            // a number that is more than zero
+            if isNumber(argument) {
+                if isMoreThanZero(argument) { continue }
+                otherWaits.append("\(file.lastPathComponent): \(call) waits \(argument)")
+                continue
+            }
+            // a variable: every value it is given has to be more than zero
+            guard argument.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+                otherWaits.append("\(file.lastPathComponent): \(call) waits \(argument)")
+                continue
+            }
+            let given = values(of: argument, in: text)
+            let bad = given.filter { value in !isMoreThanZero(value) }
+            if !given.isEmpty && bad.isEmpty { continue }
+            otherWaits.append("\(file.lastPathComponent): \(call) waits \(argument)"
+                             + (given.isEmpty ? " and it is never given a value"
+                                              : " and it is given " + bad.joined(separator: " | ")))
+        }
+    }
+
+    // a wait that is given a timespec
+    for pattern in timespecWaits {
+        for match in pattern.matches(in: text, range: range) {
+            guard isCall(text, at: match.range.location) else { continue }
+            guard !isCommentLine(text, at: match.range.location) else { continue }
+            let name = (text as NSString).substring(with: match.range(at: 1))
+            let seconds = try! NSRegularExpression(pattern: "\\b\(name)\\.tv_sec\\s*=\\s*([^;\\n]+)")
+            let nanoseconds = try! NSRegularExpression(pattern: "\\b\(name)\\.tv_nsec\\s*=\\s*([^;\\n]+)")
+            var secondsValue = seconds.firstMatch(in: text, range: range)
+                .map { (text as NSString).substring(with: $0.range(at: 1)).trimmingCharacters(in: .whitespaces) } ?? ""
+            var nanosecondsValue = nanoseconds.firstMatch(in: text, range: range)
+                .map { (text as NSString).substring(with: $0.range(at: 1)).trimmingCharacters(in: .whitespaces) } ?? ""
+            if secondsValue.isEmpty && nanosecondsValue.isEmpty {
+                // The struct is made in one piece: struct timespec ts = {0, 0};
+                //
+                // The scan of the times of the sockets does not see this one:
+                // it looks for the places where the seconds are written down,
+                // and here they are not written down at all. So the wait of
+                // nothing at all is hidden in this form, and it has to be
+                // found here.
+                let literal = try! NSRegularExpression(pattern: "struct\\s+timespec\\s+\(name)\\s*=\\s*\\{([^}]*)\\}")
+                if let found = literal.firstMatch(in: text, range: range) {
+                    let inside = (text as NSString).substring(with: found.range(at: 1))
+                    let parts = inside.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                    secondsValue = parts.count > 0 ? parts[0] : ""
+                    nanosecondsValue = parts.count > 1 ? parts[1] : ""
+                }
+            }
+            // the two parts must not both be zero
+            if Int(secondsValue) == 0 && Int(nanosecondsValue) == 0 {
+                otherWaits.append("\(file.lastPathComponent): a wait of \(name) that is nothing at all")
+                continue
+            }
+            if isNumber(secondsValue) && isNumber(nanosecondsValue) { continue }
+            otherWaits.append("\(file.lastPathComponent): a wait of \(name) that is made out of a variable")
+        }
+    }
+
+    // a wait that is given nothing at all: it waits for ever
+    for pattern in forEverWaits {
+        for match in pattern.matches(in: text, range: range) {
+            guard isCall(text, at: match.range.location) else { continue }
+            guard !isCommentLine(text, at: match.range.location) else { continue }
+            let call = (text as NSString).substring(with: match.range(at: 0))
+                .trimmingCharacters(in: .whitespaces)
+            let before = (text as NSString).substring(with: NSRange(location: max(0, match.range.location - 200),
+                                                                     length: min(200, match.range.location)))
+            if before.contains(forEverMarker) { continue }
+            otherWaits.append("\(file.lastPathComponent): \(call) waits for ever and it does not say that it does so on purpose")
+        }
+    }
+}
+ok("no place of the program waits in a way that was not thought of\(otherWaits.isEmpty ? "" : ": " + otherWaits.joined(separator: " | "))", otherWaits.isEmpty)
 
 // And the rule is in one place.
 ok("the rule of the time of a wait is in one place",

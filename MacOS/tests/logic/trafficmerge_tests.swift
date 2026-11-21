@@ -7,7 +7,7 @@ import Foundation
 // traffic went through.
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL \(name)") } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 func total(_ source: TrafficMerge.Source, _ proxy: String, _ connections: Int,
            _ up: Int64, _ down: Int64, known: Bool = true) -> TrafficMerge.Total {

@@ -2,7 +2,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 func opts(_ args: [String]) -> CLIOptions? { if case .run(let o) = CLIArguments.parse(["proxiroute"] + args) { return o }; return nil }
 func err(_ args: [String]) -> String? { if case .failure(let m) = CLIArguments.parse(["proxiroute"] + args) { return m }; return nil }
 

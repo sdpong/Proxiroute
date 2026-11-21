@@ -4,7 +4,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 let local = Socks5RelayEndpoint(host: "127.0.0.1", port: 9991, username: "", password: "")
 let far = Socks5RelayEndpoint(host: "10.0.0.1", port: 1080, username: "user", password: "secret")

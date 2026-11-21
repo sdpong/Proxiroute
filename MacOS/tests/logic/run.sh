@@ -33,6 +33,30 @@ NOT_BUILT=0
 PASSED=0
 FAILED=0
 
+# The book of the tests.
+#
+# The book says how many things each test checked the last time it ran, and
+# the run compares itself with it. The logic of the book is in its own file,
+# so that it can be proved on its own.
+BOOK="$HERE/the_book_of_the_tests.txt"
+OLD_BOOK="$TMP/the_book_of_the_tests.old.txt"
+NEW_BOOK="$TMP/the_book_of_the_tests.new.txt"
+: > "$OLD_BOOK"
+: > "$NEW_BOOK"
+[ -f "$BOOK" ] && cp "$BOOK" "$OLD_BOOK"
+CHECKS=0
+LOST=0
+MISSING=0
+
+# The book of the tests, and the two functions in it.
+. "$HERE/the_book.sh"
+
+# Without a name, every test of the list is run. With a name, only that one
+# is run: it is the way to try one change out without waiting for the whole
+# list, and the way the book of the tests is proved on the real program.
+ONLY=""
+[ "$#" -gt 0 ] && ONLY="$1"
+
 # where the scripts of the package live, for the tests that read them.
 # the test files are copied into a temporary folder before they are compiled,
 # so a path derived from the place of the test file would point nowhere.
@@ -51,6 +75,13 @@ export PROXIRoute_SHARED="$HERE/../../ProxiRoute/shared"
 
 run_test() {   # <test file> <extension sources...>
     local test="$1"; shift
+    # Only one test was asked for: the others are not run at all, and they do
+    # not go into the book either. A book that holds one test out of
+    # seventy-eight would be a lie, and the next full run would think that
+    # seventy-seven tests are gone.
+    if [ -n "$ONLY" ] && [ "$ONLY" != "$test" ]; then
+        return 0
+    fi
     # The shared sources are given to every test.
     #
     # They used to be written out on every line that needed them, and a new
@@ -78,15 +109,26 @@ run_test() {   # <test file> <extension sources...>
         echo "BUILD FAILED for $test"
         grep -E "error:" "$TMP/build.log" | head -5 | sed 's/^/    /'
         NOT_BUILT=$((NOT_BUILT + 1))
+        # the test did not run, so nothing is known about it this time: the
+        # number it had is kept, so that the next run compares itself with
+        # the same thing and not with a hole
+        old=$(awk -v n="$test" '$1 == n { print $2 }' "$OLD_BOOK" | head -1)
+        echo "$test ${old:-0}" >> "$NEW_BOOK"
         return 0
     fi
     BUILT=$((BUILT + 1))
-    if "$TMP/test"; then
+    # The answer of the test is kept, so that the number of the things it
+    # checked can be counted.
+    if "$TMP/test" > "$TMP/out.txt" 2>&1; then
         PASSED=$((PASSED + 1))
     else
         echo "TEST FAILED for $test"
         FAILED=$((FAILED + 1))
     fi
+    cat "$TMP/out.txt"
+    local checks
+    checks=$(grep -c "^[[:space:]]*ok[[:space:]]" "$TMP/out.txt")
+    echo "$test $checks" >> "$NEW_BOOK"
 }
 
 # a test that needs the shared sources and nothing else
@@ -174,12 +216,44 @@ run_test profilesafety_tests.swift
 run_test interfacelist_tests.swift "$APP/InterfaceList.swift"
 run_shared_test sockettimeout_tests.swift
 
+# The book of the tests.
+#
+# The old book says how many things each test checked the last time it ran.
+# The new book says how many things it checked now. The two are compared:
+# a test that checks fewer things has lost something, and a test that is not
+# run at all has been left behind. Neither of them is a test that fails:
+# they are tests that quietly do less.
+echo ""
+echo "=== the book of the tests ==="
+# The old book says how many things each test checked the last time it ran.
+# The new book says how many things it checked now. The two are compared:
+# a test that checks fewer things has lost something, and a test that is not
+# run at all has been left behind. Neither of them is a test that fails:
+# they are tests that quietly do less.
+book_compare "$OLD_BOOK" "$NEW_BOOK" "$ONLY"
+echo "  the checks that were made:  $CHECKS"
+echo "  the checks that were lost:   $LOST"
+echo "  the tests that are gone:     $MISSING"
+
+if [ -z "$ONLY" ]; then
+  # the new book is written down, so that the next run has something to
+  # compare itself with. When nothing changed, the file comes out the same and
+  # the tree stays clean.
+  book_write "$NEW_BOOK" "$BOOK"
+else
+  # One test was asked for. The book is not written: a book that holds one
+  # test out of seventy-eight would be a lie, and the next full run would
+  # think that seventy-seven tests are gone.
+  echo "  (the book was not written: only one test was run)"
+fi
+
 echo ""
 echo "=== the summary ==="
 echo "  the tests that were built and passed: $PASSED"
 echo "  the tests that were built and failed: $FAILED"
 echo "  the tests that did not build:         $NOT_BUILT"
-if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ]; then
+echo "  the checks that were made:            $CHECKS"
+if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ] && [ "$LOST" = "0" ] && [ "$MISSING" = "0" ]; then
     echo "=== every logic test of the list passed ==="
     exit 0
 fi

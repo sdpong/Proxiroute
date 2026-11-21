@@ -3,7 +3,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // the default policy: the system resolver answers and nothing is excluded
 var policy = DNSPolicy()

@@ -5,8 +5,8 @@ func matcher(_ p: String, _ h: String, _ pt: String) -> ProxyRule.Matcher {
     ProxyRule.Matcher(ProxyRule(ruleId: 1, processNames: p, targetHosts: h, targetPorts: pt, ruleProtocol: .both, action: "DIRECT", enabled: true))
 }
 var fails = 0
-func t(_ name: String, _ got: Bool, _ expected: Bool) { if got != expected { fails += 1; print("FAIL", name) } }
-func ts(_ name: String, _ got: String?, _ expected: String?) { if got != expected { fails += 1; print("FAIL", name, "got", got as Any, "expected", expected as Any) } }
+func t(_ name: String, _ got: Bool, _ expected: Bool) { if got != expected { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
+func ts(_ name: String, _ got: String?, _ expected: String?) { if got != expected { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 let chrome = ProxyRule.FlowProcess(bundleId: "com.google.Chrome", processName: "Google Chrome")
 let curl = ProxyRule.FlowProcess(bundleId: "curl-abc", processName: "curl")

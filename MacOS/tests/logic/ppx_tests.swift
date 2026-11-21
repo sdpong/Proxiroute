@@ -5,7 +5,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // the notes of the import are written in the language of the app. the test
 // asks for english, so that it says the same thing on every machine, whatever

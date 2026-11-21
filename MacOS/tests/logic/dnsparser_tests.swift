@@ -3,7 +3,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // a dns header: id, flags and the four counters
 func header(id: UInt16, flags: UInt16, qd: UInt16, an: UInt16) -> [UInt8] {

@@ -9,7 +9,7 @@
 import Foundation
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // The line, with a name of its own so that it cannot be found by accident.
 let marker = "applog-test-\(UUID().uuidString)"

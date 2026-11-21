@@ -5,7 +5,7 @@ import NetworkExtension
 // type: a connection that could not be set up must fail the application's connect (issue #276), so every
 // result here has to be a real error in the flow error domain, never nil.
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL \(name)") } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 func code(_ e: NSError) -> Int { e.code }
 let domain = NEAppProxyFlowError.errorDomain

@@ -14,7 +14,7 @@ import Foundation
 import Darwin
 
 var fails = 0
-func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("FAIL", name) } }
+func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
 // a dns question for a name
 func question(_ id: UInt16, _ name: String = "www.example.com") -> Data {
