@@ -26,6 +26,8 @@ struct PatternTextEditor: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         scroll.drawsBackground = true
+        // the frame around the box is a layer of its own
+        scroll.wantsLayer = true
 
         let textView = ClickAwareTextView()
         textView.isEditable = true
@@ -52,6 +54,7 @@ struct PatternTextEditor: NSViewRepresentable {
         textView.onClick = { [weak coordinator] index in
             coordinator?.parent.onTextClick?(index)
         }
+        applyFrame(isInvalid, to: scroll)
         return scroll
     }
 
@@ -66,6 +69,29 @@ struct PatternTextEditor: NSViewRepresentable {
             context.coordinator.appliedNotes = []
         }
         context.coordinator.apply(highlights, notes, to: textView)
+        applyFrame(isInvalid, to: scroll)
+    }
+
+    // The red frame around the whole box, when something in it is wrong.
+    //
+    // The two callers have always said when something in the box is wrong:
+    // they count the entries that have a problem and they say it. The value
+    // came in and nothing read it, and the frame was never drawn - the list
+    // under the box says the same thing in words, but the box itself said
+    // nothing.
+    //
+    // The red is the red of the problem list under the box, so that the two
+    // read as one thing, the same way the red of the wrong entries inside the
+    // box does.
+    private func applyFrame(_ invalid: Bool, to scroll: NSScrollView) {
+        guard let layer = scroll.layer else { return }
+        if invalid {
+            layer.borderWidth = 2
+            layer.borderColor = NSColor.systemRed.cgColor
+        } else {
+            layer.borderWidth = 0
+            layer.borderColor = nil
+        }
     }
 
     func makeCoordinator() -> Coordinator {

@@ -762,9 +762,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                  key: "failed:\(name ?? "-")")
         // the failure is kept for a moment: a program that asks again does not
         // have to wait for the road to be found closed all over again
-        if let key = DNSCache.key(for: query) {
-            DNSCache.remember(failure, for: key)
-        }
+        DNSCache.rememberFailure(failure, for: query)
         flow.writeDatagrams([failure], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
     }
 

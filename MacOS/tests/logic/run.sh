@@ -216,6 +216,8 @@ run_test dnsprobe_tests.swift "$APP/DNSProxyProbe.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift
+run_shared_test dnscache_tests.swift
+run_shared_test upstreamhealth_tests.swift
 run_test activitylogsink_tests.swift "$APP/ActivityLogSink.swift"
 run_test applog_tests.swift "$APP/AppLog.swift"
 run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"

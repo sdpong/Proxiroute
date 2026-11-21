@@ -246,7 +246,14 @@ print("       the greeting of a silent proxy gave up after \(String(format: "%.1
 began = Date()
 let silentUDP = LocalProxyDialer.udpAssociate(endpoint: silentEndpoint, timeout: 2)
 let udpSeconds = Date().timeIntervalSince(began)
-check("a proxy that says nothing does not get an association", silentUDP == nil)
+check("a proxy that says nothing does not get an association", silentUDP.association == nil)
+// The reason comes back with the failure, and it is the one that says that
+// the handshake did not go through: the proxy is there, it just says
+// nothing.
+check("a proxy that says nothing is a handshake that did not go through",
+      silentUDP.failure == .handshake)
+check("a proxy that says nothing is not a server that is gone",
+      silentUDP.failure?.isTheServerGone == false)
 check("the greeting of an association gives up in a moment", udpSeconds < 8)
 print("       the greeting of an association gave up after \(String(format: "%.1f", udpSeconds)) seconds")
 

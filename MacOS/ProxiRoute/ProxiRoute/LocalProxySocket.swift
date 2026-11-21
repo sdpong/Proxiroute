@@ -133,7 +133,7 @@ enum LocalProxySocket {
     }
 
     // The socket that reaches a host.
-    static func connect(host: String, port: Int, timeout: TimeInterval) -> (fd: Int32?, reason: String?) {
+    static func connect(host: String, port: Int, timeout: TimeInterval) -> (fd: Int32?, reason: String?, code: Int32) {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -141,12 +141,15 @@ enum LocalProxySocket {
 
         var result: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(host, String(port), &hints, &result) == 0 else {
-            return (nil, "\(host) could not be looked up.")
+            return (nil, "\(host) could not be looked up.", 0)
         }
         defer { freeaddrinfo(result) }
         let first = result!
 
         var candidate: UnsafeMutablePointer<addrinfo>? = first
+        // The code of the last failure: it says whether the connection was
+        // refused, and that is not the same thing as the server not answering.
+        var lastCode: Int32 = 0
         while let addr = candidate {
             let fd = socket(addr.pointee.ai_family, addr.pointee.ai_socktype, addr.pointee.ai_protocol)
             if fd >= 0 {
@@ -172,7 +175,7 @@ enum LocalProxySocket {
                     _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length)
                     if ready > 0, failure == 0 {
                         _ = fcntl(fd, F_SETFL, flags)
-                        return (fd, nil)
+                        return (fd, nil, 0)
                     }
                     Darwin.close(fd)
                     candidate = addr.pointee.ai_next
@@ -180,9 +183,10 @@ enum LocalProxySocket {
                 }
                 if connected == 0 {
                     _ = fcntl(fd, F_SETFL, flags)
-                    return (fd, nil)
+                    return (fd, nil, 0)
                 }
                 let code = errno
+                lastCode = code
                 Darwin.close(fd)
                 if candidate == first {
                     let reason = String(cString: strerror(code))
@@ -192,7 +196,7 @@ enum LocalProxySocket {
             }
             candidate = addr.pointee.ai_next
         }
-        return (nil, "The connection to \(host):\(port) failed.")
+        return (nil, "The connection to \(host):\(port) failed.", lastCode)
     }
 
     // The socket that takes datagrams in.

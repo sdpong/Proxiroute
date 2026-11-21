@@ -217,17 +217,68 @@ enum LocalProxyDialer {
         let port: Int
     }
 
+    // Why a way out could not be opened.
+    //
+    // The reasons are told apart, because the person who reads the log has to
+    // be able to tell them apart: a server that refuses is not there, a
+    // server whose greeting does not go through is there and does not speak
+    // the language, and a server that gives no relay is there and does not do
+    // this.
+    //
+    // They were one sentence before: every failure of the association was
+    // "did not give a udp relay", and a server that was not there said the
+    // same thing as a server that was there and broken.
+    enum Failure {
+        case refused       // the connection was refused
+        case notThere     // the server did not answer
+        case handshake    // the greeting or the request did not go through
+        case noRelay      // the proxy answered and gave no relay
+        case notSocks5    // the server is not a socks5 proxy
+        case noSocket     // the socket of the datagrams could not be made
+
+        // The words of it, for the log.
+        var words: String {
+            switch self {
+            case .refused:   return "the connection was refused"
+            case .notThere:  return "the server did not answer"
+            case .handshake: return "the handshake did not go through"
+            case .noRelay:   return "the server did not give a udp relay"
+            case .notSocks5: return "the server is not a socks5 proxy"
+            case .noSocket:  return "the socket of the datagrams could not be made"
+            }
+        }
+
+        // Whether the server is gone.
+        //
+        // A server that refuses and a server that does not answer are both
+        // gone: every question that is asked of them pays for it. A server
+        // that is there and does not speak the language, or that gives no
+        // relay, may be asked again at once.
+        var isTheServerGone: Bool {
+            switch self {
+            case .refused, .notThere: return true
+            default: return false
+            }
+        }
+    }
+
     // The association of udp of a socks5 proxy.
     //
     // The proxy says where its relay is, and the datagrams go there. The
     // request carries no address of its own: the proxy does not need one,
     // and the address the datagrams come from is the one it remembers.
+    //
+    // The reason of a failure comes back with it: the caller has to be able
+    // to say which of the failures it was, and to know whether the server is
+    // gone or only broken.
     static func udpAssociate(endpoint: ProxyEndpoint,
-                             timeout: TimeInterval = 15) -> UDPAssociation? {
-        guard endpoint.type.lowercased() == "socks5" else { return nil }
+                             timeout: TimeInterval = 15) -> (association: UDPAssociation?, failure: Failure?) {
+        guard endpoint.type.lowercased() == "socks5" else { return (nil, .notSocks5) }
 
         let result = LocalProxySocket.connect(host: endpoint.host, port: endpoint.port, timeout: timeout)
-        guard let control = result.fd else { return nil }
+        guard let control = result.fd else {
+            return (nil, result.code == ECONNREFUSED ? .refused : .notThere)
+        }
 
         // The timeout of the connection stays on while the greeting goes on.
         // A proxy that takes the connection and says nothing would keep the
@@ -235,18 +286,18 @@ enum LocalProxyDialer {
         // network would wait with it.
         guard socks5Greeting(fd: control, endpoint: endpoint) else {
             Darwin.close(control)
-            return nil
+            return (nil, .handshake)
         }
 
         let request = Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         guard LocalProxySocket.sendAll(control, request) else {
             Darwin.close(control)
-            return nil
+            return (nil, .handshake)
         }
 
         guard let relay = socks5Reply(fd: control), relay.port != 0 else {
             Darwin.close(control)
-            return nil
+            return (nil, .noRelay)
         }
         // The greeting is done, and the control connection lives as long as
         // the association does. It is idle most of the time, so the timeout
@@ -261,10 +312,10 @@ enum LocalProxyDialer {
         // the socket of the datagrams
         guard let socket = LocalProxySocket.bindUDP() else {
             Darwin.close(control)
-            return nil
+            return (nil, .noSocket)
         }
 
-        return UDPAssociation(socket: socket, control: control, host: host, port: relay.port)
+        return (UDPAssociation(socket: socket, control: control, host: host, port: relay.port), nil)
     }
 
     // The header of a socks5 datagram: RSV RSV FRAG ATYP ADDR PORT DATA

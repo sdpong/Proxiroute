@@ -292,13 +292,25 @@ enum GatewayDNSChannel {
                 GatewayDNSChannel.sayAlways("The dns of this app did not open its way out in time: the question goes to the resolver of the network")
                 break
             }
-            guard let association = LocalProxyDialer.udpAssociate(endpoint: endpoint,
-                                                                    timeout: GatewayDNSChannel.waitForServer(budgetLeft: left)) else {
-                GatewayDNSChannel.sayAlways("The dns of this app cannot answer: \(endpoint.label) did not give a udp relay")
+            let name = UpstreamHealth.name(of: endpoint.host, port: endpoint.port)
+            let opened = LocalProxyDialer.udpAssociate(endpoint: endpoint,
+                                                       timeout: GatewayDNSChannel.waitForServer(budgetLeft: left))
+            guard let association = opened.association else {
+                let failure = opened.failure ?? .notThere
+                // the three of them are told apart: a server that refuses is
+                // not there, a server whose handshake does not go through is
+                // there and broken, and a server that gives no relay is there
+                // and does not do this
+                GatewayDNSChannel.sayAlways("The dns of this app cannot answer: \(endpoint.label): \(failure.words)")
+                if failure.isTheServerGone {
+                    // the server is not there: it is not asked again for a
+                    // while, so that it does not cost every question
+                    UpstreamHealth.shared.noteGone(name)
+                }
                 continue
             }
             let headers = resolvers.map { LocalProxyDialer.udpHeader(host: $0.host, port: $0.port) }
-            GatewayDNSChannel.noteWayOut(endpoint.label)
+            UpstreamHealth.shared.noteReached(name)
             if !quiet {
                 GatewayDNSChannel.say("The dns of this app answers through \(endpoint.label): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
             }
@@ -363,8 +375,15 @@ enum GatewayDNSChannel {
             // budget: a question that is already too old is not waited for
             let left = budget - Date().timeIntervalSince(mark0)
             guard left > 0.05 else { break }
-            guard let association = LocalProxyDialer.udpAssociate(endpoint: way.server,
-                                                                    timeout: min(0.5, left)) else {
+            let opened = LocalProxyDialer.udpAssociate(endpoint: way.server,
+                                                       timeout: min(0.5, left))
+            guard let association = opened.association else {
+                // the server gave one relay and not the next one: it is there,
+                // and it may be asked again at once
+                if let failure = opened.failure, !failure.isTheServerGone {
+                    UpstreamHealth.shared.noteThereButNoRelay(
+                        UpstreamHealth.name(of: way.server.host, port: way.server.port))
+                }
                 break
             }
             legs.append(Racing.Leg(association: association, header: header))
@@ -386,36 +405,26 @@ enum GatewayDNSChannel {
         }
     }
 
-    // The servers in the order they are asked, with the one that worked the
-    // last time at the front.
+    // The servers in the order they are asked.
     //
-    // The servers that are dead are asked again with every question, and every
-    // one of them is a connection that is refused and a line in the log. The
-    // one that gave a relay the last time is asked first now: the question
-    // should not pay for the dead ones.
+    // The servers that are on this machine come first, and the servers that
+    // gave a relay the last time come before the ones that were never
+    // reached: a server that is not there costs a timeout every time it is
+    // asked, and that timeout is paid by every question.
     //
-    // The memory is only a beginning: when the server it names is dead too,
-    // the question walks down the list as it did before.
+    // The servers that are not there are also left alone for a while: they
+    // are not asked at all, unless every server of the list is left alone -
+    // a question that is not asked of anybody is a question that is not
+    // answered.
     private static func candidates(_ relays: [ProxyEndpoint]) -> [ProxyEndpoint] {
-        var list = GatewayDNSChannel.order(relays)
-        lock.lock()
-        let last = GatewayDNSChannel.lastWayOut
-        lock.unlock()
-        guard let last, let index = list.firstIndex(where: { $0.label == last }), index > 0 else {
-            return list
-        }
-        list.insert(list.remove(at: index), at: 0)
-        return list
-    }
-
-    // The server that gave a relay the last time.
-    private static var lastWayOut: String?
-
-    // The server that gave a relay is remembered.
-    private static func noteWayOut(_ label: String) {
-        lock.lock()
-        GatewayDNSChannel.lastWayOut = label
-        lock.unlock()
+        let list = GatewayDNSChannel.order(relays)
+        let health = UpstreamHealth.shared
+        let names = list.map { UpstreamHealth.name(of: $0.host, port: $0.port) }
+        let asked = health.asked(names)
+        let byName = Dictionary(list.map {
+            (UpstreamHealth.name(of: $0.host, port: $0.port), $0)
+        }, uniquingKeysWith: { first, _ in first })
+        return asked.compactMap { byName[$0] }
     }
 
     // Whether a server is on this machine.

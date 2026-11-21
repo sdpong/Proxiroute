@@ -508,9 +508,25 @@ final class GatewayUDPSession {
             upstreamSocket = socket
             return true
         case .proxy(let endpoint):
-            guard let association = LocalProxyDialer.udpAssociate(endpoint: endpoint) else {
+            let name = UpstreamHealth.name(of: endpoint.host, port: endpoint.port)
+            let opened = LocalProxyDialer.udpAssociate(endpoint: endpoint)
+            guard let association = opened.association else {
+                // the reason is said out loud, because the three of them are
+                // different things: a server that refuses is not there, a
+                // server whose handshake does not go through is there and
+                // broken, and a server that gives no relay is there and does
+                // not do this
+                let failure = opened.failure ?? .notThere
+                GatewayDNSChannel.sayAlways("The way out of the gateway is not open: "
+                                            + "\(endpoint.label): \(failure.words)")
+                if failure.isTheServerGone {
+                    // the server is not there: it is not asked again for a
+                    // while, so that it does not cost every datagram
+                    UpstreamHealth.shared.noteGone(name)
+                }
                 return false
             }
+            UpstreamHealth.shared.noteReached(name)
             upstreamSocket = association.socket
             controlSocket = association.control
             relayAddress = GatewayUDPSession.address(host: association.host, port: association.port)

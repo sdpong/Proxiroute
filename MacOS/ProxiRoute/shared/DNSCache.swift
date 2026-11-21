@@ -110,6 +110,24 @@ enum DNSCache {
         entries[key] = Entry(answer: answer, expires: now + ttl)
     }
 
+    // The answer that says the question was not answered is kept for a moment.
+    //
+    // Both sides of the program make that answer when nobody answered: the
+    // extension, and the app of the gateway mode. The extension kept it and
+    // the app did not, and the difference was not in the design - it was that
+    // one side remembered the answer it had already made and the other one
+    // threw it away. A client that asks again a few seconds later paid the
+    // full wait of the closed road again, on the app side only.
+    //
+    // The way it is kept is the way of a failure: for a short while only, and
+    // not for ever - the road may be open again in a moment.
+    static func rememberFailure(_ failure: Data, for question: Data,
+                                now: TimeInterval = Date().timeIntervalSince1970) {
+        if let key = key(for: question) {
+            remember(failure, for: key, now: now)
+        }
+    }
+
     // How many answers were given out of the cache, and how many questions
     // had to go out to the network.
     //

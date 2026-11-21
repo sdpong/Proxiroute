@@ -425,6 +425,10 @@ final class GatewayDNSBridge {
     private func answerTo(_ question: Data, name: String?) -> Data? {
         if let answer = self.ask(question, name: name) { return answer }
         guard let failure = DNSParser.serverFailure(question) else { return nil }
+        // The failure is kept for a moment, the same way the extension keeps
+        // it: a client that asks again a few seconds later is told at once
+        // instead of paying the whole wait of the closed road again.
+        DNSCache.rememberFailure(failure, for: question)
         GatewayDNSChannel.sayAlways("The question of \(name ?? "a name") was not answered: "
                                     + "the client is told that the question could not be answered")
         return failure
