@@ -84,12 +84,6 @@ enum GatewayProtocol {
             + "Tell it where its socket is with \(socketPathVariable), and it will run there."
     }
 
-    // The name of the helper, the same in the launch daemon and in the log.
-    static let helperLabel = "com.sdpong.proxiroute.helper"
-    // The bundle of the helper, the same in the launch daemon and in the
-    // privileged helper tools folder.
-    static let helperBundleIdentifier = "com.sdpong.proxiroute.helper"
-
     // What the app can ask the helper to do.
     //
     // The names of the commands are the words of the language, and they are

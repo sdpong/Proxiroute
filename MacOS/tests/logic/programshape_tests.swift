@@ -1229,6 +1229,8 @@ struct Declaration {
     let owner: String?        // the type it is written in, nil at the top
     let isAFunction: Bool
     let line: Int
+    // it is a member of the type and not a local variable of a function
+    let isMember: Bool
 }
 
 func declarations(of file: SourceFile) -> [Declaration] {
@@ -1236,6 +1238,7 @@ func declarations(of file: SourceFile) -> [Declaration] {
         pattern: "^\\s*(?:@[A-Za-z_][A-Za-z0-9_]*\\s+)*(?:(?:public|private|fileprivate|internal|open|final|static|class|override|mutating|convenience|required|nonisolated|distributed|weak|lazy)\\s+)*(func|var|let|class|struct|enum|actor|case)\\s+([A-Za-z_][A-Za-z0-9_]*)")
     var found: [Declaration] = []
     let types = typeDeclarations(of: file.text)
+    let owners = ownersByLine(of: file)
     let lines = file.text.split(separator: "\n", omittingEmptySubsequences: false)
     for (number, piece) in lines.enumerated() {
         let text = String(piece)
@@ -1244,9 +1247,32 @@ func declarations(of file: SourceFile) -> [Declaration] {
               let nameRange = Range(matcher.range(at: 2), in: text) else { continue }
         var owner: String? = nil
         for type in types where type.line <= number + 1 { owner = type.name }
+        // A member of a type is written at the level of the type: four
+        // spaces, or a tab. A local variable of a function is written
+        // deeper, and it belongs to the function and not to the type.
+        //
+        // The count of the spaces is exact: a local variable of a function
+        // of a function is written with eight of them, and it is not a
+        // member of the type.
+        //
+        // It matters here: a local variable called "fileName" is not the
+        // declaration of the property "fileName", and the check of the
+        // properties counted the local variable as a use of nothing at all.
+        var isMember = false
+        if owners[number + 1] != nil {
+            if text.hasPrefix("\t") {
+                isMember = true
+            } else {
+                var spaces = 0
+                while spaces < text.count, text[text.index(text.startIndex, offsetBy: spaces)] == " " {
+                    spaces += 1
+                }
+                isMember = spaces == 4
+            }
+        }
         found.append(Declaration(name: String(text[nameRange]), owner: owner,
                                   isAFunction: String(text[keywordRange]) == "func",
-                                  line: number + 1))
+                                  line: number + 1, isMember: isMember))
     }
     return found
 }
@@ -1272,6 +1298,8 @@ struct Occurrence {
     let declaration: Declaration?    // the declaration of that name on that line
     let isTheDeclaredName: Bool      // the name of the declaration itself
     let isUsedLikeACall: Bool        // it is written like a call of it
+    let owner: String?               // the type that is open at this line
+    let isWritten: Bool              // it is written: a value is given to it
 }
 
 // A name is used like a call of it when it is written like one:
@@ -1299,6 +1327,44 @@ func isUsedLikeACall(name: String, at range: Range<String.Index>, in line: Strin
     return last == "." || last == ":" || last == "=" || last == ","
 }
 
+// The type that is open at each line of a file.
+//
+// The lines of the file are read one by one, and the type that is open at
+// the line is the type that is written there. A type ends when the braces
+// of it are closed, and what is written after that belongs to the type that
+// comes next.
+//
+// The types are the ones that are written out: struct, class, enum and
+// actor. A protocol is not one of them: a protocol says what a type has to
+// have, and the type that follows it has it. They are the words of the
+// program, not the program.
+func ownersByLine(of file: SourceFile) -> [Int: String?] {
+    var found: [Int: String?] = [:]
+    var stack: [(name: String, depth: Int)] = []
+    var depth = 0
+    let typePattern = try! NSRegularExpression(
+        pattern: "^\\s*(?:(?:public|private|fileprivate|internal|open|final|indirect)\\s+)*(?:enum|class|struct|actor)\\s+([A-Za-z_][A-Za-z0-9_]*)")
+    let lines = file.text.split(separator: "\n", omittingEmptySubsequences: false)
+    for (number, piece) in lines.enumerated() {
+        let line = String(piece)
+        if let matcher = typePattern.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+           let nameRange = Range(matcher.range(at: 1), in: line) {
+            stack.append((String(line[nameRange]), depth))
+        }
+        found[number + 1] = stack.last?.name
+        for character in line {
+            if character == "{" { depth += 1 }
+            if character == "}" {
+                depth -= 1
+                while let last = stack.last, last.depth >= depth {
+                    stack.removeLast()
+                }
+            }
+        }
+    }
+    return found
+}
+
 // The places where every name of the program is written down.
 func gatherOccurrences() -> [String: [Occurrence]] {
     var found: [String: [Occurrence]] = [:]
@@ -1307,6 +1373,7 @@ func gatherOccurrences() -> [String: [Occurrence]] {
         let stripped = code(of: file.text)
         let lines = stripped.split(separator: "\n", omittingEmptySubsequences: false)
         let declarationsOfTheFile = declarations(of: file)
+        let ownersOfTheFile = ownersByLine(of: file)
         for (number, piece) in lines.enumerated() {
             let line = String(piece)
             let onThisLine = declarationsOfTheFile.filter { $0.line == number + 1 }
@@ -1333,10 +1400,29 @@ func gatherOccurrences() -> [String: [Occurrence]] {
                 let declaration = onThisLine.first { $0.name == name }
                 let isTheDeclaredName = declaration != nil && seenOnThisLine == 0
                 if declaration != nil { seenOnThisLine += 1 }
+                // is the name written? a value is given to it: it is in front
+                // of a colon, or it is behind an equals sign.
+                //
+                //   name: value          a parameter of a call
+                //   thing.name = value   a writing of it
+                var isWritten = false
+                let after = line[range.upperBound...]
+                var index = after.startIndex
+                while index < after.endIndex, after[index] == " " { index = after.index(after: index) }
+                if index < after.endIndex, after[index] == ":" || after[index] == "=" {
+                    // a "::" is not a writing, and a name that is behind a
+                    // dot is not a writing of itself but of the member
+                    let before = line[line.startIndex..<range.lowerBound]
+                    if !(before.hasSuffix(".") || before.hasSuffix(":")) {
+                        isWritten = true
+                    }
+                }
                 found[name, default: []].append(
                     Occurrence(file: file.name, line: number + 1, qualifier: qualifier,
                               declaration: declaration, isTheDeclaredName: isTheDeclaredName,
-                              isUsedLikeACall: isUsedLikeACall(name: name, at: range, in: line)))
+                              isUsedLikeACall: isUsedLikeACall(name: name, at: range, in: line),
+                              owner: ownersOfTheFile[number + 1] ?? nil,
+                              isWritten: isWritten))
             }
         }
     }
@@ -1394,6 +1480,285 @@ for line in namesInMoreThanOnePlace {
 }
 for line in nobodyCalls.sorted() {
     print("  nobody calls \(line)")
+}
+
+// ---------------------------------------------------------------- the properties that nobody reads
+
+// The properties of the program that nobody reads are dead code too.
+//
+// The check of the functions did not look at them, and one of them was found
+// by hand: the property "kinds" of InterfaceList was written and read
+// nowhere. It was removed with the other six things that nobody called, and
+// the check that would have found it did not exist.
+//
+// So the properties are looked at now, with the same rules as the functions:
+// a name is counted by the type it belongs to, and a name in the middle of
+// a sentence is not a use of anything.
+//
+// A property is a member of a type: it is written inside the body of one,
+// and it is not a local variable of a function. A local variable is not
+// dead code when it is not read: it may be there for the compiler, and it
+// lives and dies inside one function. Only the members of the types are
+// looked at.
+struct MemberProperty {
+    let name: String
+    let owner: String?      // the type it belongs to, nil when it is at the top
+    let file: String
+    let line: Int
+    // the framework reads it and the code does not: it is not dead code
+    let isReadByTheFramework: Bool
+}
+
+// The properties that the framework reads and the code does not.
+//
+// Two of them are read by the compiler and not by the program:
+//
+//   - the property wrappers: @ObservedObject, @State, @Environment,
+//     @Binding, @Published and the rest. The view is given the property and
+//     the framework reads it when the view is drawn. The name of it is not
+//     written anywhere else, and it is not dead code.
+//   - the members of a type that is Codable: the code that reads them is
+//     made by the compiler, and the name of the member is not written
+//     anywhere else.
+//
+// It happened here: the check said that thirty properties were read by
+// nobody, and every one of them was a property wrapper of a view.
+let propertyWrappersOfTheFramework: Set<String> = [
+    "ObservedObject", "Environment", "State", "Binding", "Published",
+    "StateObject", "FocusState", "AppStorage", "SceneStorage", "Namespace",
+    "NSApplicationDelegateAdaptor",
+]
+
+// The types that the compiler makes the code for.
+func codableTypes(in file: SourceFile) -> Set<String> {
+    var found: Set<String> = []
+    let pattern = try! NSRegularExpression(
+        pattern: "(?:struct|enum|class)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:[^{]*\\bCodable\\b")
+    for line in file.text.split(separator: "\n", omittingEmptySubsequences: false) {
+        let text = String(line)
+        guard let matcher = pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let nameRange = Range(matcher.range(at: 1), in: text) else { continue }
+        found.insert(String(text[nameRange]))
+    }
+    return found
+}
+
+// The members that a protocol asks the types that follow it to have.
+//
+// A protocol says what a type has to have, and the framework reads those
+// members: the name of them is not written anywhere else in the program,
+// and they are not dead code.
+//
+// It happened here: "readableContentTypes" is a member of the type
+// RulesDocument, and it is written in no other place of the program. The
+// check said that it was read by nobody. The compiler was asked, and it
+// said that without that member the type does not follow the protocol
+// FileDocument any more - so the framework reads it.
+//
+// The table is proved with the compiler in the self proof of the round, and
+// every name in it is checked there.
+let membersOfTheProtocols: [String: Set<String>] = [
+    "FileDocument": ["readableContentTypes", "writableContentTypes"],
+    "View": ["body"],
+    "ObservableObject": [],
+    "Identifiable": ["id"],
+]
+
+// The types that follow a protocol, and the members that the protocol asks
+// them to have.
+func protocolsOfTheFile(_ file: SourceFile) -> [String: Set<String>] {
+    var found: [String: Set<String>] = [:]
+    let pattern = try! NSRegularExpression(
+        pattern: "(?:struct|enum|class|extension)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:[^{]*\\b([A-Za-z_][A-Za-z0-9_]*)\\b")
+    for line in file.text.split(separator: "\n", omittingEmptySubsequences: false) {
+        let text = String(line)
+        for matcher in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let typeRange = Range(matcher.range(at: 1), in: text),
+                  let protocolRange = Range(matcher.range(at: 2), in: text) else { continue }
+            let protocolName = String(text[protocolRange])
+            guard let members = membersOfTheProtocols[protocolName] else { continue }
+            let typeName = String(text[typeRange])
+            found[typeName, default: []].formUnion(members)
+        }
+    }
+    return found
+}
+
+// The members of the types of a file.
+//
+// The lines of the file are read one by one, and the type that is open at
+// the line is the type the member belongs to. A type ends when the braces
+// of it are closed, and the members of the next type belong to it.
+//
+// The members of a protocol are not looked at: a protocol says what a type
+// has to have, and the type that follows it has it. They are the words of
+// the program, not the program.
+func memberProperties(of file: SourceFile) -> [MemberProperty] {
+    var found: [MemberProperty] = []
+    let lines = code(of: file.text).split(separator: "\n", omittingEmptySubsequences: false)
+    let owners = ownersByLine(of: file)
+    let codable = codableTypes(in: file)
+    let protocols = protocolsOfTheFile(file)
+    let memberPattern = try! NSRegularExpression(
+        pattern: "^\\s{4}(?:(?:@[A-Za-z_][A-Za-z0-9_]*\\s*)*|(?:(?:public|private|fileprivate|internal|open|final|static|class|override|mutating|convenience|required|nonisolated|distributed|weak|lazy|unowned)\\s+))*(var|let)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?::|=|\\{)")
+    // the property wrappers that the framework reads
+    let wrapperPattern = try! NSRegularExpression(
+        pattern: "@([A-Za-z_][A-Za-z0-9_]*)")
+    for (number, piece) in lines.enumerated() {
+        let line = String(piece)
+        // the members of the type that is open
+        if let matcher = memberPattern.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+           let nameRange = Range(matcher.range(at: 2), in: line) {
+            let owner = owners[number + 1] ?? nil
+            let name = String(line[nameRange])
+            // is it a property wrapper? the framework reads it
+            var isWrapper = false
+            for wrapper in wrapperPattern.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+                guard let wrapperRange = Range(wrapper.range(at: 1), in: line) else { continue }
+                if propertyWrappersOfTheFramework.contains(String(line[wrapperRange])) {
+                    isWrapper = true
+                }
+            }
+            // is the type of it one that the compiler makes the code for?
+            let isCodable = owner.map { codable.contains($0) } ?? false
+            // does a protocol ask the type of it to have that member? the
+            // framework reads it
+            let isOfTheProtocol = owner.map { protocols[$0]?.contains(name) ?? false } ?? false
+            found.append(MemberProperty(name: name, owner: owner,
+                                        file: file.name, line: number + 1,
+                                        isReadByTheFramework: isWrapper || isCodable || isOfTheProtocol))
+        }
+    }
+    return found
+}
+
+// The uses of a property, the ones that belong to another type left out.
+//
+// The uses of a property are counted apart from the uses of the functions of
+// the same name: a property and a function can have the same name, and one
+// of them being used does not mean that the other one is.
+//
+// It happened here: "kinds" was a function of the extension and a property
+// of the app. The property was used nowhere, and the count of the words
+// said that the function was used too - so the function that nobody called
+// was not found.
+//
+// A use of a property is a place where the name is written in the code and
+// is not the place where it is declared. The shape of the place is not
+// looked at: a property is read as a word, and a function is called as a
+// word and a parenthesis, but a property is also read as "Type.name" and
+// as "name," and a function is also given to something as a value. The
+// shape cannot tell the two apart, and the owner can: a name that is
+// attached to another type is not a use of this one.
+//
+// A name that is written without a type belongs to the type that is written
+// around it. A property of one type is not read by the code of another
+// type that happens to have a property of the same name: the two are read
+// as one name, and the code of one of them is not a use of the other.
+//
+// It happened here: every view of the program has a member called "body",
+// and the view does not read its own body: the framework does. The count of
+// the words said that the body of every view was read by the view next to
+// it, and the property that nobody reads was not found.
+func usesOfProperty(_ property: MemberProperty) -> Int {
+    var count = 0
+    for occurrence in occurrences[property.name] ?? [] {
+        // the declaration of it is not a use of it
+        if let declaration = occurrence.declaration, declaration.isMember,
+           occurrence.isTheDeclaredName { continue }
+        // a use that is attached to another type is not a use of this one
+        if let qualifier = occurrence.qualifier {
+            if allOwners.contains(qualifier) {
+                // it is attached to a type that is not this one
+                if qualifier != property.owner { continue }
+            }
+            // it is attached to something that is not a type: it is an
+            // object, and the type of the object is not written in that
+            // place. The use may be of this property or of another one with
+            // the same name, and there is no way to tell. It is counted for
+            // every one of them: the check would rather leave a dead
+            // property alone than say that a property that is read is dead.
+            //
+            // It happened here: "parent.isInvalid" is the reading of a
+            // property of a view, and the type of "parent" is not written
+            // in that place. The check said that the property was read by
+            // nobody, and it was read.
+        } else if let ownerHere = occurrence.owner, let owner = property.owner {
+            // a name without a type belongs to the type around it
+            if ownerHere != owner { continue }
+        }
+        // the declaration of a member of another type with the same name is
+        // not a use of this one: it is the name of that other thing
+        if let declaration = occurrence.declaration, declaration.isMember,
+           !occurrence.isTheDeclaredName { continue }
+        count += 1
+    }
+    return count
+}
+
+var nobodyReads: [String] = []
+var writtenButNotRead: [String] = []
+var propertiesOfTheProgram = 0
+var propertiesReadByTheFramework = 0
+var propertyNamesInMoreThanOnePlace: [String] = []
+var propertyNamesSeen: [String: Int] = [:]
+for file in sourceFiles {
+    for property in memberProperties(of: file) {
+        // the framework reads it: it is not dead code, and it is not ours to
+        // judge
+        if property.isReadByTheFramework {
+            propertiesReadByTheFramework += 1
+            continue
+        }
+        propertiesOfTheProgram += 1
+        propertyNamesSeen[property.name, default: 0] += 1
+        let usesOfIt = usesOfProperty(property)
+        if usesOfIt == 0 {
+            // nobody reads it. is somebody writing it?
+            //
+            // A property that nobody writes and nobody reads is dead code:
+            // it can be removed and nothing changes.
+            //
+            // A property that somebody writes and nobody reads is something
+            // else: the writing of it says that somebody wanted it to be
+            // read, and it is not read. That is a thing that was started and
+            // not finished, and it is not for the check to remove.
+            //
+            // It happened here: the view of the patterns takes a flag that
+            // says "there is something wrong in here" and draws a red frame
+            // around the box. The flag is written by the caller and read by
+            // nobody: the red frame was never drawn. The check found it, and
+            // the check did not remove it: what it is for is to be finished,
+            // and that is a change of the program and not of the book of
+            // the tests.
+            let isWritten = (occurrences[property.name] ?? []).contains { occurrence in
+                if occurrence.declaration != nil, occurrence.isTheDeclaredName { return false }
+                return occurrence.isWritten
+            }
+            if isWritten {
+                writtenButNotRead.append("\(file.name):\(property.line) \(property.owner ?? "-").\(property.name)")
+            } else {
+                nobodyReads.append("\(file.name):\(property.line) \(property.owner ?? "-").\(property.name)")
+            }
+        }
+    }
+}
+for (name, count) in propertyNamesSeen.sorted(by: { $0.key < $1.key }) where count > 1 {
+    propertyNamesInMoreThanOnePlace.append("\(name) (\(count) places)")
+}
+ok("every property of the program is read by somebody"
+   + (nobodyReads.isEmpty ? "" : ": " + nobodyReads.joined(separator: " | ")),
+   nobodyReads.isEmpty)
+print("  the properties of the program: \(propertiesOfTheProgram)")
+print("  the properties that the framework reads: \(propertiesReadByTheFramework)")
+print("  the properties that nobody reads: \(nobodyReads.count)")
+print("  the properties that are written and never read: \(writtenButNotRead.count)")
+print("  the names of the properties that are written in more than one place: \(propertyNamesInMoreThanOnePlace.count)")
+for line in nobodyReads.sorted() {
+    print("  nobody reads \(line)")
+}
+for line in writtenButNotRead.sorted() {
+    print("  nobody reads \(line) but somebody writes it")
 }
 
 if fails == 0 {

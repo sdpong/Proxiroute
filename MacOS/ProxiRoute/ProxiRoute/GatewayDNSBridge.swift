@@ -51,10 +51,6 @@ final class GatewayDNSBridge {
     // six seconds before it was certain that nobody answers.
     private static let resolverWait: TimeInterval = 1.2
 
-    // How long the rest of the resolvers are given, when they are asked at the
-    // same time.
-    private static let resolverRestWait: TimeInterval = 0.8
-
     // How long the tunnel of the door may take.
     //
     // The tunnel is the road of the last resort: the road that speaks tls is
@@ -138,13 +134,6 @@ final class GatewayDNSBridge {
         lock.lock()
         defer { lock.unlock() }
         return udpPort
-    }
-
-    // The port the door takes the questions of a stream on.
-    var streamPort: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return tcpPort
     }
 
     // MARK: - the way out

@@ -44,6 +44,49 @@ book_method() {
     echo "${m:-0}"
 }
 
+# The way of marking the words of a test.
+#
+# The mark is of the words that a test said. The way it is made is written in
+# the book, the same way the way of counting is: two marks of two ways are not
+# the same kind of mark, and comparing them says that every test changed when
+# not one of them did.
+#
+# The way changed once: the first way took the lines in the order the test
+# said them. A test that walks a table of its own says its lines in the order
+# of the table, and the order of a swift dictionary is different in every
+# process - so the mark of that test was different in every run, and the book
+# said that the test said something else than it used to say. It was true,
+# and it was nothing: the test said exactly the same things.
+#
+# The way 2 takes the lines in order: the mark is of what was said, not of
+# the order it was said in.
+MARK_METHOD=2
+book_mark_method() {
+    echo "$MARK_METHOD"
+}
+
+# The mark of the words that a test said.
+# <the file the test said them in>
+book_mark() {
+    local file="$1"
+    case "$MARK_METHOD" in
+        1) grep "^[[:space:]]*ok[[:space:]]" "$file" | shasum -a 256 | cut -c1-16 ;;
+        2) grep "^[[:space:]]*ok[[:space:]]" "$file" | sort | shasum -a 256 | cut -c1-16 ;;
+        *) echo "none" ;;
+    esac
+}
+
+# The way the book that is there was marked in.
+#
+# A book that does not say is a book whose marks were made in a way that is
+# not written down. Such a book is not compared with this one either.
+book_written_mark_method() {
+    local book="$1"
+    local m
+    m=$(awk '$1 == "#" && $2 == "mark" && $3 == "method" { print $4; exit }' "$book")
+    echo "${m:-none}"
+}
+
 # The way the book that is there was counted with.
 #
 # A book without the line is a book of a way that is not written down. Such a
@@ -73,9 +116,11 @@ book_written_method() {
 book_compare() {
   local old="$1" new="$2" only="${3:-}"
   local name count was
+  local mark wasmark
   CHECKS=0
   LOST=0
   MISSING=0
+  CHANGED=0
   # the ways of counting the old book and this one
   local old_method new_method
   old_method=$(book_written_method "$old")
@@ -92,35 +137,68 @@ book_compare() {
     echo "  the numbers of the old book and the numbers of this one are not compared"
     # the number of the places where the checks are made is still told: it is
     # the number of this run, and it does not depend on the old book.
-    while read -r name count; do
+    while read -r name count mark; do
       case "$name" in \#*|"") continue;; esac
       if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
       CHECKS=$((CHECKS + count))
     done < "$new"
   else
-  while read -r name count; do
-    case "$name" in \#*|"") continue;; esac
-    # only the one test that was asked for
-    if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
-    CHECKS=$((CHECKS + count))
-    was=$(awk -v n="$name" '$1 == n { print $2 }' "$old" | head -1)
-    if [ -z "$was" ]; then
-      # a test that was not in the book: it is a new one
-      echo "  a new test: $name checks $count things"
-    elif [ "$count" -lt "$was" ]; then
-      # a test that checks fewer things: it has lost something
-      echo "  !!! $name checks $count things, it used to check $was"
-      LOST=$((LOST + was - count))
-    elif [ "$count" -gt "$was" ]; then
-      echo "  $name checks $count things, it used to check $was"
+    # The way of marking the words. Two marks of two ways are not the same
+    # kind of mark, so a book of another way is not compared with this one.
+    local old_mark_method new_mark_method marks_comparable
+    old_mark_method=$(book_written_mark_method "$old")
+    new_mark_method=$(book_mark_method)
+    marks_comparable=0
+    if [ "$old_mark_method" = "$new_mark_method" ]; then
+      marks_comparable=1
+    elif [ "$old_mark_method" = "none" ]; then
+      echo "  the book does not say which way the words were marked: the marks are not compared with these"
+    else
+      echo "  the way of marking changed (the book was marked in the way $old_mark_method, this one in the way $new_mark_method)"
     fi
-  done < "$new"
+    while read -r name count mark; do
+      case "$name" in \#*|"") continue;; esac
+      # only the one test that was asked for
+      if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
+      CHECKS=$((CHECKS + count))
+      was=$(awk -v n="$name" '$1 == n { print $2 }' "$old" | head -1)
+      wasmark=$(awk -v n="$name" '$1 == n { print $3 }' "$old" | head -1)
+      if [ -z "$was" ]; then
+        # a test that was not in the book: it is a new one
+        echo "  a new test: $name checks $count things"
+      elif [ "$count" -lt "$was" ]; then
+        # a test that checks fewer things: it has lost something
+        echo "  !!! $name checks $count things, it used to check $was"
+        LOST=$((LOST + was - count))
+      elif [ "$count" -gt "$was" ]; then
+        echo "  $name checks $count things, it used to check $was"
+      fi
+      # The words the test said: are they the same words?
+      #
+      # The number of the checks is the same and the test says something
+      # else: the check is still there and it is not the same check any
+      # more. It is said out loud, because a check that was weakened says
+      # as much as a check that is gone.
+      #
+      # It happened here: the check of the awaits of swift concurrency was
+      # there, and it said that the waits had a limit of their own. The test
+      # said the same number of lines as the round before, and it was saying
+      # something else: the await was in the test and not in the program.
+      if [ "$marks_comparable" = "1" ]; then
+        if [ -n "$wasmark" ] && [ "$wasmark" != "none" ] && [ -n "$mark" ] && [ "$mark" != "none" ]; then
+          if [ "$mark" != "$wasmark" ]; then
+            echo "  !!! $name says something else than it used to say (the mark of its words is $mark, it was $wasmark)"
+            CHANGED=$((CHANGED + 1))
+          fi
+        fi
+      fi
+    done < "$new"
   fi
   # the tests that were in the book and are not in the run: only when the
   # whole list was run. When one test was asked for, the others were never
   # reached, and that is not the same as being gone.
   if [ -n "$only" ]; then return; fi
-  while read -r name count; do
+  while read -r name count mark; do
     case "$name" in \#*|"") continue;; esac
     if ! grep -q "^$name " "$new"; then
       # a test that was in the book and is not in the run: it is gone
@@ -142,7 +220,12 @@ book_write() {
     echo "# the file that was there before. A test that checks fewer things than"
     echo "# it used to has lost something, and that is worth knowing even when"
     echo "# it is still green."
+    echo "#"
+    echo "# The third number of a line is the mark of the words the test said."
+    echo "# The number of the checks is the same and the words are not the same:"
+    echo "# the check is there and it is not the same check any more."
     echo "# method $(book_method)"
+    echo "# mark method $(book_mark_method)"
     sort "$new"
   } > "$book"
 }

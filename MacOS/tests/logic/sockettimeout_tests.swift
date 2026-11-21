@@ -43,6 +43,20 @@ func ok(_ name: String, _ condition: Bool) {
     }
 }
 
+// The time a wait took is said on a line of its own.
+//
+// The name of a check has to be the same every time the test runs: the book
+// of the tests keeps the mark of the words that every test said, and a name
+// that holds a measured time is a different name in every run. The time is
+// still said, it just is not part of the name of the check.
+//
+// It was in the name of four checks of this test, and the gate of the book
+// said that the test had changed - four times in a row, and it was right
+// every time: the test really did say something else.
+func saidWaited(_ elapsed: TimeInterval) {
+    print("       it waited \(elapsed) s")
+}
+
 setvbuf(stdout, nil, _IONBF, 0)
 
 print("socket timeout tests:")
@@ -199,8 +213,9 @@ if let (fd, _) = udpSocketWaiting(0.5) {
         let read = result.read
         ok("the read of a datagram that never comes gives up",
            read.number < 0 && (read.failure == EAGAIN || read.failure == EWOULDBLOCK))
-        ok("the read gives up in about half a second and not for ever (it waited \(read.elapsed) s)",
+        ok("the read gives up in about half a second and not for ever",
            read.elapsed < 2.0)
+        saidWaited(read.elapsed)
     } else {
         ok("the read of a datagram that never comes comes back at all", false)
     }
@@ -235,10 +250,11 @@ if let (fd, _) = udpSocketWaiting(0.5) {
     let waited = pollOnce(SocketTimeout.milliseconds(0.1))
     if waited.isDone {
         let read = waited.read
-        ok("the poll gives up and does not wait for ever (it waited \(read.elapsed) s)",
+        ok("the poll gives up and does not wait for ever",
            read.number == 0 && read.elapsed < 2.0)
-        ok("the poll waits the time it was told to wait (it waited \(read.elapsed) s)",
+        ok("the poll waits the time it was told to wait",
            read.elapsed >= 0.05)
+        saidWaited(read.elapsed)
     } else {
         ok("the poll of a socket that never says anything comes back at all", false)
     }
@@ -248,8 +264,9 @@ if let (fd, _) = udpSocketWaiting(0.5) {
     let negative = pollOnce(SocketTimeout.milliseconds(-1.5))
     if negative.isDone {
         let read = negative.read
-        ok("the poll of a negative wait comes back and does not wait for ever (it waited \(read.elapsed) s)",
+        ok("the poll of a negative wait comes back and does not wait for ever",
            read.number == 0 && read.elapsed < 2.0)
+        saidWaited(read.elapsed)
     } else {
         ok("the poll of a negative wait comes back at all", false)
     }

@@ -22,8 +22,6 @@ struct RunningProcess: Identifiable, Equatable {
     var ruleValueByName: String { name }
     var ruleValueByBundleId: String { bundleId ?? name }
     var ruleValueByPath: String { path.isEmpty ? name : path }
-
-    var displayPath: String { path.isEmpty ? "-" : path }
 }
 
 enum ProcessEnumerator {

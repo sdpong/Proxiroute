@@ -170,10 +170,6 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // started is gone from the log by the time the app looks.
     private var extensionTotals: [(proxy: String, up: Int64, down: Int64, connections: Int)] = []
 
-    // The version of the message protocol between the app and the extension. It has
-    // to match AppProxyProvider.protocolAPI on the extension side.
-    private let extensionProtocolAPI = ExtensionHandshake.protocolAPI
-    
     private let maxLogEntries = 500
     // trim back to this when the cap is hit, so we don't shift on every entry
     private let trimToEntries = 400

@@ -62,12 +62,6 @@ final class InterfaceWatcher {
         return list.first { InterfaceWatcher.kind(of: $0) == kind }
     }
 
-    var currentInterfaces: [NWInterface] {
-        lock.lock()
-        defer { lock.unlock() }
-        return interfaces
-    }
-
     // "wifi", "ethernet", "loopback" or "other". The names are the ones the
     // app shows and the ones it stores, so that they stay the same on every
     // machine.

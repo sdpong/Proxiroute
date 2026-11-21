@@ -128,7 +128,8 @@ run_test() {   # <test file> <extension sources...>
         # number it had is kept, so that the next run compares itself with
         # the same thing and not with a hole
         old=$(awk -v n="$test" '$1 == n { print $2 }' "$OLD_BOOK" | head -1)
-        echo "$test ${old:-0}" >> "$NEW_BOOK"
+        oldmark=$(awk -v n="$test" '$1 == n { print $3 }' "$OLD_BOOK" | head -1)
+        echo "$test ${old:-0} ${oldmark:-none}" >> "$NEW_BOOK"
         return 0
     fi
     BUILT=$((BUILT + 1))
@@ -158,7 +159,8 @@ run_test() {   # <test file> <extension sources...>
         echo "!!! the checks of $test could not be counted"
         NOT_BUILT=$((NOT_BUILT + 1))
         old=$(awk -v n="$test" '$1 == n { print $2 }' "$OLD_BOOK" | head -1)
-        echo "$test ${old:-0}" >> "$NEW_BOOK"
+        oldmark=$(awk -v n="$test" '$1 == n { print $3 }' "$OLD_BOOK" | head -1)
+        echo "$test ${old:-0} ${oldmark:-none}" >> "$NEW_BOOK"
         return 0
     fi
     # A test that checks nothing is a test that checks nothing.
@@ -174,7 +176,29 @@ run_test() {   # <test file> <extension sources...>
     fi
     said=$(grep -c "^[[:space:]]*ok[[:space:]]" "$TMP/out.txt")
     SAID=$((SAID + said))
-    echo "$test $checks" >> "$NEW_BOOK"
+    # The words the test said are kept as a mark of them.
+    #
+    # The number of the lines moves with the data: a test that says a line for
+    # every text of a table says more lines when the table grows. The number
+    # of the places where the checks are made does not move like that, and it
+    # is the number that says that a check was lost.
+    #
+    # The number of the lines does not say that the check is still the same
+    # one: a test can say the same number of lines and say something else
+    # this time. The mark of the words is what says that: it changes when a
+    # single word of a single line changes.
+    #
+    # It happened here: the check of the awaits of swift concurrency was
+    # there, and the check said that the waits had a limit of their own. The
+    # test that looks at it said the same number of lines as the round
+    # before, and it was saying something else: the await was in the test
+    # and not in the program.
+    #
+    # The way the mark is made is asked of the book, and the book writes it
+    # down: two marks of two ways are not the same kind of mark, and
+    # comparing them says that every test changed when none of them did.
+    SAID_MARK=$(book_mark "$TMP/out.txt")
+    echo "$test $checks $SAID_MARK" >> "$NEW_BOOK"
 }
 
 # a test that needs the shared sources and nothing else
@@ -284,6 +308,7 @@ echo "  the places where the checks are made: $CHECKS"
 echo "  the checks that were lost:           $LOST"
 echo "  the tests that are gone:             $MISSING"
 echo "  the tests that check nothing:        $ZERO"
+echo "  the tests that say something else:   $CHANGED"
 
 if [ -z "$ONLY" ]; then
   # the new book is written down, so that the next run has something to
@@ -304,7 +329,10 @@ echo "  the tests that were built and failed: $FAILED"
 echo "  the tests that did not build:         $NOT_BUILT"
 echo "  the places where the tests check:     $CHECKS"
 echo "  the things the tests said:            $SAID"
-if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ] && [ "$LOST" = "0" ] && [ "$MISSING" = "0" ] && [ "$ZERO" = "0" ]; then
+# A test that says something else than it used to say is a test that quietly
+# does something else: the check is there and it is not the same check any
+# more. It is said out loud, and the run does not pass.
+if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ] && [ "$LOST" = "0" ] && [ "$MISSING" = "0" ] && [ "$ZERO" = "0" ] && [ "$CHANGED" = "0" ]; then
     echo "=== every logic test of the list passed ==="
     exit 0
 fi

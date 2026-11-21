@@ -40,7 +40,14 @@ t("a place without a name stays as it is",
   L10n.formatted("%@ of %@", arguments: ["1"], language: .english) == "1 of %@")
 
 // every translation is a text of its own
-for (key, value) in L10n.translations {
+//
+// The table is walked in the order of the names. A swift dictionary does not
+// keep the order of its keys, and it is a different order in every process:
+// the test said the same things in a different order every time it ran, and
+// the mark of the words of the test changed every time. The order of the
+// lines the test says is not part of what the test says.
+for key in L10n.translations.keys.sorted() {
+    let value = L10n.translations[key] ?? ""
     t("the translation of \"\(key)\" is not empty", !value.isEmpty)
     t("the translation of \"\(key)\" is not the text itself", value != key)
 }

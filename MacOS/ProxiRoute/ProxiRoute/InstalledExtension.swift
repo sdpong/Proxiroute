@@ -181,11 +181,6 @@ enum InstalledExtension {
     // them, and then macOS says "the VPN app used by this configuration is
     // not installed" and nothing is proxied.
     //
-    // They cannot be told apart from the record that is in use by their
-    // state: the one that is in use is enabled, and the ones on their way
-    // out are not.
-    static var hasStaleRecords: Bool { known.hasStaleRecord }
-
     // The information of the app, built out of what macOS says.
     //
     // The properties of macOS are read-only, so they cannot be made up in a

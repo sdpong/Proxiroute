@@ -3,83 +3,88 @@
 # the file that was there before. A test that checks fewer things than
 # it used to has lost something, and that is worth knowing even when
 # it is still green.
+#
+# The third number of a line is the mark of the words the test said.
+# The number of the checks is the same and the words are not the same:
+# the check is there and it is not the same check any more.
 # method 2
-activitylogsink_tests.swift 10
-appid_tests.swift 36
-applog_tests.swift 1
-chain_tests.swift 26
-chainhealth_tests.swift 15
-chainstorage_tests.swift 16
-cli_tests.swift 112
-diagnostics_tests.swift 7
-dnsmap_tests.swift 39
-dnsparser_tests.swift 87
-dnspolicy_tests.swift 91
-dnsprobe_tests.swift 14
-dnsrelaystore_tests.swift 4
-dnsremote_tests.swift 49
-dnsstatus_tests.swift 24
-extensioncleanup_tests.swift 9
-extensioninstall_tests.swift 37
-extensionlog_tests.swift 100
-flowfailure_tests.swift 24
-gateway_address_tests.swift 26
-gateway_anchor_tests.swift 36
-gateway_coverage_tests.swift 29
-gateway_dataplane_tests.swift 44
-gateway_dns_flow_tests.swift 12
-gateway_dns_tests.swift 22
-gateway_dnschannel_tests.swift 25
-gateway_dnsresolver_tests.swift 25
-gateway_enableplan_tests.swift 22
-gateway_fakedns_tests.swift 32
-gateway_filterorder_tests.swift 11
-gateway_flowrows_tests.swift 22
-gateway_installer_tests.swift 63
-gateway_pffiles_tests.swift 86
-gateway_pfwatch_tests.swift 34
-gateway_putback_tests.swift 14
-gateway_routing_tests.swift 25
-gateway_ruleskeeper_tests.swift 12
-gateway_rulesplan_tests.swift 18
-gateway_sigpipe_tests.swift 12
-gateway_socketguard_tests.swift 15
-gateway_tests.swift 73
-gateway_traffic_tests.swift 31
-gatewayfilter_tests.swift 22
-handshake_tests.swift 9
-installedextension_tests.swift 39
-interfacelist_tests.swift 11
-ipv6_tests.swift 25
-l10n_tests.swift 15
-liveflow_tests.swift 30
-liveflowrows_tests.swift 20
-localaddress_tests.swift 46
-localproxy_tests.swift 60
-localproxysettings_tests.swift 29
-loginstart_tests.swift 38
-matcher_tests.swift 70
-menu_tests.swift 34
-ppx_tests.swift 57
-processlist_tests.swift 16
-profilesafety_tests.swift 11
-programshape_tests.swift 12
-proxyhandshake_tests.swift 11
-proxytargetname_tests.swift 23
-route_tests.swift 17
-rule_agreement_tests.swift 5
-ruleengine_tests.swift 46
-rulepattern_tests.swift 29
-ruleusage_tests.swift 22
-runtimemode_tests.swift 9
-signature_tests.swift 22
-sockettimeout_tests.swift 46
-socks4_tests.swift 28
-socks5dns_tests.swift 20
-socks5relay_tests.swift 58
-toolrunner_tests.swift 14
-trafficmerge_tests.swift 44
-udp_routes_tests.swift 18
-udprule_tests.swift 35
-upstreamwait_tests.swift 104
-windowdrawing_tests.swift 28
+# mark method 2
+activitylogsink_tests.swift 10 1216260423a2582a
+appid_tests.swift 36 b8f9716f48174219
+applog_tests.swift 1 23bbc8ed4415a90b
+chain_tests.swift 26 03050919b1891f35
+chainhealth_tests.swift 15 840f9815374e3328
+chainstorage_tests.swift 16 7e8da7980629e295
+cli_tests.swift 112 72a71103e82d8a12
+diagnostics_tests.swift 7 d5e786b25e42c07c
+dnsmap_tests.swift 39 323cda12901a091c
+dnsparser_tests.swift 87 e724d5ac16e67e67
+dnspolicy_tests.swift 91 077e4e2328f3b7d1
+dnsprobe_tests.swift 14 cc2a8e9ebc6177e4
+dnsrelaystore_tests.swift 4 98f23252f4751d73
+dnsremote_tests.swift 49 b3464688ac3e5a48
+dnsstatus_tests.swift 24 9f8fcde9686ee0c3
+extensioncleanup_tests.swift 9 19238c110b96c0a6
+extensioninstall_tests.swift 37 c03baf3bd9737431
+extensionlog_tests.swift 100 e868c8f4293fe775
+flowfailure_tests.swift 24 653d371cc73c4db6
+gateway_address_tests.swift 26 481e19f2e9cc9640
+gateway_anchor_tests.swift 36 8fa937bb3fd67bc2
+gateway_coverage_tests.swift 29 43a7c6c8d1ee2775
+gateway_dataplane_tests.swift 44 9ec9c2a3f1ad8176
+gateway_dns_flow_tests.swift 12 5c8b7bcae7fbf13d
+gateway_dns_tests.swift 22 c57086a097adc7f5
+gateway_dnschannel_tests.swift 25 95729ca7f610c878
+gateway_dnsresolver_tests.swift 25 dc6cd3d451e7c8e0
+gateway_enableplan_tests.swift 22 0186e292c75ceb76
+gateway_fakedns_tests.swift 32 5b0608e2c82f3baa
+gateway_filterorder_tests.swift 11 7a486a8d1950d271
+gateway_flowrows_tests.swift 22 ad6b7f4c494f602a
+gateway_installer_tests.swift 63 da0390e06ccd5b26
+gateway_pffiles_tests.swift 86 1e521d81d11bc90c
+gateway_pfwatch_tests.swift 34 502de86bc7a8555c
+gateway_putback_tests.swift 14 27236ebe409e81ad
+gateway_routing_tests.swift 25 966ec23690c04bc7
+gateway_ruleskeeper_tests.swift 12 a71332ebb7249993
+gateway_rulesplan_tests.swift 18 4d704bb8819b4aed
+gateway_sigpipe_tests.swift 12 2ba13aa601bb5109
+gateway_socketguard_tests.swift 15 6ac4cc2972e964a6
+gateway_tests.swift 73 8d2c0ccadf1e223b
+gateway_traffic_tests.swift 31 94bb4fc4b645bf44
+gatewayfilter_tests.swift 22 800038c831e8f2d7
+handshake_tests.swift 9 8d979e3056699b7c
+installedextension_tests.swift 39 a636a0a1b01a279a
+interfacelist_tests.swift 11 f2f9fcf063589d19
+ipv6_tests.swift 25 28a2ce91092d971f
+l10n_tests.swift 15 53c952dcc9863c75
+liveflow_tests.swift 30 2d6895590768b3bd
+liveflowrows_tests.swift 20 84f7b7283d36fa0a
+localaddress_tests.swift 46 83fa4e64165587ff
+localproxy_tests.swift 60 e49b1ced46249213
+localproxysettings_tests.swift 29 88bdedc9925d00d7
+loginstart_tests.swift 38 6eaec727c9076e4a
+matcher_tests.swift 70 c3c51870a8f254d0
+menu_tests.swift 34 13889dd779441ce9
+ppx_tests.swift 57 e8f1030f4238df18
+processlist_tests.swift 16 e2b3e2bad12d0c11
+profilesafety_tests.swift 11 b364eae02d2fa16d
+programshape_tests.swift 13 77c9b4014055654e
+proxyhandshake_tests.swift 11 6d07cab88dc96c46
+proxytargetname_tests.swift 23 2cd124c345508504
+route_tests.swift 17 bcb37beb0419c7d5
+rule_agreement_tests.swift 5 122ebd4f3eb35433
+ruleengine_tests.swift 46 86c0fd73b1361510
+rulepattern_tests.swift 29 7f88b2ef94c551f9
+ruleusage_tests.swift 22 4c3cfca31acd0970
+runtimemode_tests.swift 9 755d54349c227f6e
+signature_tests.swift 22 a6ba5101d6d4064e
+sockettimeout_tests.swift 46 79dacb0224e01c4a
+socks4_tests.swift 28 591b66adf2eae538
+socks5dns_tests.swift 20 034134b72251f495
+socks5relay_tests.swift 58 6b880cb6fb95e7e1
+toolrunner_tests.swift 14 11aa9de236723ddd
+trafficmerge_tests.swift 44 5dae56b5630355af
+udp_routes_tests.swift 18 6f428c9cd0a80758
+udprule_tests.swift 35 c508e2860a0bfcbc
+upstreamwait_tests.swift 104 b7ff54d6513cabdf
+windowdrawing_tests.swift 28 ef690fc4ac46d24a
