@@ -288,6 +288,17 @@ final class GatewayController: ObservableObject {
             // machine, and a person who wonders why the traffic of the clients
             // does not come has to see which address it is on.
             log("The gateway mode was turned on on \(name) at \(redirectAddress)", level: "INFO")
+            // The door of the dns of this app is opened now.
+            //
+            // The door is what the terminals of the network ask, and it was
+            // opened when the first question came in. That is too late for the
+            // first question of a terminal, and it is too late for a person who
+            // wants to ask the door whether it works: when no terminal is
+            // talking, the door is not there, and there is nothing to ask.
+            //
+            // The door is on the loopback, so nothing of the network can reach
+            // it, and it is opened for the terminals of the network alone.
+            GatewayDNSBridge.shared.open()
         } else {
             // The rules of the filter are not in place, so no traffic comes
             // in. The program stops listening as well, or it would wait for

@@ -71,15 +71,6 @@ final class GatewayDNSBridge {
     // machine come first, and they open at once.
     private static let tunnelOpenWait: TimeInterval = 1
 
-    // How long one resolver of the tunnel may take.
-    //
-    // The resolvers are asked one after the other on one association: a proxy
-    // that gets two questions at once on one socket does not answer either of
-    // them. Measured through the tunnel of this machine, a resolver answers in
-    // about 190 milliseconds, and the one that is in the country of the proxy
-    // takes about 640.
-    private static let tunnelResolverWait: TimeInterval = 1.2
-
     private let lock = NSLock()
     private var udpFD: Int32 = -1
     private var tcpFD: Int32 = -1
@@ -259,52 +250,50 @@ final class GatewayDNSBridge {
     // question as a datagram, and the name is inside that datagram: the
     // network of this machine sees the server and not the name.
     //
-    // The servers of the policy are tried one after the other, and the first
-    // one that gives a relay is the one that carries the question. The
-    // resolvers are then asked one after the other on that one association:
-    // a proxy that gets two questions at once on one socket does not answer
-    // either of them, and the answer of the question is the answer of
-    // whoever gives it first.
+    // Every resolver gets an association of its own, and they are all asked
+    // at the same time. A proxy that gets two questions at once on one socket
+    // does not answer either of them, and that was measured on this machine:
+    // the four resolvers asked at the same time on one association gave two
+    // answers out of four. With an association of its own, every resolver is
+    // asked at the same time, and the answer that comes first is the answer.
     private func askOverTunnel(_ question: Data, name: String?, budget: TimeInterval) -> Data? {
         let mark0 = Date()
-        guard let way = GatewayDNSChannel.open(budget: min(GatewayDNSBridge.tunnelOpenWait, budget)) else {
+        guard let racing = GatewayDNSChannel.openRacing(budget: min(GatewayDNSBridge.tunnelOpenWait, budget)) else {
             GatewayDoorTunnelCosts.shared.noteNoWayOut()
             GatewayDoorTunnelCosts.shared.sayStatusIfDue()
             GatewayDNSChannel.sayAlways("The dns of this app cannot go through the tunnel: "
                                         + "no server of the policy carried the question")
             return nil
         }
-        defer {
-            Darwin.close(way.association.socket)
-            Darwin.close(way.association.control)
-        }
-        let relay = GatewayUDPSession.address(host: way.association.host, port: way.association.port)
-        let id = DNSParser.id(of: question)
+        defer { racing.close() }
         let markOpen = Date()
-        GatewayDoorTunnelCosts.shared.noteWayOut(opening: markOpen.timeIntervalSince(mark0))
+        GatewayDoorTunnelCosts.shared.noteWayOut(opening: markOpen.timeIntervalSince(mark0),
+                                                 legs: racing.legs.count)
 
-        for header in way.headers {
-            let left = budget - Date().timeIntervalSince(mark0)
-            guard left > 0.05 else { break }
-            let wait = min(GatewayDNSBridge.tunnelResolverWait, left)
-            var datagram = header
+        let id = DNSParser.id(of: question)
+        // Every resolver is asked now, and every one of them on an association
+        // of its own.
+        for leg in racing.legs {
+            var datagram = leg.header
             datagram.append(question)
-            guard GatewayDNSBridge.send(datagram, to: relay, on: way.association.socket) else { continue }
-            let mark1 = Date()
-            guard let answer = GatewayDNSBridge.waitForAnswer(on: way.association.socket,
-                                                               id: id, timeout: wait) else {
-                continue
-            }
-            GatewayDoorTunnelCosts.shared.noteAnswered(seconds: Date().timeIntervalSince(mark1))
-            GatewayDoorTunnelCosts.shared.sayStatusIfDue()
-            GatewayDNSChannel.say("The name \(name ?? "of the question") is answered through the tunnel")
-            if let key = DNSCache.key(for: question) { DNSCache.remember(answer, for: key) }
-            return answer
+            let relay = GatewayUDPSession.address(host: leg.association.host, port: leg.association.port)
+            GatewayDNSBridge.send(datagram, to: relay, on: leg.association.socket)
         }
-        GatewayDoorTunnelCosts.shared.noteNoAnswer()
+
+        let left = budget - Date().timeIntervalSince(mark0)
+        let mark1 = Date()
+        guard let answer = GatewayDNSBridge.waitForAnswer(legs: racing.legs, id: id,
+                                                           timeout: max(left, 0.05)) else {
+            GatewayDoorTunnelCosts.shared.noteNoAnswer()
+            GatewayDoorTunnelCosts.shared.sayStatusIfDue()
+            GatewayDNSChannel.sayAlways("The dns of this app went through the tunnel and nobody answered")
+            return nil
+        }
+        GatewayDoorTunnelCosts.shared.noteAnswered(seconds: Date().timeIntervalSince(mark1))
         GatewayDoorTunnelCosts.shared.sayStatusIfDue()
-        GatewayDNSChannel.sayAlways("The dns of this app went through the tunnel and nobody answered")
-        return nil
+        GatewayDNSChannel.sayAlways("The name \(name ?? "of the question") is answered through the tunnel")
+        if let key = DNSCache.key(for: question) { DNSCache.remember(answer, for: key) }
+        return answer
     }
 
     // One datagram goes out to the relay of the proxy.
@@ -322,33 +311,46 @@ final class GatewayDNSBridge {
         }
     }
 
-    // The answer comes back on the association.
+    // The answer comes back on one of the ways out.
     //
     // The answer of a proxy carries the address it came from in front of it,
     // and the part that is behind is the answer of the resolver. An answer
     // that belongs to another question is thrown away: the number in front of
     // the question says which answer is ours.
-    private static func waitForAnswer(on fd: Int32, id: UInt16?, timeout: TimeInterval) -> Data? {
+    //
+    // The ways out are waited for together, and the first one that says
+    // something is the answer. A way out that is broken is left alone: it is
+    // not watched any more, and the others carry on.
+    private static func waitForAnswer(legs: [GatewayDNSChannel.Racing.Leg],
+                                      id: UInt16?, timeout: TimeInterval) -> Data? {
         let deadline = Date().addingTimeInterval(timeout)
         var buffer = [UInt8](repeating: 0, count: 65535)
+        var watching = legs.map { pollfd(fd: $0.association.socket, events: Int16(POLLIN), revents: 0) }
         while true {
             let left = deadline.timeIntervalSinceNow
             guard left > 0 else { return nil }
-            var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let milliseconds = Int32(min(max(left * 1000, 1), 60_000))
-            guard poll(&entry, 1, milliseconds) > 0 else { return nil }
-            var from = sockaddr_storage()
-            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
+            guard poll(&watching, nfds_t(watching.count), milliseconds) > 0 else { return nil }
+            for index in watching.indices {
+                guard watching[index].fd >= 0 else { continue }
+                guard watching[index].revents & Int16(POLLIN) != 0 else { continue }
+                var from = sockaddr_storage()
+                var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                        Darwin.recvfrom(watching[index].fd, &buffer, buffer.count, 0, generic, &length)
+                    }
                 }
+                guard count > 0 else {
+                    // this way out is broken: it is not watched any more
+                    watching[index].fd = -1
+                    continue
+                }
+                let datagram = Data(buffer[0..<count])
+                guard let bare = LocalProxyDialer.stripUDPHeader(datagram) else { continue }
+                if let id, let got = DNSParser.id(of: bare), got != id { continue }
+                return bare
             }
-            guard count > 0 else { continue }
-            let datagram = Data(buffer[0..<count])
-            guard let bare = LocalProxyDialer.stripUDPHeader(datagram) else { continue }
-            if let id, let got = DNSParser.id(of: bare), got != id { continue }
-            return bare
         }
     }
 
@@ -590,13 +592,18 @@ final class GatewayDoorTunnelCosts {
     private var trips: [Double] = []
     // the opening of the way out of the tunnel
     private var openings: [Double] = []
+    // how many ways out the last question had
+    private var legs = 0
+    // the count of the last line that was said
+    private var lastSaid = 0
 
     private init() {}
 
     // The way out was opened and the question went out through it.
-    func noteWayOut(opening: TimeInterval) {
+    func noteWayOut(opening: TimeInterval, legs: Int) {
         lock.lock()
         questions += 1
+        self.legs = legs
         openings.append(opening * 1000)
         if openings.count > limit { openings.removeFirst() }
         lock.unlock()
@@ -628,25 +635,41 @@ final class GatewayDoorTunnelCosts {
 
     // The line is said when the questions that went through the tunnel reach a
     // multiple of ten, and the first time it is used.
+    //
+    // The questions come in at the same time, and the counter goes past the
+    // multiples without standing on them: the count is nine, three questions
+    // come in, and the count is twelve. A line that is said only when the
+    // count is exactly ten is never said at all, and that is what happened
+    // with the lines of ten and of twenty and of thirty.
+    //
+    // So the line is said when the count **crosses** a multiple: the last
+    // count that was said is remembered, and the line is said when the count
+    // is in a part of the way that the last one was not in.
     func sayStatusIfDue() {
         lock.lock()
         let count = questions
-        guard count > 0, count == 1 || count % GatewayDoorTunnelCosts.sayEvery == 0 else {
+        let last = lastSaid
+        let band = count / GatewayDoorTunnelCosts.sayEvery
+        let lastBand = last / GatewayDoorTunnelCosts.sayEvery
+        guard count > 0, count == 1 || band > lastBand else {
             lock.unlock()
             return
         }
+        lastSaid = count
         let line = GatewayDoorTunnelCosts.summary(questions: count, noWayOut: noWayOut,
                                                    answered: answered, noAnswer: noAnswer,
-                                                   trips: trips, openings: openings)
+                                                   trips: trips, openings: openings, legs: legs)
         lock.unlock()
         AppLog.write(line)
     }
 
     private static func summary(questions: Int, noWayOut: Int, answered: Int,
-                                 noAnswer: Int, trips: [Double], openings: [Double]) -> String {
+                                 noAnswer: Int, trips: [Double], openings: [Double],
+                                 legs: Int) -> String {
         return "DNS door tunnel: \(questions) question(s) went through the tunnel, "
             + "\(answered) were answered, their round trip " + describe(trips)
             + ", the opening of the way out " + describe(openings)
+            + ", \(legs) way(s) out for the last question"
             + ", \(noAnswer) question(s) got no answer"
             + ", \(noWayOut) question(s) found no server"
     }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // The dns of this app, for the terminals of the network.
 //
@@ -238,6 +239,8 @@ enum GatewayDNSChannel {
     struct Way {
         let association: LocalProxyDialer.UDPAssociation
         let headers: [Data]
+        // the server that gave the relay
+        let server: ProxyEndpoint
     }
 
     /// Opens the way out of the channel.
@@ -251,7 +254,12 @@ enum GatewayDNSChannel {
     /// come. The door of the app gives it less: the door has a road of its own
     /// behind it, and the client waits for the answer of the door and not for
     /// the door.
-    static func open(budget: TimeInterval = GatewayDNSChannel.openBudget) -> Way? {
+    ///
+    /// The door asks its own questions and keeps its own count of them, so it
+    /// asks for the quiet way: the lines of the channel are few, and the door
+    /// would eat all of them with the questions it asks.
+    static func open(budget: TimeInterval = GatewayDNSChannel.openBudget,
+                     quiet: Bool = false) -> Way? {
         lock.lock()
         let policy = GatewayDNSChannel.policy
         let relays = GatewayDNSChannel.relays
@@ -262,7 +270,9 @@ enum GatewayDNSChannel {
             GatewayDNSChannel.sayAlways("The dns of this app cannot answer: the policy names no resolver")
             return nil
         }
-        GatewayDNSChannel.say("The dns of this app opens its way out through \(relays.count) server(s)")
+        if !quiet {
+            GatewayDNSChannel.say("The dns of this app opens its way out through \(relays.count) server(s)")
+        }
 
         // the way out is given a budget: a terminal does not wait for a minute
         let deadline = Date().addingTimeInterval(budget)
@@ -280,10 +290,77 @@ enum GatewayDNSChannel {
             }
             let headers = resolvers.map { LocalProxyDialer.udpHeader(host: $0.host, port: $0.port) }
             GatewayDNSChannel.noteWayOut(endpoint.label)
-            GatewayDNSChannel.say("The dns of this app answers through \(endpoint.label): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
-            return Way(association: association, headers: headers)
+            if !quiet {
+                GatewayDNSChannel.say("The dns of this app answers through \(endpoint.label): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
+            }
+            return Way(association: association, headers: headers, server: endpoint)
         }
         return nil
+    }
+
+    // The ways out of the channel, one for every resolver.
+    //
+    // Every resolver gets an association of its own, and they all go through
+    // the same server. A proxy that gets two questions at once on one socket
+    // does not answer either of them: that was measured on this machine, and
+    // the four resolvers asked at the same time on one association gave two
+    // answers out of four.
+    //
+    // With an association of its own, every resolver can be asked at the same
+    // time, and the answer that comes first is the answer. The extension does
+    // it this way, and the four of them answer in about a hundred and eighty
+    // milliseconds where one after the other takes about four hundred and
+    // fifty.
+    //
+    // The associations are opened one after the other: a handshake on this
+    // machine takes about a millisecond, and four of them are four
+    // milliseconds, which is little next to the answer they wait for.
+    struct Racing {
+        // one way out: the association and the resolver that is asked on it
+        struct Leg {
+            let association: LocalProxyDialer.UDPAssociation
+            let header: Data
+        }
+        let server: ProxyEndpoint
+        let legs: [Leg]
+
+        // The ways out are closed again.
+        //
+        // The connection that holds the association open goes with them: a
+        // proxy that sees it closed takes the association away.
+        func close() {
+            for leg in legs {
+                Darwin.close(leg.association.socket)
+                Darwin.close(leg.association.control)
+            }
+        }
+    }
+
+    /// Opens the ways out of the channel, one for every resolver.
+    ///
+    /// Nothing when there is no server that can carry the question, or when no
+    /// server answers the greeting. The legs that could be opened are the ones
+    /// that are returned: a server that gives one relay gives another one.
+    static func openRacing(budget: TimeInterval) -> Racing? {
+        let mark0 = Date()
+        guard let way = GatewayDNSChannel.open(budget: budget, quiet: true) else { return nil }
+        var legs: [Racing.Leg] = []
+        for (index, header) in way.headers.enumerated() {
+            if index == 0 {
+                legs.append(Racing.Leg(association: way.association, header: header))
+                continue
+            }
+            // the rest of the ways out are opened with what is left of the
+            // budget: a question that is already too old is not waited for
+            let left = budget - Date().timeIntervalSince(mark0)
+            guard left > 0.05 else { break }
+            guard let association = LocalProxyDialer.udpAssociate(endpoint: way.server,
+                                                                    timeout: min(0.5, left)) else {
+                break
+            }
+            legs.append(Racing.Leg(association: association, header: header))
+        }
+        return Racing(server: way.server, legs: legs)
     }
 
     // The order the servers are asked in.
