@@ -71,7 +71,7 @@ rulepattern_tests.swift 45
 ruleusage_tests.swift 46
 runtimemode_tests.swift 13
 signature_tests.swift 18
-sockettimeout_tests.swift 41
+sockettimeout_tests.swift 42
 socks4_tests.swift 24
 socks5dns_tests.swift 15
 socks5relay_tests.swift 53

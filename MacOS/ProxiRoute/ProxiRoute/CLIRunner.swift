@@ -114,6 +114,8 @@ enum CLI {
             let r = CLIRunner(profile: nil, verbose: 0, diagnoseOnly: true)
             runner = r
             r.start()
+            // It waits for ever on purpose: the run loop of the command line
+            // has to keep going until the work is done.
             RunLoop.main.run()
             exit(0)
         }
@@ -130,6 +132,8 @@ enum CLI {
         let r = CLIRunner(profile: profile, verbose: options.verbose)
         runner = r
         r.start()
+        // It waits for ever on purpose: the run loop of the command line has
+        // to keep going until the work is done.
         RunLoop.main.run()
         exit(0)
     }
@@ -182,6 +186,8 @@ enum CLI {
             }
             exit(0)
         }
+        // It waits for ever on purpose: the run loop of the command line has
+        // to keep going until the work is done.
         RunLoop.main.run()
         exit(0)
     }

@@ -606,19 +606,52 @@ ok("no place of the program makes a time of milliseconds by itself\(oldWays.isEm
 // method of the program, and it waits for nothing.
 let forEverMarker = "for ever on purpose"
 var otherWaits: [String] = []
+// How many waits of the shape "given a number" were seen.
+var allNumberWaits = 0
+
+// Whether the note that says that a wait is for ever is above the place.
+//
+// The note has to be close: it is looked for in the two hundred characters
+// above the wait. A note that is far away is a note about something else.
+func hasForEverMarker(before position: Int, in text: String) -> Bool {
+    let before = (text as NSString).substring(with: NSRange(location: max(0, position - 200),
+                                                              length: min(200, position)))
+    return before.contains(forEverMarker)
+}
 
 // Whether a place in the text is a call and not a definition.
+//
+// A definition of a method has the word "func" in front of the name, and a
+// call does not.
+//
+// The rule used to be "a letter in front of it means it is the name of
+// something", and that rule was wrong. `try await Task.sleep(nanoseconds: …)`
+// has the letter "t" in front of it, the last letter of the word "await", and
+// it is a call: the two waits of the tasks of swift were not looked at at
+// all because of it, and that was found in the round 65 by a check that
+// broke one of them on purpose.
 func isCall(_ text: String, at location: Int) -> Bool {
     let characters = Array(text)
     var index = location - 1
+    // the spaces in front of it
     while index >= 0 {
         let character = characters[index]
         if character == " " || character == "\t" || character == "\n" { index -= 1; continue }
-        // a letter or a number in front of it: it is the name of something
-        if character.isLetter || character.isNumber || character == "_" { return false }
-        return true
+        break
     }
-    return true
+    // the word in front of the place
+    var word = ""
+    while index >= 0 {
+        let character = characters[index]
+        if character.isLetter || character.isNumber || character == "_" {
+            word = String(character) + word
+            index -= 1
+            continue
+        }
+        break
+    }
+    // a definition says "func" in front of the name
+    return word != "func"
 }
 
 // Whether the line a place is in is a comment.
@@ -658,23 +691,28 @@ func numberOfWait(_ argument: String) -> String {
 }
 
 // usleep(2000), sleep(2), Thread.sleep(forTimeInterval: 0.5),
-// Task.sleep(nanoseconds: 1000000000)
+// Task.sleep(nanoseconds: 1000000000), Task.sleep(for: .seconds(0.5))
 let numberWaits = [
     try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])usleep\\s*\\(\\s*([^),]+)"),
     try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])sleep\\s*\\(\\s*([^),]+)"),
     try! NSRegularExpression(pattern: "Thread\\.sleep\\s*\\(\\s*([^),]+)"),
-    try! NSRegularExpression(pattern: "Task\\.sleep\\s*\\(\\s*([^),]+)"),
+    // Task.sleep(nanoseconds: 1000000000)
+    try! NSRegularExpression(pattern: "Task\\.sleep\\s*\\(\\s*(?!for:)([^),]+)"),
+    // Task.sleep(for: .seconds(0.5))
+    try! NSRegularExpression(pattern: "Task\\.sleep\\s*\\(\\s*for:\\s*\\.\\w+\\s*\\(\\s*([0-9_]+)\\s*\\)"),
 ]
 // nanosleep(&tv, 0) and pthread_cond_timedwait(cond, mutex, &tv)
 let timespecWaits = [
     try! NSRegularExpression(pattern: "nanosleep\\s*\\(\\s*&([A-Za-z_][A-Za-z0-9_]*)"),
     try! NSRegularExpression(pattern: "pthread_cond_timedwait\\s*\\([^,]+,[^,]+,\\s*&([A-Za-z_][A-Za-z0-9_]*)"),
 ]
-// pthread_cond_wait(cond, mutex), sem_wait(sem), a semaphore without a limit
+// pthread_cond_wait(cond, mutex), sem_wait(sem), a semaphore without a limit,
+// and the run loop of the command line
 let forEverWaits = [
     try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])(pthread_cond_wait|sem_wait)\\s*\\("),
     try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*\\)"),
     try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*timeout:\\s*\\.distantFuture"),
+    try! NSRegularExpression(pattern: "RunLoop\\.main\\.run\\s*\\(\\s*\\)"),
 ]
 
 for file in sources {
@@ -686,6 +724,7 @@ for file in sources {
         for match in pattern.matches(in: text, range: range) {
             guard isCall(text, at: match.range.location) else { continue }
             guard !isCommentLine(text, at: match.range.location) else { continue }
+            allNumberWaits += 1
             let call = (text as NSString).substring(with: match.range(at: 0))
                 .trimmingCharacters(in: .whitespaces)
             let argument = numberOfWait((text as NSString).substring(with: match.range(at: 1)))
@@ -754,14 +793,226 @@ for file in sources {
             guard !isCommentLine(text, at: match.range.location) else { continue }
             let call = (text as NSString).substring(with: match.range(at: 0))
                 .trimmingCharacters(in: .whitespaces)
-            let before = (text as NSString).substring(with: NSRange(location: max(0, match.range.location - 200),
-                                                                     length: min(200, match.range.location)))
-            if before.contains(forEverMarker) { continue }
+            if hasForEverMarker(before: match.range.location, in: text) { continue }
             otherWaits.append("\(file.lastPathComponent): \(call) waits for ever and it does not say that it does so on purpose")
         }
     }
 }
 ok("no place of the program waits in a way that was not thought of\(otherWaits.isEmpty ? "" : ": " + otherWaits.joined(separator: " | "))", otherWaits.isEmpty)
+print("  the waits of swift that are given a number: \(allNumberWaits)")
+
+// The waits of swift that are given a moment in time.
+//
+// A wait of swift comes in shapes, and they do not have the same zero:
+//
+//   - a wait that is given a number: Thread.sleep(forTimeInterval: 0.2),
+//     Task.sleep(nanoseconds: ...) and a semaphore that is waited for with a
+//     limit. The number has to be more than zero: a wait of nothing is a
+//     spin, and a number that is made out of a variable can be rounded down
+//     to nothing. That shape is already looked at above.
+//   - a wait that is given a moment: .now() + something. A wait of .now()
+//     does not wait at all, and people write that on purpose, so it is let
+//     through and counted. A wait of .now() + zero does not wait either,
+//     but it says that it meant to wait, and that is worth a look.
+//   - a wait that is given nothing: .distantFuture. Those wait for ever,
+//     and they have to say so.
+//
+// A number that is worked out at the time of the wait cannot be read: a
+// timeout that is taken from the clock is a timeout that is left when the
+// clock says so. Those are let through and counted, so that the ones that
+// are left out are known and not forgotten.
+
+// The text of an argument, from the place after the colon to the place
+// where the bracket that was opened before it is closed.
+func argument(of text: String, after position: Int) -> String {
+    var depth = 0
+    var result = ""
+    var index = position
+    while index < text.count {
+        let character = text[text.index(text.startIndex, offsetBy: index)]
+        if character == "(" || character == "[" { depth += 1 }
+        if character == ")" || character == "]" {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if character == "," && depth == 0 { break }
+        result.append(character)
+        index += 1
+    }
+    return result.trimmingCharacters(in: .whitespaces)
+}
+
+// The numbers that a name is given in a file.
+//
+// nil is the answer when the name has no number that can be read: the number
+// is worked out at the time, or it is the name of something else.
+func readableNumbers(of name: String, in text: String) -> [Double]? {
+    var found: [Double] = []
+    var unknown = false
+    for line in text.split(separator: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        // for delay in [0.3, 1.0, 2.0, 4.0]
+        if trimmed.hasPrefix("for \(name) in [") {
+            let inside = trimmed.dropFirst("for \(name) in [".count)
+            for piece in inside.prefix(while: { $0 != "]" }).split(separator: ",") {
+                let value = piece.trimmingCharacters(in: .whitespaces)
+                if let number = Double(value.replacingOccurrences(of: "_", with: "")) {
+                    found.append(number)
+                } else {
+                    unknown = true
+                }
+            }
+            continue
+        }
+        guard let equals = trimmed.range(of: "=") else { continue }
+        // a comparison is not an assignment
+        if equals.lowerBound > trimmed.startIndex {
+            let before = trimmed[trimmed.startIndex..<equals.lowerBound]
+            if let last = before.last, last == "=" || last == "!" || last == "<" || last == ">" {
+                continue
+            }
+        }
+        let left = String(trimmed[trimmed.startIndex..<equals.lowerBound])
+        let words = left.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" })
+        guard words.contains(Substring(name)) else { continue }
+        var value = String(trimmed[equals.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("max(") {
+            // max(a, b) is at least a
+            let inside = value.dropFirst(4)
+            var depth = 1
+            var first = ""
+            for character in inside {
+                if character == "(" { depth += 1 }
+                if character == ")" { depth -= 1; if depth == 0 { break } }
+                if depth == 1 && character == "," { break }
+                first.append(character)
+            }
+            let number = first.trimmingCharacters(in: .whitespaces)
+            if let value = Double(number.replacingOccurrences(of: "_", with: "")) {
+                found.append(value)
+            } else {
+                unknown = true
+            }
+            continue
+        }
+        // the value ends at the first bracket that closes it
+        if let cut = value.firstIndex(where: { $0 == ")" || $0 == "{" || $0 == "," }) {
+            value = String(value[value.startIndex..<cut]).trimmingCharacters(in: .whitespaces)
+        }
+        if let number = Double(value.replacingOccurrences(of: "_", with: "")) {
+            found.append(number)
+        } else {
+            unknown = true
+        }
+    }
+    if found.isEmpty { return nil }
+    if unknown { return nil }
+    return found
+}
+
+// The parts of a moment: .now() + a + b - c
+func parts(of expression: String) -> [(text: String, isAdded: Bool)] {
+    var result: [(String, Bool)] = []
+    var current = ""
+    var isAdded = true
+    for character in expression {
+        if character == "+" || character == "-" {
+            result.append((current, isAdded))
+            current = ""
+            isAdded = (character == "+")
+            continue
+        }
+        current.append(character)
+    }
+    result.append((current, isAdded))
+    return result
+}
+
+// The lowest and the highest number a moment can be.
+//
+// nil is the answer when the number cannot be read: it is worked out at the
+// time of the wait.
+func bounds(of expression: String, in text: String) -> (low: Double, high: Double)? {
+    var low = 0.0
+    var high = 0.0
+    for part in parts(of: expression) {
+        let piece = part.text.trimmingCharacters(in: .whitespaces)
+        if piece.isEmpty { continue }
+        // the present itself
+        if piece == ".now()" { continue }
+        // a number that is written down
+        if let number = Double(piece.replacingOccurrences(of: "_", with: "")) {
+            if part.isAdded { low += number; high += number }
+            else { low -= number; high -= number }
+            continue
+        }
+        // a name whose numbers can be read
+        let name = piece.split(separator: ".").last.map(String.init) ?? piece
+        guard let numbers = readableNumbers(of: name, in: text), !numbers.isEmpty else { return nil }
+        let smallest = numbers.min() ?? 0
+        let largest = numbers.max() ?? 0
+        if part.isAdded { low += smallest; high += largest }
+        else { low -= largest; high -= smallest }
+    }
+    return (low, high)
+}
+
+// The waits that are given a moment, and the name of each shape.
+let momentWaits: [(pattern: NSRegularExpression, label: String)] = [
+    // asyncAfter(deadline: .now() + 0.5)
+    (try! NSRegularExpression(pattern: "asyncAfter\\s*\\(\\s*deadline\\s*:"), "asyncAfter"),
+    // group.wait(timeout: .now() + 1.0)
+    (try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*timeout\\s*:"), ".wait(timeout:)"),
+    // UpstreamReadiness.wait(for: endpoints, timeout: upstreamWaitTimeout)
+    (try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*for:[^,)]*,\\s*timeout\\s*:"), ".wait(for:timeout:)"),
+]
+
+var badMoments: [String] = []
+var immediateMoments: [String] = []
+var unknownMoments: [String] = []
+var allMoments = 0
+for file in sources {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    let range = NSRange(location: 0, length: (text as NSString).length)
+    for shape in momentWaits {
+        for match in shape.pattern.matches(in: text, range: range) {
+            guard !isCommentLine(text, at: match.range.location) else { continue }
+            // a definition is not a call
+            if shape.label == "asyncAfter" {
+                guard isCall(text, at: match.range.location) else { continue }
+            }
+            allMoments += 1
+            let value = argument(of: text, after: match.range.upperBound)
+            let place = "\(file.lastPathComponent): \(shape.label)"
+            // a wait for ever
+            if value.contains(".distantFuture") {
+                if !hasForEverMarker(before: match.range.location, in: text) {
+                    badMoments.append("\(place) waits for ever and it does not say that it does so on purpose")
+                }
+                continue
+            }
+            // a wait that does not wait at all
+            if value == ".now()" {
+                immediateMoments.append("\(place) does not wait at all")
+                continue
+            }
+            // a number that cannot be read
+            guard let limits = bounds(of: value, in: text) else {
+                unknownMoments.append("\(place) waits \(value)")
+                continue
+            }
+            if limits.high <= 0 {
+                badMoments.append("\(place) waits \(value) and that is nothing at all")
+            } else if limits.low <= 0 {
+                badMoments.append("\(place) waits \(value) and that can be nothing at all")
+            }
+        }
+    }
+}
+ok("no wait of swift waits for nothing\(badMoments.isEmpty ? "" : ": " + badMoments.joined(separator: " | "))", badMoments.isEmpty)
+print("  the waits of swift that are given a moment: \(allMoments)")
+print("  the waits of swift that do not wait at all: \(immediateMoments.count)")
+print("  the waits of swift whose number is worked out at the time: \(unknownMoments.count)")
 
 // And the rule is in one place.
 ok("the rule of the time of a wait is in one place",
