@@ -353,7 +353,7 @@ final class GatewayDNSBridge {
         while true {
             let left = deadline.timeIntervalSinceNow
             guard left > 0 else { return nil }
-            let milliseconds = Int32(min(max(left * 1000, 1), 60_000))
+            let milliseconds = min(SocketTimeout.milliseconds(left), 60_000)
             guard poll(&watching, nfds_t(watching.count), milliseconds) > 0 else { return nil }
             for index in watching.indices {
                 guard watching[index].fd >= 0 else { continue }

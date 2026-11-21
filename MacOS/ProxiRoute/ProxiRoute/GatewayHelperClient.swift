@@ -73,7 +73,7 @@ enum GatewayHelperClient {
 
         // the wait is bounded on both sides: a helper that never answers
         // must not leave the window waiting
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        var tv = SocketTimeout.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 

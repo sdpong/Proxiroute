@@ -71,7 +71,7 @@ enum DNSProxyProbe {
         }
         guard connected == 0 else { return nil }
 
-        var waiting = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        var waiting = SocketTimeout.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &waiting, socklen_t(MemoryLayout<timeval>.size))
 
         let sent = query.withUnsafeBytes { send(fd, $0.baseAddress, query.count, 0) }

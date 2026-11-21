@@ -30,7 +30,7 @@ enum ProxySocket {
         while let addr = candidate {
             let fd = socket(addr.pointee.ai_family, addr.pointee.ai_socktype, addr.pointee.ai_protocol)
             if fd >= 0 {
-                var tv = timeval(tv_sec: timeout, tv_usec: 0)
+                var tv = SocketTimeout.timeValue(TimeInterval(timeout))
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 if connect(fd, addr.pointee.ai_addr, addr.pointee.ai_addrlen) == 0 {

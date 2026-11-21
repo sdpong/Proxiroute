@@ -372,7 +372,7 @@ final class GatewayUDPSession {
             if let deadline = channelDeadline {
                 let left = deadline.timeIntervalSinceNow
                 if left < Double(timeout) / 1000 {
-                    timeout = Int32(max(left, 0.01) * 1000)
+                    timeout = SocketTimeout.milliseconds(max(left, 0.01))
                 }
             }
             let ready = poll(&fds, nfds_t(fds.count), timeout)

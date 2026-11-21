@@ -1,0 +1,394 @@
+// The time a socket waits.
+//
+// The kernel reads a timeout of zero as "wait for ever". A time that is less
+// than a second must therefore not be rounded down to nothing: the read
+// waits for ever, and the one who asked for a second waits for ever with it.
+//
+// It was paid for twice on this machine: once in the extension, where a
+// question that waited for a read never came back and the pool of the threads
+// ran out, and once in the app, where the way out of the dns of the app was
+// given a second and a bit and the socket waited for ever instead.
+//
+// These are the tests of that rule:
+//   - the time of a wait is the time that was asked for
+//   - a socket that was told to wait half a second really gives up
+//   - and no place of the program builds a time of a wait on its own
+
+import Foundation
+import Darwin
+
+var fails = 0
+func t(_ name: String, _ got: Bool, _ expected: Bool) {
+    if got != expected { fails += 1; print("FAIL", name) }
+}
+func ok(_ name: String, _ condition: Bool) {
+    if !condition { fails += 1; print("FAIL", name) }
+}
+
+setvbuf(stdout, nil, _IONBF, 0)
+
+print("socket timeout tests:")
+
+// ---------------------------------------------------------------- the rule
+
+// A wait of eight tenths of a second is eight tenths of a second.
+let half = SocketTimeout.timeValue(0.5)
+t("a wait of half a second keeps its fraction", half.tv_sec == 0 && half.tv_usec == 500_000, true)
+
+// A wait of nothing is still a wait, and the smallest one that is.
+let none = SocketTimeout.timeValue(0)
+ok("a wait of nothing is a wait and not a wait for ever",
+   none.tv_sec == 0 && none.tv_usec == 1000)
+ok("a wait of nothing is not a wait for ever", !SocketTimeout.isForEver(none))
+
+// A wait that is more than a second keeps both of its parts.
+let twoAndHalf = SocketTimeout.timeValue(2.5)
+t("a wait of two and a half seconds keeps its parts",
+  twoAndHalf.tv_sec == 2 && twoAndHalf.tv_usec == 500_000, true)
+
+// A wait of whole seconds is whole seconds.
+let thirty = SocketTimeout.timeValue(30)
+t("a wait of thirty seconds is thirty seconds",
+  thirty.tv_sec == 30 && thirty.tv_usec == 0, true)
+
+// A wait of a thousandth of a second is not rounded down to nothing.
+let thousandth = SocketTimeout.timeValue(0.001)
+ok("a wait of a thousandth of a second is a wait",
+   thousandth.tv_sec == 0 && thousandth.tv_usec == 1000)
+
+// A wait that is negative is a wait of nothing, and not a wait for ever.
+let negative = SocketTimeout.timeValue(-5)
+ok("a negative wait is the smallest wait there is",
+   negative.tv_sec == 0 && negative.tv_usec == 1000)
+ok("a negative wait is not a wait for ever", !SocketTimeout.isForEver(negative))
+
+// Not one of the times is a wait for ever.
+for value in [half, none, twoAndHalf, thirty, thousandth, negative] {
+    ok("no time of a wait is a wait for ever", !SocketTimeout.isForEver(value))
+}
+
+// ---------------------------------------------------------------- the polls
+
+// A poll counts in milliseconds, and it reads a timeout of zero as a wait for
+// ever as well. So the same trap is there, in a different unit.
+t("a wait of half a second is five hundred milliseconds",
+  SocketTimeout.milliseconds(0.5) == 500, true)
+t("a wait of two and a half seconds keeps its milliseconds",
+  SocketTimeout.milliseconds(2.5) == 2500, true)
+t("a wait of fifteen seconds is fifteen thousand milliseconds",
+  SocketTimeout.milliseconds(15) == 15000, true)
+t("a wait of nothing is a millisecond and not a wait for ever",
+  SocketTimeout.milliseconds(0) == 1, true)
+t("a wait of less than a millisecond is a millisecond",
+  SocketTimeout.milliseconds(0.0005) == 1, true)
+t("a negative wait is a millisecond",
+  SocketTimeout.milliseconds(-5) == 1, true)
+ok("no wait of a poll is a wait for ever",
+   [0.5, 2.5, 15, 0, 0.0005, -5].allSatisfy { SocketTimeout.milliseconds($0) > 0 })
+
+// ---------------------------------------------------------------- the socket
+
+// A socket that was told to wait half a second says so when it is asked.
+func timeoutOf(_ fd: Int32, option: Int32) -> timeval {
+    var value = timeval()
+    var length = socklen_t(MemoryLayout<timeval>.size)
+    _ = getsockopt(fd, SOL_SOCKET, option, &value, &length)
+    return value
+}
+
+// A socket that waits for a datagram that never comes.
+func udpSocketWaiting(_ seconds: TimeInterval) -> (fd: Int32, value: timeval)? {
+    let fd = socket(AF_INET, SOCK_DGRAM, 0)
+    guard fd >= 0 else { return nil }
+    var local = sockaddr_in()
+    local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    local.sin_family = sa_family_t(AF_INET)
+    local.sin_port = 0
+    local.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bound = withUnsafePointer(to: &local) { pointer -> Bool in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+            bind(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+        }
+    }
+    guard bound else { Darwin.close(fd); return nil }
+
+    var value = SocketTimeout.timeValue(seconds)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &value, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &value, socklen_t(MemoryLayout<timeval>.size))
+    return (fd, value)
+}
+
+if let (fd, _) = udpSocketWaiting(0.5) {
+    let read = timeoutOf(fd, option: SO_RCVTIMEO)
+    ok("the socket was told to wait half a second, and not for ever",
+       read.tv_sec == 0 && read.tv_usec == 500_000)
+    Darwin.close(fd)
+} else {
+    ok("the socket could be made", false)
+}
+
+// And the socket really gives up: the read of a datagram that never comes
+// comes back, and it comes back in about half a second.
+//
+// The read is on a thread of its own, because a socket that waits for ever
+// would take the whole test with it. The wait of the test is the limit: a
+// read that is still going after three seconds is a read that waits for ever.
+final class ReadResult {
+    private let lock = NSLock()
+    private var done = false
+    private var number: Int = 0
+    private var failure: Int32 = 0
+    private var elapsed: TimeInterval = 0
+
+    func finish(number: Int, failure: Int32, elapsed: TimeInterval) {
+        lock.lock()
+        self.number = number
+        self.failure = failure
+        self.elapsed = elapsed
+        done = true
+        lock.unlock()
+    }
+
+    var isDone: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return done
+    }
+
+    var read: (number: Int, failure: Int32, elapsed: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (number, failure, elapsed)
+    }
+}
+
+if let (fd, _) = udpSocketWaiting(0.5) {
+    let result = ReadResult()
+    let worker = Thread {
+        var byte: UInt8 = 0
+        let start = Date()
+        let n = Darwin.read(fd, &byte, 1)
+        let failure = Int32(errno)
+        result.finish(number: n, failure: failure, elapsed: Date().timeIntervalSince(start))
+    }
+    worker.start()
+
+    let limit = Date().addingTimeInterval(3)
+    while !result.isDone && Date() < limit {
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    if result.isDone {
+        let read = result.read
+        ok("the read of a datagram that never comes gives up",
+           read.number < 0 && (read.failure == EAGAIN || read.failure == EWOULDBLOCK))
+        ok("the read gives up in about half a second and not for ever (it waited \(read.elapsed) s)",
+           read.elapsed < 2.0)
+    } else {
+        ok("the read of a datagram that never comes comes back at all", false)
+    }
+    Darwin.close(fd)
+} else {
+    ok("the socket could be made", false)
+}
+
+// And a poll waits the time it was told to wait.
+//
+// A wait that is thrown away comes back at once, and a wait that is negative
+// never comes back at all: a poll of minus one millisecond was still waiting
+// after five seconds on this machine. Both are checked here.
+if let (fd, _) = udpSocketWaiting(0.5) {
+    func pollOnce(_ timeout: Int32) -> ReadResult {
+        let result = ReadResult()
+        let worker = Thread {
+            var list = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let start = Date()
+            let ready = poll(&list, 1, timeout)
+            let failure = Int32(errno)
+            result.finish(number: Int(ready), failure: failure, elapsed: Date().timeIntervalSince(start))
+        }
+        worker.start()
+        let limit = Date().addingTimeInterval(3)
+        while !result.isDone && Date() < limit {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return result
+    }
+
+    let waited = pollOnce(SocketTimeout.milliseconds(0.1))
+    if waited.isDone {
+        let read = waited.read
+        ok("the poll gives up and does not wait for ever (it waited \(read.elapsed) s)",
+           read.number == 0 && read.elapsed < 2.0)
+        ok("the poll waits the time it was told to wait (it waited \(read.elapsed) s)",
+           read.elapsed >= 0.05)
+    } else {
+        ok("the poll of a socket that never says anything comes back at all", false)
+    }
+
+    // A wait that is negative would wait for ever. The rule does not let one
+    // through, and the poll of it comes back.
+    let negative = pollOnce(SocketTimeout.milliseconds(-1.5))
+    if negative.isDone {
+        let read = negative.read
+        ok("the poll of a negative wait comes back and does not wait for ever (it waited \(read.elapsed) s)",
+           read.number == 0 && read.elapsed < 2.0)
+    } else {
+        ok("the poll of a negative wait comes back at all", false)
+    }
+    Darwin.close(fd)
+} else {
+    ok("the socket could be made", false)
+}
+
+// No place of the program builds a time of a wait on its own.
+//
+// The time of a wait goes through SocketTimeout, or it is a whole number of
+// seconds that is written down as it is. A time that is built out of a
+// variable is a time that can be rounded down to nothing, and a time of
+// nothing is a wait for ever.
+let sharedDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_SHARED"] ?? "")
+let extensionDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? "")
+let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? "")
+
+var sources: [URL] = []
+for dir in [sharedDir, extensionDir, appDir] {
+    guard let items = try? FileManager.default.contentsOfDirectory(at: dir,
+                                                                  includingPropertiesForKeys: nil) else {
+        continue
+    }
+    sources.append(contentsOf: items.filter { $0.pathExtension == "swift" })
+}
+
+ok("the sources of the program are there", sources.count > 20)
+
+// timeval(tv_sec: <something>, tv_usec: <something>)
+let maker = try! NSRegularExpression(pattern: "timeval\\(tv_sec:\\s*([^,]+),\\s*tv_usec:\\s*([^\\)]+)\\)")
+var made: [String] = []
+for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    let range = NSRange(location: 0, length: (text as NSString).length)
+    for match in maker.matches(in: text, range: range) {
+        let seconds = (text as NSString).substring(with: match.range(at: 1))
+        let line = (text as NSString).substring(with: match.range(at: 0))
+        // the rule itself, or a whole number of seconds that is written down
+        if line.contains("SocketTimeout.timeValue") { continue }
+        if seconds.trimmingCharacters(in: .whitespaces).allSatisfy({ $0.isNumber }) { continue }
+        made.append("\(file.lastPathComponent): \(line.trimmingCharacters(in: .whitespaces))")
+    }
+}
+ok("no place of the program builds a time of a wait on its own\(made.isEmpty ? "" : ": " + made.joined(separator: " | "))", made.isEmpty)
+
+// And no place of the program builds the time of a poll on its own.
+//
+// A poll counts in milliseconds and reads a timeout of zero as a wait for
+// ever, so the same trap is there. The time of a poll is either made by the
+// rule, or it is a whole number of milliseconds that is written down as it
+// is, or it is a variable whose every value comes from one of those two.
+func pollTimeouts(of text: String) -> [String] {
+    var found: [String] = []
+    var from = text.startIndex
+    while let call = text.range(of: "poll(", range: from ..< text.endIndex) {
+        var depth = 1
+        var index = call.upperBound
+        var lastComma: String.Index? = nil
+        var end = text.endIndex
+        while index < text.endIndex {
+            let character = text[index]
+            if character == "(" {
+                depth += 1
+            } else if character == ")" {
+                depth -= 1
+                if depth == 0 { end = index; break }
+            } else if character == "," && depth == 1 {
+                lastComma = index
+            }
+            index = text.index(after: index)
+        }
+        from = index < text.endIndex ? text.index(after: index) : text.endIndex
+        guard let comma = lastComma else { continue }
+        found.append(String(text[text.index(after: comma)..<end])
+            .trimmingCharacters(in: .whitespaces))
+    }
+    return found
+}
+
+// Every value that a name is given in a file.
+func values(of name: String, in text: String) -> [String] {
+    var found: [String] = []
+    for line in text.split(separator: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let equals = trimmed.range(of: "=") else { continue }
+        // a comparison is not an assignment
+        if equals.lowerBound > trimmed.startIndex {
+            let before = trimmed[trimmed.startIndex..<equals.lowerBound]
+            if let last = before.last, last == "=" || last == "!" || last == "<" || last == ">" {
+                continue
+            }
+        }
+        let left = String(trimmed[trimmed.startIndex..<equals.lowerBound])
+        let words = left.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" })
+        guard words.contains(Substring(name)) else { continue }
+        found.append(String(trimmed[equals.upperBound...]).trimmingCharacters(in: .whitespaces))
+    }
+    return found
+}
+
+var madePolls: [String] = []
+for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    for timeout in pollTimeouts(of: text) {
+        // the rule itself
+        if timeout.contains("SocketTimeout.milliseconds") { continue }
+        // a whole number of milliseconds that is written down, and not a zero
+        let trimmed = timeout.trimmingCharacters(in: .whitespaces)
+        if trimmed.allSatisfy({ $0.isNumber }) {
+            if Int(trimmed) ?? 0 > 0 { continue }
+            madePolls.append("\(file.lastPathComponent): a poll that waits \(trimmed) milliseconds")
+            continue
+        }
+        // a variable: every value it is given comes from the rule or from a
+        // whole number of milliseconds
+        guard timeout.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+            madePolls.append("\(file.lastPathComponent): a poll that waits \(trimmed)")
+            continue
+        }
+        let given = values(of: timeout, in: text)
+        let bad = given.filter { value in
+            if value.contains("SocketTimeout.milliseconds") { return false }
+            return !value.allSatisfy({ $0.isNumber }) || Int(value) ?? 0 <= 0
+        }
+        if !given.isEmpty && bad.isEmpty { continue }
+        madePolls.append("\(file.lastPathComponent): a poll that waits \(trimmed)"
+                         + (given.isEmpty ? " and it is never given a value"
+                                          : " and it is given " + bad.joined(separator: " | ")))
+    }
+}
+ok("no place of the program builds the time of a poll on its own\(madePolls.isEmpty ? "" : ": " + madePolls.joined(separator: " | "))", madePolls.isEmpty)
+
+// And the old way of making a time of milliseconds is not used any more.
+//
+// The old way was to take the seconds on their own and to throw the fraction
+// of a second away, and the fraction of a second is what kept the wait from
+// being a wait of nothing.
+var oldWays: [String] = []
+for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    for (number, line) in text.split(separator: "\n").enumerated() {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("* 1000") || trimmed.contains("* 1_000") else { continue }
+        guard trimmed.contains("Int(") || trimmed.contains("Int32(") || trimmed.contains("Int64(") else { continue }
+        oldWays.append("\(file.lastPathComponent):\(number + 1): \(trimmed)")
+    }
+}
+ok("no place of the program makes a time of milliseconds by itself\(oldWays.isEmpty ? "" : ": " + oldWays.joined(separator: " | "))", oldWays.isEmpty)
+
+// And the rule is in one place.
+let rule = sharedDir.appendingPathComponent("SocketTimeout.swift")
+ok("the rule of the time of a wait is in one place", FileManager.default.fileExists(atPath: rule.path))
+
+if fails == 0 {
+    print("socket timeout tests: ALL PASS")
+} else {
+    print("socket timeout tests:", fails, "FAILED")
+    exit(1)
+}

@@ -37,9 +37,10 @@ enum LocalProxySocket {
     // way out of the dns of the app was given a second and a bit, and the
     // socket waited for ever instead, and the question of the terminal with
     // it.
+    //
+    // The rule is in SocketTimeout, so that it is the same rule everywhere.
     static func setTimeout(_ fd: Int32, _ timeout: TimeInterval) {
-        let micro = max(1, Int((max(timeout, 0) * 1_000_000).rounded(.up)))
-        var tv = timeval(tv_sec: micro / 1_000_000, tv_usec: Int32(micro % 1_000_000))
+        var tv = SocketTimeout.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -177,7 +178,7 @@ enum LocalProxySocket {
                 }
                 if connected != 0, errno == EINPROGRESS {
                     var list = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    let ready = poll(&list, 1, Int32(timeout * 1000))
+                    let ready = poll(&list, 1, SocketTimeout.milliseconds(timeout))
                     var failure: Int32 = 0
                     var length = socklen_t(MemoryLayout<Int32>.size)
                     _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length)

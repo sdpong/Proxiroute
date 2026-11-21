@@ -697,7 +697,7 @@ final class Socks5UDPRelay {
         // time out at all - it waits for ever. That is not a small thing: the
         // control connection is read from without a limit in more than one
         // place, and a question that waits there never comes back.
-        var tv = Socks5UDPRelay.timeValue(timeout)
+        var tv = SocketTimeout.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -720,7 +720,7 @@ final class Socks5UDPRelay {
                 return nil
             }
             var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let ready = poll(&descriptor, 1, Int32((timeout * 1000).rounded(.up)))
+            let ready = poll(&descriptor, 1, SocketTimeout.milliseconds(timeout))
             guard ready > 0 else {
                 Darwin.close(fd)
                 return nil
@@ -751,7 +751,7 @@ final class Socks5UDPRelay {
         guard fd >= 0 else { return nil }
 
         // the wait for an answer is done with poll, so this is only a net
-        var tv = Socks5UDPRelay.timeValue(5)
+        var tv = SocketTimeout.timeValue(5)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -854,7 +854,7 @@ final class Socks5UDPRelay {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { return false }
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&descriptor, 1, Int32((remaining * 1000).rounded(.up)))
+            let ready = poll(&descriptor, 1, SocketTimeout.milliseconds(remaining))
             if ready > 0 { return true }
             if ready == 0 { return false }
             if errno == EINTR { continue }
@@ -865,25 +865,6 @@ final class Socks5UDPRelay {
     // The moment in time a wait has to be over.
     static func deadline(in seconds: TimeInterval) -> TimeInterval {
         return ProcessInfo.processInfo.systemUptime + seconds
-    }
-
-    // A time value for a socket.
-    //
-    // The whole number of seconds is not enough: a timeout of 0.8 becomes 0
-    // when the seconds are taken on their own, and a socket whose receive
-    // timeout is 0 does not time out at all. It waits for ever, and every
-    // read of it - even the peek that is only meant to say whether the
-    // connection is still there - hangs with it.
-    private static func timeValue(_ seconds: TimeInterval) -> timeval {
-        let whole = Int(seconds)
-        let fraction = Int32(((seconds - Double(whole)) * 1_000_000).rounded(.down))
-        var value = timeval(tv_sec: whole, tv_usec: fraction)
-        // nothing at all is no timeout: a millisecond is the smallest wait
-        // that is still a wait
-        if value.tv_sec <= 0 && value.tv_usec <= 0 {
-            value = timeval(tv_sec: 0, tv_usec: 1000)
-        }
-        return value
     }
 
     // The text of an address of any kind.

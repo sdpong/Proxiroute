@@ -1106,7 +1106,7 @@ final class GatewayDataPlane {
         // of the whole thing: a client sends its first message as soon as the
         // connection is there, and one that does not is a client that cannot
         // be sent anywhere.
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        var tv = SocketTimeout.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         defer {
             tv = timeval(tv_sec: 0, tv_usec: 0)
@@ -1280,7 +1280,7 @@ final class GatewayDataPlane {
         while isRunning {
             fds[0].revents = 0
             fds[1].revents = 0
-            let ready = poll(&fds, 2, Int32(GatewayDataPlane.idleTimeout * 1000))
+            let ready = poll(&fds, 2, SocketTimeout.milliseconds(GatewayDataPlane.idleTimeout))
             if ready <= 0 { break }
 
             for index in 0..<2 {

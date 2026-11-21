@@ -46,6 +46,8 @@ export PROXIRoute_HELPER="$HERE/../../ProxiRoute/helper/GatewayFilter.swift"
 export PROXIRoute_HELPER_DIR="$HERE/../../ProxiRoute/helper"
 # the sources of the extension, for the tests that read them.
 export PROXIRoute_EXTENSION="$HERE/../../ProxiRoute/extension"
+# the sources that both of them have, for the tests that read them.
+export PROXIRoute_SHARED="$HERE/../../ProxiRoute/shared"
 
 run_test() {   # <test file> <extension sources...>
     local test="$1"; shift
@@ -170,6 +172,7 @@ run_test upstreamwait_tests.swift "$APP/UpstreamWait.swift" "$APP/ToolRunner.swi
 run_test loginstart_tests.swift "$APP/UpstreamWait.swift" "$APP/ToolRunner.swift" "$APP/InstanceLock.swift" "$APP/NetworkReadiness.swift" "$APP/LaunchOrigin.swift"
 run_test profilesafety_tests.swift
 run_test interfacelist_tests.swift "$APP/InterfaceList.swift"
+run_shared_test sockettimeout_tests.swift
 
 echo ""
 echo "=== the summary ==="

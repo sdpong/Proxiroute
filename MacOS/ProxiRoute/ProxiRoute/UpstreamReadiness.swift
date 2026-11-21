@@ -59,7 +59,7 @@ enum UpstreamReadiness {
         guard errno == EINPROGRESS else { return false }
 
         var waiting = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
-        let ready = poll(&waiting, 1, Int32(timeout * 1000))
+        let ready = poll(&waiting, 1, SocketTimeout.milliseconds(timeout))
         guard ready > 0 else { return false }
 
         // the connection is there, or it is not: the reason is in the socket
