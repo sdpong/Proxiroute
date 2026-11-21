@@ -99,6 +99,159 @@ enum DNSOverTLS {
         return out
     }
 
+    // What came out of a question that was put on a connection.
+    //
+    // The outcome says also whether the connection is of use again: a
+    // connection with a question on it that nobody waits for any more is
+    // not of use, because the answer of that question is still to come and
+    // the next question that goes on that connection reads it.
+    private enum Outcome {
+        // the resolver answered
+        case answered(Data)
+        // the connection broke: the other side had closed it, or the
+        // question could not be put on it
+        case broken
+        // nobody answered in the time that was given
+        case timedOut
+        // another resolver answered first: this answer is of no use. The
+        // answer was read, so there is no question left on the connection.
+        case dropped
+        // the question was never put on the connection: it is open and
+        // nothing is on it
+        case unused
+    }
+
+    // A connection that is kept open and used again.
+    //
+    // A question that opens a new connection pays a handshake first, and that
+    // handshake is most of the wait of the question. Measured on the network
+    // of the machine of the twenty first of November 2026: a fresh
+    // connection to the resolver of AliDNS took about ninety milliseconds
+    // and the question itself about ten, while the connections to the
+    // resolvers abroad took more than two hundred milliseconds.
+    //
+    // The resolvers keep the connection open: they answer more than one
+    // question on it. So the connection of the resolver that answered is
+    // kept, and the next question goes on it.
+    //
+    // A connection that the other side has closed is found out when the
+    // question is put on it, and the question goes on a new connection then,
+    // with the time that is left.
+    private final class KeptConnection {
+        let endpoint: Endpoint
+        let connection: NWConnection
+        private let lock = NSLock()
+        private var inUse = false
+        private var dead = false
+        private var lastUsed: TimeInterval = Date().timeIntervalSince1970
+
+        init(endpoint: Endpoint, connection: NWConnection) {
+            self.endpoint = endpoint
+            self.connection = connection
+        }
+
+        /// whether the connection is free to take
+        var isFree: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return !inUse && !dead
+        }
+
+        /// how long nobody has used the connection
+        var idleFor: TimeInterval {
+            lock.lock(); defer { lock.unlock() }
+            return Date().timeIntervalSince1970 - lastUsed
+        }
+
+        /// takes the connection for a question
+        func take() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if inUse || dead { return false }
+            if connection.state != .ready {
+                dead = true
+                return false
+            }
+            inUse = true
+            return true
+        }
+
+        /// gives the connection back to the pool
+        func giveBack() {
+            lock.lock()
+            inUse = false
+            lastUsed = Date().timeIntervalSince1970
+            lock.unlock()
+        }
+
+        /// the connection is of no use any more
+        func kill() {
+            lock.lock()
+            dead = true
+            inUse = false
+            lock.unlock()
+            connection.cancel()
+        }
+    }
+
+    // The connections that are kept, by the address of the resolver.
+    private static let poolLock = NSLock()
+    private static var pool: [String: [KeptConnection]] = [:]
+
+    // how many connections are kept for one resolver
+    private static let poolSize = 2
+
+    // how long a connection is kept when nobody asks anything on it
+    private static let poolIdle: TimeInterval = 300
+
+    // takes a connection that is kept open, when there is one
+    private static func takeKept(_ endpoint: Endpoint) -> KeptConnection? {
+        poolLock.lock()
+        var list = pool[endpoint.address] ?? []
+        var found: KeptConnection?
+        var stale: [KeptConnection] = []
+        var index = 0
+        while index < list.count {
+            let candidate = list[index]
+            if candidate.idleFor > poolIdle {
+                // nobody has used it for a long time: the other side has
+                // probably closed it
+                list.remove(at: index)
+                stale.append(candidate)
+                continue
+            }
+            if candidate.take() {
+                found = candidate
+                list.remove(at: index)
+                break
+            }
+            if candidate.connection.state != .ready {
+                // the other side has closed it: it goes
+                list.remove(at: index)
+                stale.append(candidate)
+                continue
+            }
+            index += 1
+        }
+        pool[endpoint.address] = list
+        poolLock.unlock()
+        stale.forEach { $0.kill() }
+        return found
+    }
+
+    // keeps a connection open for the next question
+    private static func giveBack(_ kept: KeptConnection) {
+        kept.giveBack()
+        poolLock.lock()
+        var list = pool[kept.endpoint.address] ?? []
+        if list.count >= poolSize {
+            poolLock.unlock()
+            kept.kill()
+            return
+        }
+        list.append(kept)
+        pool[kept.endpoint.address] = list
+        poolLock.unlock()
+    }
+
     // Asks one resolver one question over tls.
     //
     // The answer is nil when the resolver did not answer in time, or when the
@@ -109,9 +262,51 @@ enum DNSOverTLS {
     // The stop is asked once in a while: when several resolvers are asked at
     // the same time, the one that is left out is of no use once another one
     // has answered, and the connection of it is taken back.
+    //
+    // The connection that is kept open is used first: a question on it pays
+    // the question and nothing else, and the handshake is most of what a
+    // question costs.
     static func ask(query: Data, endpoint: Endpoint, timeout: TimeInterval,
                     shouldStop: (() -> Bool)? = nil) -> Data? {
         let mark0 = Date()
+        if let kept = takeKept(endpoint) {
+            switch run(kept.connection, alreadyOpen: true, query: query,
+                       timeout: timeout, shouldStop: shouldStop, mark0: mark0) {
+            case .answered(let data):
+                // the connection is good: it is kept for the next question
+                giveBack(kept)
+                return data
+            case .dropped:
+                // another resolver answered first, but the answer of this one
+                // was read and the connection is clean
+                giveBack(kept)
+                return nil
+            case .unused:
+                // the question was of no use any more and it was never put
+                // on the connection: the connection is open and clean
+                giveBack(kept)
+                return nil
+            case .broken:
+                // the other side had closed the connection: the question goes
+                // on a new one, with the time that is left
+                DNSCosts.shared.noteBrokeKept()
+                kept.kill()
+                let left = timeout - Date().timeIntervalSince(mark0)
+                guard left > 0.1 else { return nil }
+                return askOnNew(query: query, endpoint: endpoint, timeout: left,
+                                shouldStop: shouldStop, mark0: mark0)
+            case .timedOut:
+                kept.kill()
+                return nil
+            }
+        }
+        return askOnNew(query: query, endpoint: endpoint, timeout: timeout,
+                        shouldStop: shouldStop, mark0: mark0)
+    }
+
+    // Asks one resolver on a connection that has to be opened first.
+    private static func askOnNew(query: Data, endpoint: Endpoint, timeout: TimeInterval,
+                                  shouldStop: (() -> Bool)?, mark0: Date) -> Data? {
         let tls = NWProtocolTLS.Options()
         // The name the resolver is asked under. The certificate is checked
         // against it, and a resolver that is asked under another name refuses
@@ -124,65 +319,153 @@ enum DNSOverTLS {
         guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return nil }
         let connection = NWConnection(host: host, port: port, using: parameters)
 
+        switch run(connection, alreadyOpen: false, query: query,
+                   timeout: timeout, shouldStop: shouldStop, mark0: mark0) {
+        case .answered(let data):
+            // the connection has paid its handshake: it is kept for the next
+            // question
+            giveBack(KeptConnection(endpoint: endpoint, connection: connection))
+            return data
+        case .dropped:
+            // another resolver answered first, but the answer of this one
+            // was read: the connection is open and clean, and it is of no
+            // use to throw it away: the next question goes on it
+            giveBack(KeptConnection(endpoint: endpoint, connection: connection))
+            return nil
+        case .unused:
+            // the question was of no use any more and it was never put on
+            // the connection: the connection is open and clean, and the
+            // handshake is paid
+            giveBack(KeptConnection(endpoint: endpoint, connection: connection))
+            return nil
+        case .broken, .timedOut:
+            connection.cancel()
+            return nil
+        }
+    }
+
+    // The question on a connection, and what came out of it.
+    private static func run(_ connection: NWConnection, alreadyOpen: Bool, query: Data,
+                            timeout: TimeInterval, shouldStop: (() -> Bool)?,
+                            mark0: Date) -> Outcome {
         let answer = Answer()
         let finished = DispatchSemaphore(value: 0)
+        let sendLock = NSLock()
+        // whether the question has been put on the connection
+        var sent = false
+        // whether the question is of no use any more: another resolver has
+        // answered already
+        var stopped = false
+
+        // The question goes out once, whether it is started by the state of
+        // the connection or by the fact that the connection is open already.
+        //
+        // The question only goes out while it is still wanted. A question
+        // that goes out on a connection that nobody waits for any more
+        // leaves its answer on that connection, and the question that goes
+        // on it next reads that answer instead of its own. That was measured
+        // on the twenty first of November 2026, on the connections that were
+        // kept open: two questions were put on the same connection before
+        // the answer of the first one had come, every answer was one
+        // question late, and the last question of a connection waited for an
+        // answer that was never going to come.
+        //
+        // So the question that is of no use any more is not put on the
+        // connection at all: the connection stays clean, and it can be used
+        // for the next question.
+        let send = {
+            sendLock.lock()
+            if sent {
+                sendLock.unlock()
+                return
+            }
+            if shouldStop?() == true {
+                // the question is of no use: it does not go on the connection
+                stopped = true
+                sendLock.unlock()
+                finished.signal()
+                return
+            }
+            sent = true
+            sendLock.unlock()
+            // the question, with its two byte length in front: that is
+            // what dns over tcp is, and dns over tls is the same inside
+            // the tls
+            var framed = Data()
+            framed.append(UInt8((query.count >> 8) & 0xFF))
+            framed.append(UInt8(query.count & 0xFF))
+            framed.append(query)
+            connection.send(content: framed, completion: .contentProcessed { error in
+                if error != nil {
+                    finished.signal()
+                    return
+                }
+                DNSOverTLS.receive(connection: connection, into: Data(),
+                                   answer: answer, finished: finished)
+            })
+        }
 
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                // another resolver has answered already: this one is of no use
-                if shouldStop?() == true {
-                    connection.cancel()
-                    finished.signal()
-                    return
-                }
-                // the question, with its two byte length in front: that is
-                // what dns over tcp is, and dns over tls is the same inside
-                // the tls
-                var framed = Data()
-                framed.append(UInt8((query.count >> 8) & 0xFF))
-                framed.append(UInt8(query.count & 0xFF))
-                framed.append(query)
-                connection.send(content: framed, completion: .contentProcessed { error in
-                    if error != nil {
-                        finished.signal()
-                        return
-                    }
-                    DNSOverTLS.receive(connection: connection, into: Data(),
-                                             answer: answer, finished: finished)
-                })
+                // the question goes out now, if it is still wanted
+                send()
             case .failed, .cancelled:
                 finished.signal()
             default:
                 break
             }
         }
-        // The connection lives on the queue of the whole program, and not on a
-        // queue of its own.
-        //
-        // A queue of its own for every question is a queue of its own for
-        // every question, and every one of them wants a thread of its own.
-        // Measured on the twentieth of November 2026: the questions that found
-        // the road of the resolvers that speak tls closed waited a quarter of
-        // a second and then spent about a hundred and forty milliseconds more
-        // on a connection that was opened and thrown away again.
-        connection.start(queue: DNSOverTLS.tlsQueue)
+
         let mark1 = Date()
+        if alreadyOpen {
+            // the connection is open: the question goes out at once, and
+            // there is no opening to wait for
+            if connection.state != .ready {
+                DNSCosts.shared.note(opening: 0, waiting: 0, closing: 0,
+                                     limit: timeout, kept: true)
+                return .broken
+            }
+            send()
+        } else {
+            // The connection lives on the queue of the whole program, and not
+            // on a queue of its own.
+            //
+            // A queue of its own for every question is a queue of its own for
+            // every question, and every one of them wants a thread of its own.
+            // Measured on the twentieth of November 2026: the questions that
+            // found the road of the resolvers that speak tls closed waited a
+            // quarter of a second and then spent about a hundred and forty
+            // milliseconds more on a connection that was opened and thrown
+            // away again.
+            connection.start(queue: DNSOverTLS.tlsQueue)
+        }
 
         let waited = finished.wait(timeout: .now() + timeout)
         let mark2 = Date()
-        connection.cancel()
-        let mark3 = Date()
         // what the three parts of this question cost, in milliseconds
-        DNSCosts.shared.note(opening: mark1.timeIntervalSince(mark0),
+        DNSCosts.shared.note(opening: alreadyOpen ? 0 : mark1.timeIntervalSince(mark0),
                              waiting: mark2.timeIntervalSince(mark1),
-                             closing: mark3.timeIntervalSince(mark2),
-                             limit: timeout)
-        guard waited == .success else { return nil }
-        // the answer of a resolver that was asked after another one had
-        // answered is dropped: the first answer is the answer
-        if shouldStop?() == true { return nil }
-        return answer.value
+                             closing: 0,
+                             limit: timeout, kept: alreadyOpen)
+        sendLock.lock()
+        let wasStopped = stopped
+        sendLock.unlock()
+        if wasStopped {
+            // the question was of no use any more and it was never put on
+            // the connection: the connection is open and there is nothing on
+            // it, so it is of use for the next question
+            return .unused
+        }
+        guard waited == .success else { return .timedOut }
+        // The answer of a resolver that was asked after another one had
+        // answered is dropped: the first answer is the answer.
+        //
+        // The answer was read, so there is no question left on the
+        // connection: the connection is clean and it is kept.
+        if shouldStop?() == true { return .dropped }
+        guard let value = answer.value else { return .broken }
+        return .answered(value)
     }
 
     // The queue the tls connections live on.
@@ -548,19 +831,27 @@ final class DNSCosts {
     // the limits that were given, and how much the wait went past them
     private var limits: [Double] = []
     private var overshoots: [Double] = []
+    // how many questions went on a connection that was open already, and how
+    // many had to open one
+    private var kept = 0
+    private var fresh = 0
+    // how many questions found a connection that was open already, but that
+    // the other side had closed in the meantime
+    private var brokeKept = 0
     // how many of the last questions are kept
     private let limit = 200
 
     private init() {}
 
     func note(opening: TimeInterval, waiting: TimeInterval, closing: TimeInterval,
-              limit given: TimeInterval) {
+              limit given: TimeInterval, kept onKeptConnection: Bool) {
         lock.lock()
         openings.append(opening * 1000)
         waitings.append(waiting * 1000)
         closings.append(closing * 1000)
         limits.append(given * 1000)
         overshoots.append((waiting - given) * 1000)
+        if onKeptConnection { kept += 1 } else { fresh += 1 }
         if openings.count > limit {
             openings.removeFirst()
             waitings.removeFirst()
@@ -571,11 +862,23 @@ final class DNSCosts {
         lock.unlock()
     }
 
+    // A question found a connection that was open already, but that the
+    // other side had closed in the meantime: the question had to go on a
+    // new connection, and the handshake was paid twice.
+    func noteBrokeKept() {
+        lock.lock()
+        brokeKept += 1
+        lock.unlock()
+    }
+
     // What the three parts cost, said the way the provider says the rest.
     //
     // The limit and what it cost to wait are said together: a wait that goes
     // past its own limit is not a wait that was given too much time, it is a
     // wait that was not given the time it needed.
+    //
+    // The connections that are kept open are counted as well: the number says
+    // how many questions paid a handshake and how many did not.
     func summary() -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -585,13 +888,15 @@ final class DNSCosts {
             + ", " + DNSCosts.describe(limits) + " was given, the wait went past it by "
             + DNSCosts.describe(overshoots)
             + ", " + String(DNSCosts.countPast(overshoots)) + " went past it"
+            + ", " + String(kept) + " went on a connection that was open already, "
+            + String(fresh) + " opened one"
+            + ", " + String(brokeKept) + " found a connection that had been closed"
     }
 
     // How many of the waits went past the limit that was given for them.
     private static func countPast(_ values: [Double]) -> Int {
         values.filter { $0 > 0 }.count
     }
-
     private static func describe(_ values: [Double]) -> String {
         guard !values.isEmpty else { return "no question yet" }
         let sorted = values.sorted()
