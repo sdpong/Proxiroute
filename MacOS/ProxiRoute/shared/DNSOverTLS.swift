@@ -307,16 +307,34 @@ enum DNSOverTLS {
     //
     // The answer that comes first is the answer, and the connections of the
     // others are taken back as soon as it is here.
+    //
+    // The wait is the timeout and the margin of it. The margin is paid even
+    // when every connection has given up long before that: the connections
+    // give up at the timeout, and the wait goes on for the margin after it.
+    // A road that is closed costs a timeout and a margin.
+    //
+    // When the wait is until every resolver has given up, the wait ends with
+    // the last connection and not a moment later, and the margin is not paid
+    // at all. The timeout and the margin are still the ceiling of it, so a
+    // connection that does not give up cannot hold the question for ever.
+    //
+    // The extension asks its road with the first way, and the app with the
+    // second one: the question of the app is the one that has to wait for
+    // the answer of everybody when the road is closed, and it is the one that
+    // pays the margin.
     static func askFirst(query: Data, endpoints: [Endpoint],
-                         timeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
+                         timeout: TimeInterval,
+                         untilAllGiveUp: Bool = false) -> (answer: Data, endpoint: Endpoint)? {
         guard !endpoints.isEmpty else { return nil }
-        let box = FirstAnswer()
+        let box = FirstAnswer(expected: endpoints.count, untilAllGiveUp: untilAllGiveUp)
         for endpoint in endpoints {
             DNSOverTLS.parallelQueue.async {
                 let got = DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: timeout,
                                          shouldStop: { box.filled })
                 if let got {
                     box.set(got, endpoint)
+                } else {
+                    box.noteGaveUp()
                 }
             }
         }
@@ -414,7 +432,18 @@ enum DNSOverTLS {
         private let lock = NSLock()
         private var stored: Data?
         private var who: Endpoint?
+        // how many resolvers are being asked
+        private let expected: Int
+        // how many of them have given up
+        private var gaveUp = 0
+        // whether the wait ends with the last connection and not a moment later
+        private let untilAllGiveUp: Bool
         let signal = DispatchSemaphore(value: 0)
+
+        init(expected: Int, untilAllGiveUp: Bool) {
+            self.expected = expected
+            self.untilAllGiveUp = untilAllGiveUp
+        }
 
         var filled: Bool {
             lock.lock()
@@ -431,6 +460,19 @@ enum DNSOverTLS {
             }
             lock.unlock()
             if first { signal.signal() }
+        }
+
+        // A resolver has given up: it will not answer any more.
+        //
+        // The wait can end with the last one of them and not a moment later,
+        // but only when the one who waits asked for that. Otherwise the wait
+        // is the timeout and the margin of it, and this is nothing to it.
+        func noteGaveUp() {
+            lock.lock()
+            gaveUp += 1
+            let all = gaveUp >= expected
+            lock.unlock()
+            if all && untilAllGiveUp { signal.signal() }
         }
 
         var value: (answer: Data, endpoint: Endpoint)? {

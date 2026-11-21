@@ -199,8 +199,20 @@ final class GatewayDNSBridge {
             GatewayDoorTLSCosts.shared.noteSkipped()
         } else {
             let mark0 = Date()
+            // The wait ends with the last connection and not a moment later.
+            //
+            // The connections give up at the timeout, one and a tenth of a
+            // second. The old wait was the timeout and a fifth of a second
+            // more, and the fifth of a second was paid by every question that
+            // the road did not answer - the fifth of a second after the last
+            // connection had given up and there was nothing left to wait for.
+            //
+            // A road that is closed is paid for by every question until it is
+            // believed to be closed, and the fifth of a second was paid by
+            // every one of them.
             first = DNSOverTLS.askFirst(query: question, endpoints: endpoints,
-                                        timeout: GatewayDNSBridge.resolverWait)
+                                        timeout: GatewayDNSBridge.resolverWait,
+                                        untilAllGiveUp: true)
             GatewayDoorTLSCosts.shared.noteAsked(seconds: Date().timeIntervalSince(mark0),
                                                   answered: first != nil)
             GatewayDoorTLSCosts.shared.sayStatusIfDue()
