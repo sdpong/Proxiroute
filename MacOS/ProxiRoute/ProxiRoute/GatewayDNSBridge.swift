@@ -612,6 +612,9 @@ final class GatewayDoorTLSCosts {
     private var skipped = 0
     // how long the wait for the road took
     private var waits: [Double] = []
+    // when this book began, so that the share of the time the road was
+    // believed closed has something to be a share of
+    private let began = Date().timeIntervalSince1970
 
     private init() {}
 
@@ -641,17 +644,27 @@ final class GatewayDoorTLSCosts {
         lock.lock()
         let line = GatewayDoorTLSCosts.summary(questions: questions, answered: answered,
                                                noAnswer: noAnswer, skipped: skipped,
-                                               waits: waits)
+                                               waits: waits, began: began)
         lock.unlock()
         AppLog.write(line)
     }
 
     private static func summary(questions: Int, answered: Int, noAnswer: Int,
-                                 skipped: Int, waits: [Double]) -> String {
+                                 skipped: Int, waits: [Double],
+                                 began: TimeInterval) -> String {
+        // how long the road was believed closed, and how long the book has
+        // been open: the share of the time the road was closed is the number
+        // that says whether asking the resolvers at the same time is worth
+        // its price
+        let closed = DNSOverTLS.roadClosedSeconds()
+        let since = Date().timeIntervalSince1970 - began
+        let share = since > 0 ? Int(closed * 100 / since) : 0
         return "DNS door tls: \(questions) question(s) went to the road that speaks tls, "
             + "\(answered) were answered, the wait " + describe(waits)
             + ", \(noAnswer) question(s) got no answer"
             + ", \(skipped) question(s) did not ask because the road was believed closed"
+            + ", \(questions + skipped) question(s) came to the road"
+            + ", the road was believed closed for \(Int(closed)) of \(Int(since)) seconds (\(share) %)"
     }
 
     private static func describe(_ values: [Double]) -> String {

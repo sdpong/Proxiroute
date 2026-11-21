@@ -123,9 +123,16 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // the questions that did not open a connection at all, because the
         // road was known to be closed
         private var skipped = 0
+        // the questions that did ask the road, counted without a limit: the
+        // list above keeps only the last two hundred
+        private var asked = 0
+        // when this book began, so that the share of the time the road was
+        // believed closed has something to be a share of
+        private let began = Date().timeIntervalSince1970
 
         func addTLS(_ ms: Double) {
             lock.lock()
+            asked += 1
             tls.append(ms)
             if tls.count > 200 { tls.removeFirst() }
             lock.unlock()
@@ -147,17 +154,32 @@ class DNSProxyProvider: NEDNSProxyProvider {
         func summary() -> String {
             lock.lock()
             defer { lock.unlock() }
-            return "the resolvers that speak tls: " + Roads.describe(tls)
+            // how long the road was believed closed, and how long the book
+            // has been open: the share of the questions that went without
+            // asking is the number that says whether asking six resolvers at
+            // once is worth its price
+            let closed = DNSOverTLS.roadClosedSeconds()
+            let since = Date().timeIntervalSince1970 - began
+            let share = since > 0 ? Int(closed * 100 / since) : 0
+            return "the resolvers that speak tls: \(asked) question(s) went to the road, "
+                + "the wait of the last \(tls.count) of them: " + Roads.middle(tls)
                 + ", the other side of the world: " + Roads.describe(remote)
                 + ", \(skipped) question(s) went without asking anybody"
+                + ", \(asked + skipped) question(s) came to the road"
+                + ", the road was believed closed for \(Int(closed)) of \(Int(since)) seconds (\(share) %)"
         }
 
         private static func describe(_ values: [Double]) -> String {
             guard !values.isEmpty else { return "no question yet" }
+            return "\(values.count) question(s), " + Roads.middle(values)
+        }
+
+        private static func middle(_ values: [Double]) -> String {
+            guard !values.isEmpty else { return "no question yet" }
             let sorted = values.sorted()
             let middle = sorted[sorted.count / 2]
             let most = sorted.last ?? 0
-            return "\(values.count) question(s), \(Int(middle)) ms at the middle, \(Int(most)) ms at the most"
+            return "\(Int(middle)) ms at the middle, \(Int(most)) ms at the most"
         }
     }
 
