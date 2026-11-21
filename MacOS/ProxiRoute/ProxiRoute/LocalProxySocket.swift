@@ -28,8 +28,18 @@ enum LocalProxySocket {
         return fd
     }
 
+    // The time a socket waits.
+    //
+    // The kernel reads a timeout of zero as "wait for ever", so a timeout that
+    // is less than a second must not be rounded down to nothing: the read
+    // would wait for ever, and the one who asked for a second would wait for
+    // ever with it. It happened on the twenty first of November 2026: the
+    // way out of the dns of the app was given a second and a bit, and the
+    // socket waited for ever instead, and the question of the terminal with
+    // it.
     static func setTimeout(_ fd: Int32, _ timeout: TimeInterval) {
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        let micro = max(1, Int((max(timeout, 0) * 1_000_000).rounded(.up)))
+        var tv = timeval(tv_sec: micro / 1_000_000, tv_usec: Int32(micro % 1_000_000))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }

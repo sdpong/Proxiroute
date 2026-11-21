@@ -304,8 +304,41 @@ t("the dns provider turns a format error into the answer that says the name does
   dnsProviderSource.contains("DNSParser.responseCode(response) == 1")
   && dnsProviderSource.contains("DNSParser.reverseLookupAddress(asked) != nil")
   && dnsProviderSource.contains("DNSParser.nameError(response)"), true)
-t("the dns provider writes the answer it made",
-  dnsProviderSource.contains("flow.writeDatagrams([reply]"), true)
+// The answer that the provider made itself has to go back to the client.
+//
+// The name of the variable that holds the answer is not the point: the point
+// is that the branch that makes the answer writes it to the flow of the
+// client, and that it writes one answer there and nothing else.
+//
+// This test looked for the word "reply" for a long time. The variable was
+// renamed when the way the answers leave this way out was changed (the
+// answers of the resolvers that speak tls are now kept, and the failure has
+// an answer of its own), and the test kept the old name. A test that looks
+// for a name says nothing about the thing it was written for, and it breaks
+// the day the name is changed - on a day when nothing is wrong.
+let providerLines = dnsProviderSource.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+var writesItsOwnAnswer = false
+if let i = providerLines.firstIndex(where: { $0.contains("DNSParser.nameError(query)") }) {
+    // the branch that makes the answer is short: it makes the answer, it
+    // counts it, it writes it down, and it writes it back to the client
+    for line in providerLines[(i + 1)...].prefix(20) {
+        if line.range(of: #"flow\.writeDatagrams\(\[[A-Za-z_][A-Za-z0-9_]*\]"#,
+                     options: .regularExpression) != nil {
+            writesItsOwnAnswer = true
+            break
+        }
+        if line.contains("return") { break }
+    }
+}
+t("the dns provider writes the answer it made", writesItsOwnAnswer, true)
+
+// Every answer that goes back to the client has to say where it came from.
+// A client that asked a resolver and gets an answer from another address
+// does not take it, and asks again.
+let writeLines = providerLines.filter { $0.contains("flow.writeDatagrams(") }
+t("every answer that goes back to the client is written with the address it came from",
+  !writeLines.isEmpty
+  && writeLines.allSatisfy { $0.contains("repeating: server, count: 1)") }, true)
 
 if fails == 0 {
     print("dns remote answer tests: ALL PASS")

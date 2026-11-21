@@ -1,14 +1,37 @@
 #!/bin/bash
 # Compiles each logic test against the real extension sources and runs it. No installed extension or
 # network needed, this is what could run on a hosted CI runner. Needs the Xcode command line tools.
-set -e
+#
+# Every test of the list is run, and the summary is at the end.
+#
+# Before, the first test that failed stopped the whole list, and the tests
+# after it were never run at all. That is how a test could stay broken for a
+# day without anybody knowing: the one that broke was the fourth of the list,
+# and the seventy tests behind it - among them the ones that did not even
+# build any more - were never reached. A test that fails is counted and the
+# others still run.
+set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXT="$HERE/../../ProxiRoute/extension"
 SHARED="$HERE/../../ProxiRoute/shared"
 HELPER="$HERE/../../ProxiRoute/helper"
 APP="$HERE/../../ProxiRoute/ProxiRoute"
+# The bridge of the dns of the app: the questions of the terminals go out over
+# tls through it, and it is what the data plane asks when a question comes in.
+# The tests of the data plane and of the dns of the gateway need it in their
+# list of the sources - it was left out of it, so eight of them did not build
+# any more. Nobody noticed, because the run stopped at the first test that
+# failed, and the eight were behind it.
+DNSBRIDGE="$APP/GatewayDNSBridge.swift"
+# The log of the app: the bridge writes down what it does, and the file that
+# holds it is needed for the same reason.
+APPLOG="$APP/AppLog.swift"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+BUILT=0
+NOT_BUILT=0
+PASSED=0
+FAILED=0
 
 # where the scripts of the package live, for the tests that read them.
 # the test files are copied into a temporary folder before they are compiled,
@@ -41,9 +64,27 @@ run_test() {   # <test file> <extension sources...>
     local unique=()
     while IFS= read -r f; do unique+=("$f"); done < <(printf '%s\n' "${sources[@]}" | awk '!seen[$0]++')
     cp "$HERE/$test" "$TMP/main.swift"
-    swiftc -o "$TMP/test" "${unique[@]}" "$TMP/main.swift" -framework NetworkExtension -framework Network 2>"$TMP/build.log" \
-        || { echo "build failed for $test"; grep -E "error:" "$TMP/build.log" | head; exit 1; }
-    "$TMP/test"
+    # The map of the names is kept in a file, and every test gets a file of
+    # its own.
+    #
+    # The tests read the file of the running program when they are not told
+    # where to look, and the names the program had learned were the names of
+    # the test: the test of the map of the names failed because the machine
+    # was busy.
+    export PROXIRoute_DNSMAP_FILE="$TMP/dnsmap-$test"
+    if ! swiftc -o "$TMP/test" "${unique[@]}" "$TMP/main.swift" -framework NetworkExtension -framework Network 2>"$TMP/build.log"; then
+        echo "BUILD FAILED for $test"
+        grep -E "error:" "$TMP/build.log" | head -5 | sed 's/^/    /'
+        NOT_BUILT=$((NOT_BUILT + 1))
+        return 0
+    fi
+    BUILT=$((BUILT + 1))
+    if "$TMP/test"; then
+        PASSED=$((PASSED + 1))
+    else
+        echo "TEST FAILED for $test"
+        FAILED=$((FAILED + 1))
+    fi
 }
 
 # a test that needs the shared sources and nothing else
@@ -106,16 +147,16 @@ run_test gateway_putback_tests.swift "$APP/GatewayProtocol.swift" "$HELPER/Gatew
 run_test gateway_socketguard_tests.swift "$APP/GatewayProtocol.swift"
 run_test gateway_pfwatch_tests.swift "$HELPER/GatewayPfWatch.swift" "$APP/ToolRunner.swift"
 run_test gateway_pffiles_tests.swift "$HELPER/GatewayPfWatch.swift" "$HELPER/GatewayPfFiles.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift"
-run_test gateway_dataplane_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 
-run_test gateway_routing_tests.swift "$APP/GatewayRouting.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 
+run_test gateway_dataplane_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
+run_test gateway_routing_tests.swift "$APP/GatewayRouting.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
 run_test gateway_coverage_tests.swift "$APP/GatewayCoverage.swift" "$APP/ProxyRuleEngine.swift" "$APP/L10n.swift"
-run_test gateway_dns_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" 
-run_test gateway_dns_flow_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" 
-run_test gateway_dnschannel_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 
-run_test gateway_dnsresolver_tests.swift "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayDNS.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/ProxyRuleEngine.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDataPlane.swift" "$APP/LocalAddresses.swift" 
+run_test gateway_dns_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
+run_test gateway_dns_flow_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
+run_test gateway_dnschannel_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
+run_test gateway_dnsresolver_tests.swift "$APP/GatewayDNSChannel.swift" "$APP/GatewayHelperClient.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayDNS.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/ProxyRuleEngine.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDataPlane.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
 run_shared_test gateway_fakedns_tests.swift
-run_test gateway_traffic_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 
-run_test gateway_flowrows_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" 
+run_test gateway_traffic_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
+run_test gateway_flowrows_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$APPLOG" 
 run_test gateway_installer_tests.swift "$APP/GatewayInstaller.swift" "$APP/ToolRunner.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayProtocol.swift"
 run_test menu_tests.swift "$APP/WindowMenuNoise.swift"
 run_test signature_tests.swift "$APP/WindowMenuNoise.swift"
@@ -129,3 +170,15 @@ run_test upstreamwait_tests.swift "$APP/UpstreamWait.swift" "$APP/ToolRunner.swi
 run_test loginstart_tests.swift "$APP/UpstreamWait.swift" "$APP/ToolRunner.swift" "$APP/InstanceLock.swift" "$APP/NetworkReadiness.swift" "$APP/LaunchOrigin.swift"
 run_test profilesafety_tests.swift
 run_test interfacelist_tests.swift "$APP/InterfaceList.swift"
+
+echo ""
+echo "=== the summary ==="
+echo "  the tests that were built and passed: $PASSED"
+echo "  the tests that were built and failed: $FAILED"
+echo "  the tests that did not build:         $NOT_BUILT"
+if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ]; then
+    echo "=== every logic test of the list passed ==="
+    exit 0
+fi
+echo "=== there is something that is not green ==="
+exit 1

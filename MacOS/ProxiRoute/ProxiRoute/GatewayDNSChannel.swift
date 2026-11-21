@@ -221,7 +221,16 @@ enum GatewayDNSChannel {
     // These are the ones a question of a terminal can be asked of without the
     // name going out in plain text: the name is inside the encrypted part
     // from the first byte to the last.
+    //
+    // The endpoints can be put in by hand, and a test does that when it needs
+    // a road that does not answer. On a machine where the road of the network
+    // is open, the question of a terminal is answered over tls before it
+    // reaches the tunnel, and the test of the tunnel is not a test of the
+    // tunnel any more. The value is nil in the program itself.
+    static var tlsEndpointsForTest: [DNSOverTLS.Endpoint]?
+
     static func tlsEndpoints() -> [DNSOverTLS.Endpoint] {
+        if let putInByHand = GatewayDNSChannel.tlsEndpointsForTest { return putInByHand }
         lock.lock()
         let policy = GatewayDNSChannel.policy
         lock.unlock()

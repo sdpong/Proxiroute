@@ -81,9 +81,7 @@ func answer(_ name: String, _ ipv4: String) -> Data {
 final class ResolverProxy {
 
     let controlPort: Int
-    private let relayPort: Int
     private let controlFD: Int32
-    private let relayFD: Int32
 
     // the answer the relay gives
     let reply: Data
@@ -113,9 +111,17 @@ final class ResolverProxy {
     // resolver was asked
     private var destinations: [String] = []
 
-    // the state of the relay
-    private var broken = false
-    private var lastArrival: Date?
+    // The state of one association of udp.
+    //
+    // The state is of the association and not of the proxy: the questions
+    // that come at the same time on one socket are the ones a proxy of
+    // mihomo loses, and every association has a socket of its own.
+    private final class Association {
+        let socket: Int32
+        var broken = false
+        var lastArrival: Date?
+        init(socket: Int32) { self.socket = socket }
+    }
 
     init(reply: Data) {
         self.reply = reply
@@ -143,38 +149,13 @@ final class ResolverProxy {
         }
         let controlPort = Int(UInt16(bigEndian: named.sin_port))
 
-        let relay = socket(AF_INET, SOCK_DGRAM, 0)
-        setsockopt(relay, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var relayLocal = sockaddr_in()
-        relayLocal.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        relayLocal.sin_family = sa_family_t(AF_INET)
-        relayLocal.sin_port = 0
-        relayLocal.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        withUnsafePointer(to: &relayLocal) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                _ = bind(relay, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        var relayNamed = sockaddr_in()
-        var relayLength = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &relayNamed) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                _ = getsockname(relay, generic, &relayLength)
-            }
-        }
-        let relayPort = Int(UInt16(bigEndian: relayNamed.sin_port))
-
         controlFD = control
-        relayFD = relay
         self.controlPort = controlPort
-        self.relayPort = relayPort
     }
 
     func start() {
         let control = Thread { [weak self] in self?.serveControl() }
         control.start()
-        let relay = Thread { [weak self] in self?.serveRelay() }
-        relay.start()
     }
 
     // how many datagrams came in
@@ -191,33 +172,74 @@ final class ResolverProxy {
         return destinations
     }
 
+    // The control connection of an association.
+    //
+    // Every connection is served by a thread of its own, and every one of
+    // them gets a socket of its own for the datagrams, the way a socks5 proxy
+    // does it: the address the proxy says in the answer of the request is the
+    // address of that socket, and the questions of one association do not go
+    // through the socket of another one.
+    //
+    // This proxy had one socket for all of them and served one connection at
+    // a time. The app asks every resolver at the same time and every one of
+    // them on an association of its own: the second association waited for
+    // the first one to be closed, and the question of the terminal waited
+    // with it. The wait was for ever, because nothing was going to close it.
     private func serveControl() {
         while true {
             let client = accept(controlFD, nil, nil)
             if client < 0 { continue }
-            var greeting = [UInt8](repeating: 0, count: 3)
-            _ = read(client, &greeting, greeting.count)
-            var answerBytes: [UInt8] = [0x05, 0x00]
-            _ = write(client, answerBytes, answerBytes.count)
-            var request = [UInt8](repeating: 0, count: 10)
-            _ = read(client, &request, request.count)
-            var replyBytes: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
-                                       UInt8((relayPort >> 8) & 0xFF), UInt8(relayPort & 0xFF)]
-            _ = write(client, replyBytes, replyBytes.count)
-            var scratch = [UInt8](repeating: 0, count: 64)
-            while read(client, &scratch, scratch.count) > 0 {}
-            close(client)
+            let worker = Thread { [weak self] in self?.serveAssociation(client) }
+            worker.start()
         }
     }
 
-    private func serveRelay() {
+    // One association of udp: the control connection and the socket that
+    // carries its datagrams.
+    private func serveAssociation(_ client: Int32) {
+        var greeting = [UInt8](repeating: 0, count: 3)
+        _ = read(client, &greeting, greeting.count)
+        var answerBytes: [UInt8] = [0x05, 0x00]
+        _ = write(client, answerBytes, answerBytes.count)
+        var request = [UInt8](repeating: 0, count: 10)
+        _ = read(client, &request, request.count)
+
+        // The socket of this association, and the address of it that goes
+        // back to the one that asked for it.
+        var yes: Int32 = 1
+        let relay = socket(AF_INET, SOCK_DGRAM, 0)
+        setsockopt(relay, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = 0
+        local.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        withUnsafePointer(to: &local) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                _ = bind(relay, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        var named = sockaddr_in()
+        var namedLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &named) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                _ = getsockname(relay, generic, &namedLength)
+            }
+        }
+        let port = Int(UInt16(bigEndian: named.sin_port))
+        var replyBytes: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                                   UInt8((port >> 8) & 0xFF), UInt8(port & 0xFF)]
+        _ = write(client, replyBytes, replyBytes.count)
+
+        // The datagrams of this association.
+        let association = Association(socket: relay)
         var buffer = [UInt8](repeating: 0, count: 65535)
         while true {
             var from = sockaddr_in()
             var length = socklen_t(MemoryLayout<sockaddr_in>.size)
             let n = withUnsafeMutablePointer(to: &from) { pointer -> Int in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    recvfrom(relayFD, &buffer, buffer.count, 0, generic, &length)
+                    recvfrom(relay, &buffer, buffer.count, 0, generic, &length)
                 }
             }
             guard n > 0 else { continue }
@@ -230,27 +252,29 @@ final class ResolverProxy {
             destinations.append(destination)
             countLock.unlock()
 
-            // Two questions that come at the same time are the two questions
-            // this proxy loses.
+            // Two questions that come at the same time on this socket are the
+            // two questions this proxy loses. The questions that come at the
+            // same time on another socket are none of its business.
             let now = Date()
-            if breaksOnOverlap, let last = lastArrival, now.timeIntervalSince(last) < 0.005 {
-                broken = true
+            if breaksOnOverlap, let last = association.lastArrival,
+               now.timeIntervalSince(last) < 0.005 {
+                association.broken = true
             }
-            lastArrival = now
-            if broken { continue }
+            association.lastArrival = now
+            if association.broken { continue }
 
             var out = Data(bytes[0..<head])
             out.append(reply)
             let payload = out
             let isAnswered = answering.isEmpty || answering.contains(destination)
             let delay = answerDelay
-            let fd = relayFD
+            let fd = relay
             var source = from
             let sourceLength = length
             DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
                 // the questions that came together are lost: the answer is not
                 // given any more
-                guard let self, !self.broken else { return }
+                guard let self, !association.broken else { return }
                 guard isAnswered else { return }
                 payload.withUnsafeBytes { raw in
                     guard let base = raw.baseAddress else { return }
@@ -460,13 +484,38 @@ func ask(_ name: String, wait: TimeInterval) -> (Data?, Int32) {
     return (Data(buffer[0..<received]), client)
 }
 
+// The road that speaks tls is pointed at an address where nobody listens.
+//
+// The question of the terminal below is about the way out through the tunnel
+// and the resolver of the policy behind it. On a machine where the road of
+// the network answers, the question is answered over tls before it reaches
+// the tunnel, and the tunnel is not tested at all. The test was written when
+// the resolver of the network was the only road, and it has said nothing
+// about the tunnel since.
+GatewayDNSChannel.tlsEndpointsForTest = [DNSOverTLS.Endpoint(address: "127.0.0.1",
+                                                               name: "127.0.0.1",
+                                                               port: 1)]
+// The words of the channel are worth hearing while the test runs: when the
+// question does not come back, the reason is in them.
+GatewayDNSChannel.logHandler = { message, level in
+    print("    [\(level)] \(message)")
+}
+
 let before = relayProxy.served
 let (answerBytes, client) = ask("www.google.com", wait: 10)
 check(answerBytes != nil, "the answer of the proxy comes back to the terminal")
-check(relayProxy.served == before + 1,
-      "the question goes to one resolver at a time")
-check(relayProxy.asked.first == "1.1.1.1",
-      "the first resolver of the policy is the one that was asked")
+// The resolvers of the policy are asked at the same time, every one of them
+// on an association of its own, and the answer that comes first is the
+// answer.
+//
+// The test was written when they were asked one after the other: the number
+// of the questions that went out was one, and the first resolver of the
+// policy was asked first. They are asked at the same time now, and the
+// question goes out to every one of them.
+check(relayProxy.served == before + policy.remoteResolvers.count,
+      "every resolver of the policy is asked (it went \(relayProxy.served - before) times, to \(relayProxy.asked))")
+check(Set(relayProxy.asked) == Set(policy.remoteResolvers),
+      "the resolvers of the policy are the ones that are asked")
 
 // one question, one answer: the answer of the second resolver is not given to
 // the terminal as well
@@ -487,11 +536,15 @@ if client >= 0 {
 
 // ---------------------------------------------------------------- one at a time
 
-print("the resolvers are asked one after the other:")
+print("the resolvers are asked at the same time:")
 
 // a proxy that answers only the second resolver: the first one is asked and
-// stays quiet, and the second one has to be asked after it
-let quietProxy = ResolverProxy(reply: answer("www.google.com", "142.250.185.78"))
+// stays quiet, and the answer of the second one is the answer
+//
+// The name is one of its own: the answer of the question before it is kept
+// for a while, and a question that is in the cache does not go to the proxy
+// at all.
+let quietProxy = ResolverProxy(reply: answer("www.quiet.example.com", "142.250.185.78"))
 quietProxy.answering = ["8.8.8.8"]
 quietProxy.start()
 let quietSocks = ProxyEndpoint(id: "203", name: "Quiet socks5", type: "socks5",
@@ -500,16 +553,23 @@ let quietSocks = ProxyEndpoint(id: "203", name: "Quiet socks5", type: "socks5",
 GatewayDNSChannel.apply(policy: policy, proxies: [quietSocks])
 plane.update(rules: [], proxies: [quietSocks], chains: [:])
 
-let (quietAnswer, quietClient) = ask("www.google.com", wait: 6)
+let (quietAnswer, quietClient) = ask("www.quiet.example.com", wait: 6)
 if quietClient >= 0 { Darwin.close(quietClient) }
 check(quietAnswer != nil,
       "the answer of the second resolver comes back to the terminal")
-check(quietProxy.asked == ["1.1.1.1", "8.8.8.8"],
-      "the resolver that is quiet is asked first, and the next one after it")
+// The order the two questions went out in is not the order of the list: they
+// go out at the same time, each one on an association of its own.
+check(Set(quietProxy.asked) == Set(policy.remoteResolvers),
+      "both resolvers of the policy are asked, the quiet one among them")
 
-// a proxy that loses the questions that come at the same time, the way the
-// proxy of mihomo loses them
-let lossyProxy = ResolverProxy(reply: answer("www.google.com", "142.250.185.78"))
+// A proxy that loses the questions that come at the same time on one socket,
+// the way the proxy of mihomo loses them.
+//
+// The two questions go out at the same time, and they go out on two sockets,
+// one for every resolver. The proxy loses the questions that come together on
+// one socket, and these do not come together on one socket: the answer comes
+// back all the same.
+let lossyProxy = ResolverProxy(reply: answer("www.lossy.example.com", "142.250.185.78"))
 lossyProxy.breaksOnOverlap = true
 lossyProxy.start()
 let lossySocks = ProxyEndpoint(id: "204", name: "Lossy socks5", type: "socks5",
@@ -518,12 +578,12 @@ let lossySocks = ProxyEndpoint(id: "204", name: "Lossy socks5", type: "socks5",
 GatewayDNSChannel.apply(policy: policy, proxies: [lossySocks])
 plane.update(rules: [], proxies: [lossySocks], chains: [:])
 
-let (lossyAnswer, lossyClient) = ask("www.google.com", wait: 6)
+let (lossyAnswer, lossyClient) = ask("www.lossy.example.com", wait: 6)
 if lossyClient >= 0 { Darwin.close(lossyClient) }
 check(lossyAnswer != nil,
       "the answer comes back even from a proxy that loses the questions that come together")
-check(lossyProxy.served == 1,
-      "only one question goes out at a time")
+check(lossyProxy.served == policy.remoteResolvers.count,
+      "every resolver is asked on an association of its own")
 
 GatewayDNSChannel.apply(policy: policy, proxies: [socks])
 plane.update(rules: [], proxies: [socks], chains: [:])
