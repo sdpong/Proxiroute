@@ -176,10 +176,18 @@ final class GatewayDNSBridge {
             GatewayDNSChannel.sayAlways("The dns of this app has no resolver that speaks tls: the name is not asked")
             return nil
         }
-        // The resolvers are asked in two steps: the first one alone, the way
-        // it was always asked, and the rest at the same time when it does not
-        // answer. Asked one after the other, a closed road costs the time of
-        // all of them before it is certain that nobody answers.
+        // The resolvers are asked at the same time, every one of them on a
+        // connection of its own, and the answer that comes first is the answer.
+        //
+        // Asked in two steps - the first one alone, the rest after it - a
+        // closed road costs two waits: a second and a tenth of a second for
+        // the first one and another second for the rest of them. The first
+        // question of the app paid both of them, and it paid them before the
+        // tunnel was even opened.
+        //
+        // Asked at the same time, the wait is the time of one of them. The
+        // tunnel of the door already works this way, and the extension has
+        // worked this way for a long time.
         //
         // When the road was found closed a moment ago, it is not asked at all:
         // the check that says whether it is still closed goes on in the
@@ -188,10 +196,14 @@ final class GatewayDNSBridge {
         let first: (answer: Data, endpoint: DNSOverTLS.Endpoint)?
         if closed {
             first = nil
+            GatewayDoorTLSCosts.shared.noteSkipped()
         } else {
-            first = DNSOverTLS.askFirstThenRest(query: question, endpoints: endpoints,
-                                                 timeout: GatewayDNSBridge.resolverWait,
-                                                 restTimeout: GatewayDNSBridge.resolverRestWait)
+            let mark0 = Date()
+            first = DNSOverTLS.askFirst(query: question, endpoints: endpoints,
+                                        timeout: GatewayDNSBridge.resolverWait)
+            GatewayDoorTLSCosts.shared.noteAsked(seconds: Date().timeIntervalSince(mark0),
+                                                  answered: first != nil)
+            GatewayDoorTLSCosts.shared.sayStatusIfDue()
         }
         if let first {
             DNSOverTLS.noteRoadOpen()
@@ -556,6 +568,85 @@ final class GatewayDNSBridge {
             return (-1, 0)
         }
         return (fd, Int(UInt16(bigEndian: actual.sin_port)))
+    }
+}
+
+// What the road of the resolvers that speak tls cost the door.
+//
+// The extension has had this book for a long time: it says how much the
+// opening of the connection, the waiting for the answer and the closing of it
+// cost. The app had nothing, and the first question of the app was a black
+// box: three and a third seconds, and nobody could say which part of it was
+// what.
+//
+// The line is said every time the road is asked. The road is asked rarely:
+// once when the app starts, and again when the memory that says it is closed
+// is over. The tunnel of the door is asked many times a minute, and its line
+// is said every ten questions.
+final class GatewayDoorTLSCosts {
+    static let shared = GatewayDoorTLSCosts()
+
+    // how many of the last questions are kept
+    private let limit = 200
+
+    private let lock = NSLock()
+    // the questions that asked the road
+    private var questions = 0
+    // the ones the road answered
+    private var answered = 0
+    // the ones the road did not answer
+    private var noAnswer = 0
+    // the ones that did not even ask: the road was believed to be closed
+    private var skipped = 0
+    // how long the wait for the road took
+    private var waits: [Double] = []
+
+    private init() {}
+
+    // The road was asked, and it answered or it did not.
+    func noteAsked(seconds: TimeInterval, answered: Bool) {
+        lock.lock()
+        questions += 1
+        if answered {
+            self.answered += 1
+        } else {
+            noAnswer += 1
+        }
+        waits.append(seconds * 1000)
+        if waits.count > limit { waits.removeFirst() }
+        lock.unlock()
+    }
+
+    // The road was not asked: it was believed to be closed.
+    func noteSkipped() {
+        lock.lock()
+        skipped += 1
+        lock.unlock()
+    }
+
+    // The line of the road.
+    func sayStatusIfDue() {
+        lock.lock()
+        let line = GatewayDoorTLSCosts.summary(questions: questions, answered: answered,
+                                               noAnswer: noAnswer, skipped: skipped,
+                                               waits: waits)
+        lock.unlock()
+        AppLog.write(line)
+    }
+
+    private static func summary(questions: Int, answered: Int, noAnswer: Int,
+                                 skipped: Int, waits: [Double]) -> String {
+        return "DNS door tls: \(questions) question(s) went to the road that speaks tls, "
+            + "\(answered) were answered, the wait " + describe(waits)
+            + ", \(noAnswer) question(s) got no answer"
+            + ", \(skipped) question(s) did not ask because the road was believed closed"
+    }
+
+    private static func describe(_ values: [Double]) -> String {
+        guard !values.isEmpty else { return "no question yet" }
+        let sorted = values.sorted()
+        return "\(values.count) question(s), \(Int(sorted[sorted.count / 2])) ms at the middle, "
+            + "\(Int(sorted.last ?? 0)) ms at the most"
     }
 }
 
