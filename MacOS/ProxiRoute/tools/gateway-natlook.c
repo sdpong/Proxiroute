@@ -605,6 +605,8 @@ static void relay(int a, int b) {
         if (open_a) FD_SET(a, &read_set);
         if (open_b) FD_SET(b, &read_set);
         int maxfd = (a > b ? a : b) + 1;
+        /* It waits for ever on purpose: the relay has to keep going until
+           one of the two sides stops, and the loop ends there. */
         if (select(maxfd, &read_set, NULL, NULL, NULL) < 0) {
             if (errno == EINTR) continue;
             break;

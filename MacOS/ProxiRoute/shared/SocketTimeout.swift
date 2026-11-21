@@ -37,14 +37,34 @@ enum SocketTimeout {
     // anybody who asked for a moment meant.
     static let smallest = timeval(tv_sec: 0, tv_usec: 1000)
 
+    // The biggest wait that can be given.
+    //
+    // The number is cut down *before* it is turned into an integer, because
+    // a number that is too big to be an integer traps the program:
+    // Int(Double.infinity) is a fatal error, and so is Int(1e308).
+    //
+    // That was not found by reading. The check of the round 66 asked the rule
+    // what it does with a wait that nobody writes down on purpose - an
+    // infinity, a number too big to be an integer - and the rule answered
+    // with a crash. A program that traps on the way out of a dns question is
+    // worse than a program that waits a long time.
+    //
+    // Sixty-eight years is long enough for anything that is really asked for,
+    // and it is a number the kernel can take.
+    static let biggestSeconds = TimeInterval(Int32.max)
+
     // The time of a wait, as the kernel reads it.
     //
     // The seconds are kept and the fraction of a second is kept with them:
     // a timeout of eight tenths of a second is eight tenths of a second,
     // and not a wait for ever.
+    //
+    // Every number goes through here, and every number comes out as a wait
+    // that is not a wait for ever and does not trap the program.
     static func timeValue(_ seconds: TimeInterval) -> timeval {
         guard seconds > 0 else { return smallest }
-        let micro = Int((seconds * 1_000_000).rounded(.up))
+        let capped = min(seconds, biggestSeconds)
+        let micro = Int((capped * 1_000_000).rounded(.up))
         guard micro > 0 else { return smallest }
         return timeval(tv_sec: micro / 1_000_000, tv_usec: Int32(micro % 1_000_000))
     }
@@ -54,9 +74,13 @@ enum SocketTimeout {
     // A poll counts in milliseconds, so a wait of half a millisecond is a wait
     // of nothing to it. The smallest wait that is still a wait is a
     // millisecond, and a wait of less than that is rounded up to it.
+    //
+    // The same as above: the number is cut down before it is turned into an
+    // integer, so that a number that is too big cannot trap the program.
     static func milliseconds(_ seconds: TimeInterval) -> Int32 {
         guard seconds > 0 else { return 1 }
-        let milli = Int((seconds * 1000).rounded(.up))
+        let capped = min(seconds, biggestSeconds)
+        let milli = Int((capped * 1000).rounded(.up))
         guard milli > 0 else { return 1 }
         return Int32(min(milli, Int(Int32.max)))
     }

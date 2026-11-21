@@ -47,6 +47,10 @@ NEW_BOOK="$TMP/the_book_of_the_tests.new.txt"
 CHECKS=0
 LOST=0
 MISSING=0
+# How many things the tests really checked this time: the number of the lines
+# they said. The book counts the places where the checks are made, and this
+# is the number of the outcomes.
+SAID=0
 
 # The book of the tests, and the two functions in it.
 . "$HERE/the_book.sh"
@@ -70,6 +74,12 @@ export PROXIRoute_HELPER="$HERE/../../ProxiRoute/helper/GatewayFilter.swift"
 export PROXIRoute_HELPER_DIR="$HERE/../../ProxiRoute/helper"
 # the sources of the extension, for the tests that read them.
 export PROXIRoute_EXTENSION="$HERE/../../ProxiRoute/extension"
+# the tools of the program, for the tests that read them.
+#
+# The tools are the program too: they are made of the same source and they
+# wait like the rest of it does. They were not looked at until the round 66,
+# and one select of them waits for ever.
+export PROXIRoute_TOOLS="$HERE/../../ProxiRoute/tools"
 # the sources that both of them have, for the tests that read them.
 export PROXIRoute_SHARED="$HERE/../../ProxiRoute/shared"
 
@@ -118,7 +128,7 @@ run_test() {   # <test file> <extension sources...>
     fi
     BUILT=$((BUILT + 1))
     # The answer of the test is kept, so that the number of the things it
-    # checked can be counted.
+    # said can be counted.
     if "$TMP/test" > "$TMP/out.txt" 2>&1; then
         PASSED=$((PASSED + 1))
     else
@@ -126,8 +136,28 @@ run_test() {   # <test file> <extension sources...>
         FAILED=$((FAILED + 1))
     fi
     cat "$TMP/out.txt"
-    local checks
-    checks=$(grep -c "^[[:space:]]*ok[[:space:]]" "$TMP/out.txt")
+    # The book counts the places where the test checks something, and not the
+    # lines it said.
+    #
+    # The lines move with the data: the test of the texts of the program says
+    # a line for every text of the table of them, and the table grows and
+    # shrinks with the texts. A book that counts the lines says that the test
+    # lost a check when a text was taken away, and the test did not lose
+    # anything. The places where the checks are made do not move like that.
+    #
+    # The number of the lines is kept too, and it is said at the end: it is
+    # how many things the tests really checked this time.
+    local checks said
+    checks=$(perl "$HERE/count_the_checks.pl" "$HERE/$test")
+    if [ -z "$checks" ]; then
+        echo "!!! the checks of $test could not be counted"
+        NOT_BUILT=$((NOT_BUILT + 1))
+        old=$(awk -v n="$test" '$1 == n { print $2 }' "$OLD_BOOK" | head -1)
+        echo "$test ${old:-0}" >> "$NEW_BOOK"
+        return 0
+    fi
+    said=$(grep -c "^[[:space:]]*ok[[:space:]]" "$TMP/out.txt")
+    SAID=$((SAID + said))
     echo "$test $checks" >> "$NEW_BOOK"
 }
 
@@ -215,25 +245,28 @@ run_test loginstart_tests.swift "$APP/UpstreamWait.swift" "$APP/ToolRunner.swift
 run_test profilesafety_tests.swift
 run_test interfacelist_tests.swift "$APP/InterfaceList.swift"
 run_shared_test sockettimeout_tests.swift
+# The numbers that reach a socket or a poll.
+#
+# The rule of the time of a wait is in one place and everything that waits
+# goes through it: the test above keeps that shape. This one reads the
+# numbers that really reach it out of the source, one call at a time, and
+# asks the rule what it does with the numbers that nobody writes down on
+# purpose.
+run_shared_test sockettimeoutvalues_tests.swift
 
 # The book of the tests.
 #
-# The old book says how many things each test checked the last time it ran.
-# The new book says how many things it checked now. The two are compared:
+# The old book says how many places each test checked the last time it ran.
+# The new book says how many places it checks now. The two are compared:
 # a test that checks fewer things has lost something, and a test that is not
 # run at all has been left behind. Neither of them is a test that fails:
 # they are tests that quietly do less.
 echo ""
 echo "=== the book of the tests ==="
-# The old book says how many things each test checked the last time it ran.
-# The new book says how many things it checked now. The two are compared:
-# a test that checks fewer things has lost something, and a test that is not
-# run at all has been left behind. Neither of them is a test that fails:
-# they are tests that quietly do less.
 book_compare "$OLD_BOOK" "$NEW_BOOK" "$ONLY"
-echo "  the checks that were made:  $CHECKS"
-echo "  the checks that were lost:   $LOST"
-echo "  the tests that are gone:     $MISSING"
+echo "  the places where the checks are made: $CHECKS"
+echo "  the checks that were lost:           $LOST"
+echo "  the tests that are gone:             $MISSING"
 
 if [ -z "$ONLY" ]; then
   # the new book is written down, so that the next run has something to
@@ -252,7 +285,8 @@ echo "=== the summary ==="
 echo "  the tests that were built and passed: $PASSED"
 echo "  the tests that were built and failed: $FAILED"
 echo "  the tests that did not build:         $NOT_BUILT"
-echo "  the checks that were made:            $CHECKS"
+echo "  the places where the tests check:     $CHECKS"
+echo "  the things the tests said:            $SAID"
 if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ] && [ "$LOST" = "0" ] && [ "$MISSING" = "0" ]; then
     echo "=== every logic test of the list passed ==="
     exit 0

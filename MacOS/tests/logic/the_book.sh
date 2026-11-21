@@ -1,10 +1,10 @@
 #!/bin/bash
 # The book of the tests.
 #
-# Every test says how many things it checked, and the numbers are written
-# down in a file that lives in the repository. The next run compares itself
-# with that file: a test that checks fewer things than it used to has lost
-# something, and that is worth knowing even when it is still green.
+# Every test has places where it checks something, and the numbers are
+# written down in a file that lives in the repository. The next run compares
+# itself with that file: a test that checks fewer things than it used to has
+# lost something, and that is worth knowing even when it is still green.
 #
 # It happened here: the run used to stop at the first test that failed, so
 # the seventy tests behind it were never reached, and the ones that did not
@@ -67,7 +67,7 @@ book_compare() {
 book_write() {
   local new="$1" book="$2"
   {
-    echo "# The book of the tests: how many things each test checked."
+    echo "# The book of the tests: how many places each test checks."
     echo "# The runner writes this file after every run and compares itself with"
     echo "# the file that was there before. A test that checks fewer things than"
     echo "# it used to has lost something, and that is worth knowing even when"

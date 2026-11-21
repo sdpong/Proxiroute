@@ -283,7 +283,49 @@ let knownKinds = ["swift", "c", "h"]
 // The kinds of file that are code and that the scan does not know yet.
 let kindsThatAreCode = ["m", "mm", "cpp", "cc", "cxx"]
 
+// The path of a file or a folder, absolute.
+//
+// The runner names the folders of source with paths that may be relative,
+// and a relative path is not a place where the program can be looked at: the
+// check of the round 66 found nothing at all for a whole day because of it,
+// and it said that everything was fine.
+func absolutePath(of path: String) -> String {
+    if path.hasPrefix("/") { return (path as NSString).standardizingPath }
+    let here = FileManager.default.currentDirectoryPath
+    return (((here as NSString).appendingPathComponent(path)) as NSString).standardizingPath
+}
+
+// The files of source of a folder, and the files of a kind of code that the
+// scan does not know.
+//
+// The walk goes into the folders of the folder: a folder of source may hold
+// its source one folder deeper, and the tools of the program are made that
+// way. A folder that holds no source at any depth is not a folder of source.
+func files(of folder: URL) -> (source: [URL], unknown: [String]) {
+    var source: [URL] = []
+    var unknown: [String] = []
+    guard let items = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+        return (source, unknown)
+    }
+    for item in items {
+        let path = folder.appendingPathComponent(item)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path.path, isDirectory: &isDirectory) else { continue }
+        if isDirectory.boolValue {
+            let inside = files(of: path)
+            source.append(contentsOf: inside.source)
+            unknown.append(contentsOf: inside.unknown)
+            continue
+        }
+        let kind = (item as NSString).pathExtension
+        if knownKinds.contains(kind) { source.append(path) }
+        else if kindsThatAreCode.contains(kind) { unknown.append(path.path) }
+    }
+    return (source, unknown)
+}
+
 var dirs: [URL] = []
+var namedFolders: [URL] = []
 var sources: [URL] = []
 var kindsNotKnown: [String] = []
 for (key, value) in ProcessInfo.processInfo.environment
@@ -292,18 +334,106 @@ for (key, value) in ProcessInfo.processInfo.environment
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: value, isDirectory: &isDirectory),
           isDirectory.boolValue else { continue }
-    guard let items = try? FileManager.default.contentsOfDirectory(atPath: value) else { continue }
-    let code = items.filter { knownKinds.contains(($0 as NSString).pathExtension) }
+    let url = URL(fileURLWithPath: absolutePath(of: value))
+    let found = files(of: url)
+    kindsNotKnown.append(contentsOf: found.unknown.map { "\(key)/\($0)" })
+    namedFolders.append(url)
     // a folder that holds no source is not a folder of source
-    guard !code.isEmpty else { continue }
-    for item in items {
-        guard kindsThatAreCode.contains((item as NSString).pathExtension) else { continue }
-        kindsNotKnown.append("\(key)/\(item)")
-    }
-    let url = URL(fileURLWithPath: value)
+    guard !found.source.isEmpty else { continue }
     dirs.append(url)
-    sources.append(contentsOf: code.map { url.appendingPathComponent($0) })
+    sources.append(contentsOf: found.source)
 }
+
+// Every folder of source of the program has to be named by the runner.
+//
+// A folder of source that nobody names is a folder of source that nobody
+// looks at, and the tools of the program were exactly that until the round
+// 66 named them.
+//
+// The folders that are not source are the ones that the repository itself
+// says are not source: the ones that are in the .gitignore. The build
+// products live in those, and a build product that holds a generated file
+// that looks like source is not a folder of source.
+
+// The folder that holds all the folders of source: the program itself.
+//
+// The path is cut on the slash with components(separatedBy:) and not with
+// split(separator:): the second one drops the empty part in front of the
+// first slash, and the path loses the slash that says it is absolute. The
+// check then looked for the folders of the program in a place that does not
+// exist, found nothing, and said that everything was fine.
+func commonFolder(of paths: [String]) -> String {
+    guard var parts = paths.first?.components(separatedBy: "/") else { return "" }
+    for path in paths.dropFirst() {
+        let other = path.components(separatedBy: "/")
+        var same = 0
+        while same < parts.count && same < other.count && parts[same] == other[same] { same += 1 }
+        parts = Array(parts[0 ..< same])
+    }
+    return parts.joined(separator: "/")
+}
+
+// The .gitignore of the repository, and the folder that holds it.
+//
+// The .gitignore is found by walking up from the program: it is the place
+// where the repository says what is not source, and it is a file of the
+// repository, so it is there in a copy of the repository too.
+func theGitIgnore(of folder: String) -> (root: String, paths: [String]) {
+    var here = folder
+    for _ in 0 ..< 6 {
+        let file = (here as NSString).appendingPathComponent(".gitignore")
+        if FileManager.default.fileExists(atPath: file) {
+            var paths: [String] = []
+            let text = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
+            for line in text.split(separator: "\n") {
+                var pattern = String(line).trimmingCharacters(in: .whitespaces)
+                if pattern.isEmpty || pattern.hasPrefix("#") { continue }
+                if pattern.hasSuffix("/**") { pattern = String(pattern.dropLast(3)) }
+                guard pattern.hasSuffix("/") else { continue }
+                pattern = String(pattern.dropLast())
+                if pattern.contains("*") || pattern.contains("?") { continue }
+                paths.append(pattern)
+            }
+            return (here, paths)
+        }
+        let parent = (here as NSString).deletingLastPathComponent
+        if parent == here || parent.isEmpty { break }
+        here = parent
+    }
+    return (folder, [])
+}
+
+let programRoot = commonFolder(of: namedFolders.map { $0.deletingLastPathComponent().path })
+let gitIgnore = theGitIgnore(of: programRoot)
+
+var foldersNotLookedAt: [String] = []
+var programRootWasRead = false
+if !programRoot.isEmpty,
+   let items = try? FileManager.default.contentsOfDirectory(atPath: programRoot) {
+    programRootWasRead = true
+    for item in items {
+        let path = (programRoot as NSString).appendingPathComponent(item)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { continue }
+        // is it named by the runner?
+        if namedFolders.contains(where: { $0.standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path }) {
+            continue
+        }
+        // does it hold source?
+        let found = files(of: URL(fileURLWithPath: path))
+        guard !found.source.isEmpty else { continue }
+        // is it a build product? the repository says so
+        let relative = path.hasPrefix(gitIgnore.root + "/")
+            ? String(path.dropFirst(gitIgnore.root.count + 1))
+            : item
+        if gitIgnore.paths.contains(where: { relative == $0 || relative.hasPrefix($0 + "/") }) { continue }
+        foldersNotLookedAt.append("\(item) (in \(relative))")
+    }
+}
+ok("every folder of source of the program is named by the runner"
+   + (foldersNotLookedAt.isEmpty ? "" : ": " + foldersNotLookedAt.joined(separator: " | ")),
+   foldersNotLookedAt.isEmpty && programRootWasRead)
 
 ok("the sources of the program are there", sources.count > 100)
 ok("the folders of source that the runner names are the folders that are looked at",
@@ -714,6 +844,8 @@ let forEverWaits = [
     try! NSRegularExpression(pattern: "\\.wait\\s*\\(\\s*timeout:\\s*\\.distantFuture"),
     try! NSRegularExpression(pattern: "RunLoop\\.main\\.run\\s*\\(\\s*\\)"),
 ]
+// select(nfds, readfds, writefds, exceptfds, timeout)
+let selectCalls = try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])select\\s*\\(")
 
 for file in sources {
     let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
@@ -797,6 +929,36 @@ for file in sources {
             otherWaits.append("\(file.lastPathComponent): \(call) waits for ever and it does not say that it does so on purpose")
         }
     }
+
+    // The select of the c.
+    //
+    // A select has five arguments and the last one is the limit of the wait:
+    // NULL means that there is no limit at all, and the select waits for
+    // ever. A limit is a timeval, and the seconds of it are looked at where
+    // they are written down, like the seconds of a socket.
+    //
+    // The select was not looked at at all until the round 66, and the tools
+    // of the program were not looked at either: one select of the tools
+    // waits for ever, and nobody knew.
+    if file.pathExtension == "c" || file.pathExtension == "h" {
+        for match in selectCalls.matches(in: text, range: range) {
+            guard isCall(text, at: match.range.location) else { continue }
+            guard !isCommentLine(text, at: match.range.location) else { continue }
+            let args = arguments(of: text, after: match.range.upperBound)
+            guard args.count == 5 else { continue }
+            let limit = args[4]
+            // no limit at all
+            if limit == "NULL" {
+                if hasForEverMarker(before: match.range.location, in: text) { continue }
+                otherWaits.append("\(file.lastPathComponent): a select waits for ever and it does not say that it does so on purpose")
+                continue
+            }
+            // a limit that is a timeval: its seconds are looked at where
+            // they are written down
+            if limit.hasPrefix("&") { continue }
+            otherWaits.append("\(file.lastPathComponent): a select with a limit that is not a timeval: \(limit)")
+        }
+    }
 }
 ok("no place of the program waits in a way that was not thought of\(otherWaits.isEmpty ? "" : ": " + otherWaits.joined(separator: " | "))", otherWaits.isEmpty)
 print("  the waits of swift that are given a number: \(allNumberWaits)")
@@ -840,6 +1002,41 @@ func argument(of text: String, after position: Int) -> String {
         index += 1
     }
     return result.trimmingCharacters(in: .whitespaces)
+}
+
+// The arguments of a call, from the place after the bracket that opens it.
+//
+// The brackets that are inside the arguments are counted, so that a comma
+// that is inside one of them does not end an argument.
+func arguments(of text: String, after position: Int) -> [String] {
+    var result: [String] = []
+    var current = ""
+    var depth = 0
+    var index = position
+    while index < text.count {
+        let character = text[text.index(text.startIndex, offsetBy: index)]
+        if character == "(" {
+            depth += 1
+            if depth == 1 { index += 1; continue }
+        }
+        if character == ")" {
+            depth -= 1
+            if depth == 0 {
+                result.append(current.trimmingCharacters(in: .whitespaces))
+                return result
+            }
+        }
+        if character == "," && depth == 1 {
+            result.append(current.trimmingCharacters(in: .whitespaces))
+            current = ""
+            index += 1
+            continue
+        }
+        current.append(character)
+        index += 1
+    }
+    result.append(current.trimmingCharacters(in: .whitespaces))
+    return result
 }
 
 // The numbers that a name is given in a file.
@@ -1013,6 +1210,62 @@ ok("no wait of swift waits for nothing\(badMoments.isEmpty ? "" : ": " + badMome
 print("  the waits of swift that are given a moment: \(allMoments)")
 print("  the waits of swift that do not wait at all: \(immediateMoments.count)")
 print("  the waits of swift whose number is worked out at the time: \(unknownMoments.count)")
+
+// The shapes of waiting in swift that are not looked at.
+//
+// The check looks at the waits that are given a number or a moment in time.
+// The other shapes of waiting are written down here, with the reason why they
+// are not looked at, so that nobody has to guess whether they are looked at
+// or not.
+//
+//   await …                 the limit of the wait is inside the function that
+//                           is waited for, and there is no number in it to
+//                           look at.
+//   lock()                  a lock is a mutex and not a wait of a length of
+//                           time: it waits for the lock to be let go.
+//   Timer.scheduledTimer    it sets an alarm and does not wait.
+//
+// The number of each of them is said out loud every time the check runs, so
+// that a change of it is seen. The number is **not** written down here: a
+// number that is written down is a number that somebody has to keep up to
+// date, and the round 55 said that those are the numbers that are forgotten.
+//
+// The locks are the ones that are not looked at: a lock is a mutex and not a
+// wait of a length of time. A deadlock is a wait too, and that is another
+// thing to look at, and it is not looked at yet.
+let notLookedAt = [
+    ("\\bawait\\b", "await", "the limit of the wait is inside the function that is waited for"),
+    ("\\.lock\\s*\\(\\s*\\)", ".lock()", "a lock is a mutex and not a wait of a length of time"),
+    ("Timer\\.scheduledTimer", "Timer.scheduledTimer", "it sets an alarm and does not wait"),
+]
+
+// The patterns that look at the waits.
+let judgedPatterns = numberWaits + timespecWaits + forEverWaits
+    + momentWaits.map { $0.pattern } + [selectCalls]
+
+var bothJudgedAndNot: [String] = []
+for (shape, sample, why) in notLookedAt {
+    let pattern = try! NSRegularExpression(pattern: shape)
+    var count = 0
+    for file in sources {
+        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        count += pattern.numberOfMatches(in: text, range: range)
+    }
+    print("  the waits of the shape '\(shape)' are not looked at: \(count) (\(why))")
+    // a shape that is looked at and written down as not looked at is a shape
+    // that two lists say two things about
+    let sampleRange = NSRange(location: 0, length: (sample as NSString).length)
+    for judged in judgedPatterns {
+        if judged.firstMatch(in: sample, range: sampleRange) != nil {
+            bothJudgedAndNot.append("\(shape) is looked at and is written down as not looked at")
+            break
+        }
+    }
+}
+ok("no shape of waiting is looked at and written down as not looked at"
+   + (bothJudgedAndNot.isEmpty ? "" : ": " + bothJudgedAndNot.joined(separator: " | ")),
+   bothJudgedAndNot.isEmpty)
 
 // And the rule is in one place.
 ok("the rule of the time of a wait is in one place",
