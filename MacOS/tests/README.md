@@ -8,6 +8,7 @@ There are two kinds:
 | | needs | time |
 |---|---|---|
 | **Logic tests** (`logic/run.sh`) | the Xcode command line tools | seconds |
+| **Load probe** (`load-probe/probe.py`) | the extension installed, python 3 | as long as the run |
 | **End-to-end tests** (`pbtest.py`) | the app installed, the system extension approved, the test profile imported, internet | about 5 minutes (+2.5 with `--slow`) |
 
 The end-to-end tests cannot run on a GitHub-hosted runner: macOS asks a person to approve the system extension
@@ -21,6 +22,17 @@ and the network configuration. Run them locally, or on a dedicated Mac where bot
 
 Compiles `matcher_tests.swift` (rule matching: process, host, domain and port patterns) and `dnsmap_tests.swift`
 (the IP to name map, the 5 minute name age, the safe-hostname check) against the real extension sources and runs them.
+
+## Load probe
+
+```
+./load-probe/probe.py --ip <the address of this machine> --pool names.txt --out results.tsv --gap 0.15
+```
+
+Asks the machine a fixed number of times at a fixed rate, so the load is the
+same in every window, and writes down per question how long it waited and what
+came back. It is what the diagnosis report used to compare the two ways the
+extension can walk the road that speaks TLS under two hundred questions.
 
 ## End-to-end tests
 
