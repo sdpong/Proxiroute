@@ -647,9 +647,25 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 first = nil
                 self.roads.skipTLS()
             } else {
-                first = DNSOverTLS.askFirstThenRest(query: query, endpoints: endpoints,
-                                                    timeout: DNSProxyProvider.tlsWait,
-                                                    restTimeout: DNSProxyProvider.tlsRestWait)
+                // The resolvers are asked at the same time, every one of them
+                // on a connection of its own, and the answer that comes first
+                // is the answer.
+                //
+                // They were asked in two steps: the first one alone with a
+                // second and a tenth of a second, the rest of them after it
+                // with eight tenths of a second. A road that is closed cost
+                // both of those waits - two seconds and a tenth of a second -
+                // and the extension has no road of its own to fall back on
+                // but the one of the other side of the world, which is slower.
+                // Every question that found the road closed paid those two
+                // seconds before it went to the other side of the world.
+                //
+                // Asked at the same time, the wait is the wait of one of them,
+                // and the wait ends with the last connection and not a moment
+                // later.
+                first = DNSOverTLS.askFirst(query: query, endpoints: endpoints,
+                                            timeout: DNSProxyProvider.tlsWait,
+                                            untilAllGiveUp: true)
                 self.roads.addTLS(Date().timeIntervalSince(tlsStart) * 1000)
             }
             guard let first else {
@@ -759,19 +775,12 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // nine milliseconds on the 20th of November 2026, and the whole question
     // came back in less than twenty.
     //
-    // The first resolver is asked alone, with this time, and the others are
-    // asked at the same time with the time below. It was a second and a half
-    // for every resolver in turn: with six resolvers a road that is closed
-    // cost nine seconds before it was certain that nobody answers.
+    // All of them are asked at the same time now, every one of them on a
+    // connection of its own, and this is the time of all of them together.
+    // It was a second and a half for every resolver in turn: with six
+    // resolvers a road that is closed cost nine seconds before it was certain
+    // that nobody answers.
     private static let tlsWait: TimeInterval = 1.2
-
-    // How long the rest of the resolvers are given, when they are asked at the
-    // same time.
-    //
-    // They are asked at the same time, so the wait is the time of one of them
-    // and not the time of all of them. It is shorter than the wait of the
-    // first one, because the first one has already had its share.
-    private static let tlsRestWait: TimeInterval = 0.8
 
     // how often the same thing is said in the log
     private static let sayInterval: TimeInterval = 30
