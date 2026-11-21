@@ -247,68 +247,117 @@ if let (fd, _) = udpSocketWaiting(0.5) {
 // variable is a time that can be rounded down to nothing, and a time of
 // nothing is a wait for ever.
 //
-// The helper is in this list too. It was not in it before, and a place that
-// is not looked at is a place that nobody looks at: the helper is a program
-// of its own, it opens sockets of its own, and it waits on them of its own.
-let sharedDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_SHARED"] ?? "")
-let extensionDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? "")
-let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? "")
-let helperDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_HELPER_DIR"] ?? "")
-
-// The places that are looked at are the ones that are there.
+// The places that are looked at are the ones the runner names.
 //
-// An empty path is not a place: the empty path of a file url is the folder
-// the test is run from, and a folder that happens to hold some swift files
-// would look like a place that was looked at.
+// The runner names them with variables that begin with PROXIRoute_, and every
+// one of them that is a folder of source is looked at. There is no list here
+// to keep up to date: a folder of source is looked at the moment the runner
+// names it, and one that is named and not looked at cannot happen.
+//
+// What is written down here is not a list of the places but the things that
+// have to be there: the rule, the extension, the app and the helper. Those
+// have to be looked at, and if one of them is ever left out of the runner,
+// this says so.
+//
+// The c of the helper is looked at too. It was not before, and a place that
+// is not looked at is a place that nobody looks at.
+let knownKinds = ["swift", "c", "h"]
+// The kinds of file that are code and that the scan does not know yet.
+let kindsThatAreCode = ["m", "mm", "cpp", "cc", "cxx"]
+
 var dirs: [URL] = []
-for (url, path) in [(sharedDir, ProcessInfo.processInfo.environment["PROXIRoute_SHARED"] ?? ""),
-                     (extensionDir, ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? ""),
-                     (appDir, ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? ""),
-                     (helperDir, ProcessInfo.processInfo.environment["PROXIRoute_HELPER_DIR"] ?? "")] {
-    guard !path.isEmpty else { continue }
-    var isDirectory: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
-          isDirectory.boolValue else { continue }
-    dirs.append(url)
-}
-
 var sources: [URL] = []
-for dir in dirs {
-    guard let items = try? FileManager.default.contentsOfDirectory(at: dir,
-                                                                  includingPropertiesForKeys: nil) else {
-        continue
+var kindsNotKnown: [String] = []
+for (key, value) in ProcessInfo.processInfo.environment
+    .filter({ $0.key.hasPrefix("PROXIRoute_") })
+    .sorted(by: { $0.key < $1.key }) {
+    var isDirectory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: value, isDirectory: &isDirectory),
+          isDirectory.boolValue else { continue }
+    guard let items = try? FileManager.default.contentsOfDirectory(atPath: value) else { continue }
+    let code = items.filter { knownKinds.contains(($0 as NSString).pathExtension) }
+    // a folder that holds no source is not a folder of source
+    guard !code.isEmpty else { continue }
+    for item in items {
+        guard kindsThatAreCode.contains((item as NSString).pathExtension) else { continue }
+        kindsNotKnown.append("\(key)/\(item)")
     }
-    sources.append(contentsOf: items.filter { $0.pathExtension == "swift" })
+    let url = URL(fileURLWithPath: value)
+    dirs.append(url)
+    sources.append(contentsOf: code.map { url.appendingPathComponent($0) })
 }
 
-ok("the sources of the program are there", sources.count > 20)
-ok("all four places of the program are looked at (the rule, the extension, the app and the helper)",
-   dirs.count == 4)
+ok("the sources of the program are there", sources.count > 100)
+ok("the folders of source that the runner names are the folders that are looked at",
+   !dirs.isEmpty)
+ok("no folder of source holds a kind of file that the scan does not know"
+   + (kindsNotKnown.isEmpty ? "" : ": " + kindsNotKnown.joined(separator: " | ")),
+   kindsNotKnown.isEmpty)
+ok("the rule is in the places that are looked at",
+   sources.contains { $0.lastPathComponent == "SocketTimeout.swift" })
+ok("the extension is in the places that are looked at",
+   sources.contains { $0.lastPathComponent == "AppProxyProvider.swift" })
+ok("the app is in the places that are looked at",
+   sources.contains { $0.lastPathComponent == "LocalProxySocket.swift" })
 ok("the helper is in the places that are looked at",
    sources.contains { $0.lastPathComponent == "GatewayHelper.swift" })
+ok("the c of the helper is in the places that are looked at",
+   sources.contains { $0.lastPathComponent == "pfnatlook.c" })
 
-// The times of a wait that the program writes down as they are.
+// The places where the timeout of a socket is cleared on purpose.
 //
-// A time of zero is a special case. The timeout of a socket is cleared on
-// purpose in a few places - the connection is alive, and it has to be able
-// to wait as long as it lives - and a zero that is written down by accident
-// looks exactly like a zero that is written down on purpose. So every one of
-// those zeros has to say that it is on purpose, and the number of them is
-// written down here.
-//
-// The list is the point of it: a zero that nobody meant has to be added to
-// this list to be allowed, and one that is taken away has to be taken away
-// from it. Both of those are things a person has to think about.
+// The place is the file and the function. A line number would drift with
+// every change of the file, and a file on its own is not a place: a file
+// may hold more than one function, and more than one zero.
 let clearedOnPurpose = [
-    "GatewayDataPlane.swift",   // the two defers that put the timeout back
-    "GatewayDataPlane.swift",
-    "LocalProxySocket.swift",   // clearTimeout
+    "GatewayDataPlane.swift:readDNSMessage",   // the defer that puts the timeout back
+    "GatewayDataPlane.swift:peek",              // the defer that puts the timeout back
+    "LocalProxySocket.swift:clearTimeout",
 ]
 let marker = "cleared on purpose"
 
+// The function that a line is in.
+func swiftFunction(ofLine number: Int, in lines: [Substring]) -> String {
+    var index = number - 1
+    while index >= 0 {
+        let line = lines[index].trimmingCharacters(in: .whitespaces)
+        if let open = line.range(of: "func ") {
+            let name = line[open.upperBound...].prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" })
+            if !name.isEmpty { return String(name) }
+        }
+        index -= 1
+    }
+    return "?"
+}
+
+// The function that a line is in, in c.
+func cFunction(ofLine number: Int, in lines: [Substring]) -> String {
+    var index = number - 1
+    while index >= 0 {
+        let line = lines[index].trimmingCharacters(in: .whitespaces)
+        if line.hasSuffix("{"), line.contains("("),
+           !line.hasPrefix("if"), !line.hasPrefix("for"), !line.hasPrefix("while"),
+           !line.hasPrefix("switch"), !line.hasPrefix("}") {
+            if let open = line.range(of: "(") {
+                let words = line[line.startIndex..<open.lowerBound]
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" })
+                if let name = words.last { return String(name) }
+            }
+        }
+        index -= 1
+    }
+    return "?"
+}
+
+// The text of a place: the file and the function.
+func place(_ file: URL, _ function: String) -> String {
+    return "\(file.lastPathComponent):\(function)"
+}
+
 var made: [String] = []
 var cleared: [String] = []
-for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
+for file in sources
+    where file.pathExtension == "swift" && file.lastPathComponent != "SocketTimeout.swift" {
     let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
     let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
     for (number, line) in lines.enumerated() {
@@ -335,11 +384,59 @@ for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
                 around += "\n" + lines[index]
             }
             if around.contains(marker) {
-                cleared.append(file.lastPathComponent)
+                cleared.append(place(file, swiftFunction(ofLine: number, in: lines)))
             } else {
                 made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)"
                             + " (and it does not say that it is cleared on purpose)")
             }
+        }
+    }
+}
+
+// And the same in c.
+//
+// In c the time of a socket is not built in one piece: it is a struct whose
+// two parts are written down one after the other. So the scan looks at the
+// place where the seconds of the time are written down.
+for file in sources where file.pathExtension == "c" || file.pathExtension == "h" {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+    for (number, line) in lines.enumerated() {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        // a comment is not code
+        guard !trimmed.hasPrefix("//"), !trimmed.hasPrefix("*"), !trimmed.hasPrefix("/*") else { continue }
+        guard trimmed.contains(".tv_sec"), trimmed.contains("=") else { continue }
+        guard let equals = trimmed.range(of: "=") else { continue }
+        // a comparison is not an assignment
+        if equals.lowerBound > trimmed.startIndex {
+            let before = trimmed[trimmed.startIndex..<equals.lowerBound]
+            if let last = before.last, last == "=" || last == "!" || last == "<" || last == ">" {
+                continue
+            }
+        }
+        var value = String(trimmed[equals.upperBound...])
+            .split(separator: "/", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        value = value.trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ";"))
+        guard !value.isEmpty else { continue }
+        // a zero is a timeout that is cleared on purpose, and it has to say so
+        if Int(value) == 0 {
+            var around = trimmed
+            for index in stride(from: number - 1, through: max(0, number - 4), by: -1) {
+                around += "\n" + lines[index]
+            }
+            if around.contains(marker) {
+                cleared.append(place(file, cFunction(ofLine: number, in: lines)))
+            } else {
+                made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)"
+                            + " (and it does not say that it is cleared on purpose)")
+            }
+            continue
+        }
+        // a whole number of seconds that is written down
+        guard value.allSatisfy({ $0.isNumber }) else {
+            made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)")
+            continue
         }
     }
 }
@@ -441,21 +538,26 @@ ok("no place of the program builds the time of a poll on its own\(madePolls.isEm
 // The old way was to take the seconds on their own and to throw the fraction
 // of a second away, and the fraction of a second is what kept the wait from
 // being a wait of nothing.
+//
+// A cast is what tells it apart from a measurement: a measurement of how long
+// something took is allowed to be multiplied by a thousand, a time that is
+// waited is not.
+let casts = ["Int(", "Int32(", "Int64(", "(int)", "(int32_t)", "(int64_t)", "(uint32_t)"]
 var oldWays: [String] = []
 for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
     let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
     for (number, line) in text.split(separator: "\n").enumerated() {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.contains("* 1000") || trimmed.contains("* 1_000") else { continue }
-        guard trimmed.contains("Int(") || trimmed.contains("Int32(") || trimmed.contains("Int64(") else { continue }
+        guard casts.contains(where: { trimmed.contains($0) }) else { continue }
         oldWays.append("\(file.lastPathComponent):\(number + 1): \(trimmed)")
     }
 }
 ok("no place of the program makes a time of milliseconds by itself\(oldWays.isEmpty ? "" : ": " + oldWays.joined(separator: " | "))", oldWays.isEmpty)
 
 // And the rule is in one place.
-let rule = sharedDir.appendingPathComponent("SocketTimeout.swift")
-ok("the rule of the time of a wait is in one place", FileManager.default.fileExists(atPath: rule.path))
+ok("the rule of the time of a wait is in one place",
+   sources.filter { $0.lastPathComponent == "SocketTimeout.swift" }.count == 1)
 
 if fails == 0 {
     print("socket timeout tests: ALL PASS")
