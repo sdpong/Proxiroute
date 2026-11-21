@@ -62,19 +62,6 @@ final class InterfaceWatcher {
         return list.first { InterfaceWatcher.kind(of: $0) == kind }
     }
 
-    // The kinds of the interfaces that are of use right now, for the app to
-    // show. The loopback is left out: binding the traffic to it means that
-    // the traffic goes nowhere.
-    static func kinds() -> [String: String] {
-        var out: [String: String] = [:]
-        for interface in shared.currentInterfaces {
-            let kind = kind(of: interface)
-            guard kind != "loopback" else { continue }
-            if out[kind] == nil { out[kind] = interface.name }
-        }
-        return out
-    }
-
     var currentInterfaces: [NWInterface] {
         lock.lock()
         defer { lock.unlock() }

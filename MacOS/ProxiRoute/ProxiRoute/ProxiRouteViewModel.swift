@@ -3712,10 +3712,6 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         needsExtensionApproval = false
     }
     
-    func clearConnections() {
-        connections.removeAll()
-    }
-    
     func clearActivityLogs() {
         activityLogs.removeAll()
         // the lines that are waiting to be put on the screen go with them: they

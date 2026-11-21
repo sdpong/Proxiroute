@@ -33,15 +33,6 @@ enum LaunchOrderAgent {
     /// question, and the two have to be given the same answer.
     static var isEnabled: Bool { LoginItem.isEnabled }
 
-    /// Turns the agent on or off.
-    ///
-    /// The answer is given back in words, because the person has to know
-    /// whether the machine was changed or not.
-    @discardableResult
-    static func setEnabled(_ enabled: Bool) -> String {
-        return LoginItem.setEnabled(enabled)
-    }
-
     /// Makes the machine match the switch.
     ///
     /// The switch is the truth: the agent is in place when it is on, and gone

@@ -328,8 +328,19 @@ var dirs: [URL] = []
 var namedFolders: [URL] = []
 var sources: [URL] = []
 var kindsNotKnown: [String] = []
+// The folders of source of the program.
+//
+// The folder of the tests is not one of them: the tests are not the program,
+// and the rules of the program do not have to hold in them.
+//
+// It was found the hard way: the round 67 gave the runner a folder for the
+// tests (the test of the dead code needs to know the files of the tests),
+// and this test took that folder for a folder of the program. The root of
+// the program moved up one level, the folder of the tests was read as a
+// folder of the program, and five checks that had nothing to do with the
+// program began to talk about the tests.
 for (key, value) in ProcessInfo.processInfo.environment
-    .filter({ $0.key.hasPrefix("PROXIRoute_") })
+    .filter({ $0.key.hasPrefix("PROXIRoute_") && $0.key != "PROXIRoute_TESTS" })
     .sorted(by: { $0.key < $1.key }) {
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: value, isDirectory: &isDirectory),
@@ -1230,12 +1241,35 @@ print("  the waits of swift whose number is worked out at the time: \(unknownMom
 // number that is written down is a number that somebody has to keep up to
 // date, and the round 55 said that those are the numbers that are forgotten.
 //
-// The locks are the ones that are not looked at: a lock is a mutex and not a
-// wait of a length of time. A deadlock is a wait too, and that is another
-// thing to look at, and it is not looked at yet.
+// The shapes of waiting that this test does not judge, and who does.
+//
+//   await                 the limit of the wait is inside the function that
+//                         is waited for, and the test of the shape asks
+//                         that function whether it has a limit of its own
+//                         (programshape_tests.swift)
+//   .lock()               a lock is a mutex and not a wait of a length of
+//                         time, and that is still true; what is looked at
+//                         now is the pairs of the locks
+//                         (programshape_tests.swift)
+//   Timer.scheduledTimer  it sets an alarm and does not wait, and nobody
+//                         looks at it
+//
+// A shape that is judged by another test is written down with the name of
+// that test, and the check below makes sure that the name is the truth:
+// that test has to name the shape itself. A name that is written down and
+// is not true is worse than a shape that nobody looks at.
+//
+// The number of each of them is said out loud every time the check runs, so
+// that a change of it is seen. The number is **not** written down here: a
+// number that is written down is a number that somebody has to keep up to
+// date, and the round 55 said that those are the numbers that are forgotten.
+let judgedElsewhere = [
+    ("\\bawait\\b", "await", "the limit of the wait is inside the function that is waited for",
+     "programshape_tests.swift"),
+    ("\\.lock\\s*\\(\\s*\\)", ".lock()", "a lock is a mutex and not a wait of a length of time",
+     "programshape_tests.swift"),
+]
 let notLookedAt = [
-    ("\\bawait\\b", "await", "the limit of the wait is inside the function that is waited for"),
-    ("\\.lock\\s*\\(\\s*\\)", ".lock()", "a lock is a mutex and not a wait of a length of time"),
     ("Timer\\.scheduledTimer", "Timer.scheduledTimer", "it sets an alarm and does not wait"),
 ]
 
@@ -1266,6 +1300,36 @@ for (shape, sample, why) in notLookedAt {
 ok("no shape of waiting is looked at and written down as not looked at"
    + (bothJudgedAndNot.isEmpty ? "" : ": " + bothJudgedAndNot.joined(separator: " | ")),
    bothJudgedAndNot.isEmpty)
+
+// The shapes that another test judges: that test has to name them.
+//
+// The name of the other test is written down above, and a name that is
+// written down has to be true: the other test has to say that it looks at
+// that shape.
+var notNamedThere: [String] = []
+let folderOfTheTests = ProcessInfo.processInfo.environment["PROXIRoute_TESTS"] ?? ""
+for (shape, sample, why, other) in judgedElsewhere {
+    let pattern = try! NSRegularExpression(pattern: shape)
+    var count = 0
+    for file in sources {
+        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        count += pattern.numberOfMatches(in: text, range: range)
+    }
+    print("  the waits of the shape '\(shape)' are looked at by \(other): \(count) (\(why))")
+    // does that test say that it looks at it?
+    let path = absolutePath(of: folderOfTheTests) + "/" + other
+    let text = (try? String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)) ?? ""
+    let named = text.split(separator: "\n").contains { line in
+        line.contains("the shapes of waiting that this test looks at") && line.contains(sample)
+    }
+    if !named {
+        notNamedThere.append("\(sample) is written down as looked at by \(other), and that test does not say that it looks at it")
+    }
+}
+ok("every shape that is looked at by another test is named by that test"
+   + (notNamedThere.isEmpty ? "" : ": " + notNamedThere.joined(separator: " | ")),
+   notNamedThere.isEmpty)
 
 // And the rule is in one place.
 ok("the rule of the time of a wait is in one place",

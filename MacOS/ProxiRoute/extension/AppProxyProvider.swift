@@ -61,10 +61,6 @@ struct ProxyRule: Codable {
         return false
     }
     
-    func matchesIP(_ ipString: String) -> Bool {
-        return Self.matchIPList(targetHosts, ipString: ipString)
-    }
-
     // matches targetHosts against the destination ip and any domains that
     // resolved to it (from the dns proxy). a pattern can be an ip/range or a
     // domain like *.github.com
@@ -129,21 +125,6 @@ struct ProxyRule: Codable {
 
     fileprivate static func globMatch(_ p: [Character], _ t: [Character]) -> Bool {
         return ProgramPattern.globMatch(p, t)
-    }
-    
-    private static func matchIPList(_ ipList: String, ipString: String) -> Bool {
-        if ipList.isEmpty || ipList == "*" {
-            return true
-        }
-        
-        let patterns = ipList.components(separatedBy: ";")
-        for pattern in patterns {
-            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            if matchIPPattern(trimmed, ipString: ipString) {
-                return true
-            }
-        }
-        return false
     }
     
     // raw bytes of a v4 (4) or v6 (16) address, nil if not an ip literal

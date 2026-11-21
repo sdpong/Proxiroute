@@ -108,14 +108,4 @@ final class InterfaceList: ObservableObject {
     func name(ofKind kind: String) -> String? {
         interfaces.first { $0.kind == kind }?.name
     }
-
-    // The kinds that are there, without the loopback and without the ones
-    // that are of no use (a bridge, a virtual interface).
-    var kinds: [String] {
-        var seen: [String] = []
-        for entry in interfaces where !seen.contains(entry.kind) {
-            seen.append(entry.kind)
-        }
-        return seen
-    }
 }

@@ -3,6 +3,7 @@
 # the file that was there before. A test that checks fewer things than
 # it used to has lost something, and that is worth knowing even when
 # it is still green.
+# method 2
 activitylogsink_tests.swift 10
 appid_tests.swift 36
 applog_tests.swift 1
@@ -14,12 +15,12 @@ diagnostics_tests.swift 7
 dnsmap_tests.swift 39
 dnsparser_tests.swift 87
 dnspolicy_tests.swift 91
-dnsprobe_tests.swift 15
+dnsprobe_tests.swift 14
 dnsrelaystore_tests.swift 4
 dnsremote_tests.swift 49
 dnsstatus_tests.swift 24
 extensioncleanup_tests.swift 9
-extensioninstall_tests.swift 38
+extensioninstall_tests.swift 37
 extensionlog_tests.swift 100
 flowfailure_tests.swift 24
 gateway_address_tests.swift 26
@@ -39,30 +40,31 @@ gateway_pffiles_tests.swift 86
 gateway_pfwatch_tests.swift 34
 gateway_putback_tests.swift 14
 gateway_routing_tests.swift 25
-gateway_ruleskeeper_tests.swift 13
+gateway_ruleskeeper_tests.swift 12
 gateway_rulesplan_tests.swift 18
 gateway_sigpipe_tests.swift 12
 gateway_socketguard_tests.swift 15
 gateway_tests.swift 73
 gateway_traffic_tests.swift 31
-gatewayfilter_tests.swift 23
+gatewayfilter_tests.swift 22
 handshake_tests.swift 9
 installedextension_tests.swift 39
 interfacelist_tests.swift 11
 ipv6_tests.swift 25
-l10n_tests.swift 16
+l10n_tests.swift 15
 liveflow_tests.swift 30
 liveflowrows_tests.swift 20
 localaddress_tests.swift 46
 localproxy_tests.swift 60
-localproxysettings_tests.swift 30
+localproxysettings_tests.swift 29
 loginstart_tests.swift 38
 matcher_tests.swift 70
 menu_tests.swift 34
 ppx_tests.swift 57
 processlist_tests.swift 16
 profilesafety_tests.swift 11
-proxyhandshake_tests.swift 12
+programshape_tests.swift 12
+proxyhandshake_tests.swift 11
 proxytargetname_tests.swift 23
 route_tests.swift 17
 rule_agreement_tests.swift 5
@@ -72,11 +74,10 @@ ruleusage_tests.swift 22
 runtimemode_tests.swift 9
 signature_tests.swift 22
 sockettimeout_tests.swift 46
-sockettimeoutvalues_tests.swift 7
 socks4_tests.swift 28
 socks5dns_tests.swift 20
 socks5relay_tests.swift 58
-toolrunner_tests.swift 15
+toolrunner_tests.swift 14
 trafficmerge_tests.swift 44
 udp_routes_tests.swift 18
 udprule_tests.swift 35

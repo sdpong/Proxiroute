@@ -14,20 +14,6 @@ import Network
 // one thread per connection, and no thread at all when nothing happens.
 enum LocalProxySocket {
 
-    // A socket that waits for something and gives up after the time.
-    static func makeStream(timeout: TimeInterval) -> Int32? {
-        let fd = socket(AF_INET6, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-        // a connection to a v4 address is served as well
-        var no: Int32 = 0
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, socklen_t(MemoryLayout<Int32>.size))
-        setTimeout(fd, timeout)
-        return fd
-    }
-
     // The time a socket waits.
     //
     // The kernel reads a timeout of zero as "wait for ever", so a timeout that

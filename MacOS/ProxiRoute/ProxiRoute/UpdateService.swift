@@ -95,7 +95,9 @@ class UpdateService {
                 return errorVersion(L10n.t("Invalid update URL"))
             }
 
-            var request = URLRequest(url: url)
+            // The wait of the question is written down: the default of the
+            // system is sixty seconds and nobody would know that.
+            var request = URLRequest(url: url, timeoutInterval: 30)
             request.setValue("ProxiRoute-UpdateChecker", forHTTPHeaderField: "User-Agent")
             request.cachePolicy = .reloadIgnoringLocalCacheData
 

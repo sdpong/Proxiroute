@@ -47,6 +47,8 @@ NEW_BOOK="$TMP/the_book_of_the_tests.new.txt"
 CHECKS=0
 LOST=0
 MISSING=0
+# The tests that check nothing at all.
+ZERO=0
 # How many things the tests really checked this time: the number of the lines
 # they said. The book counts the places where the checks are made, and this
 # is the number of the outcomes.
@@ -82,6 +84,9 @@ export PROXIRoute_EXTENSION="$HERE/../../ProxiRoute/extension"
 export PROXIRoute_TOOLS="$HERE/../../ProxiRoute/tools"
 # the sources that both of them have, for the tests that read them.
 export PROXIRoute_SHARED="$HERE/../../ProxiRoute/shared"
+# the tests themselves, for the test that looks for the functions that
+# nobody calls: a function that only the tests call is not dead code.
+export PROXIRoute_TESTS="$HERE"
 
 run_test() {   # <test file> <extension sources...>
     local test="$1"; shift
@@ -155,6 +160,17 @@ run_test() {   # <test file> <extension sources...>
         old=$(awk -v n="$test" '$1 == n { print $2 }' "$OLD_BOOK" | head -1)
         echo "$test ${old:-0}" >> "$NEW_BOOK"
         return 0
+    fi
+    # A test that checks nothing is a test that checks nothing.
+    #
+    # The book used to write a zero for such a test and nobody said anything:
+    # the round 64 found thirty three tests that passed without saying one
+    # word, and the book said that they checked nothing at all - which was
+    # true, and nobody looked at it. A zero in the book is now said out loud
+    # and it stops the run.
+    if [ "$checks" = "0" ]; then
+        echo "!!! $test checks nothing at all (the checks of it could not be found)"
+        ZERO=$((ZERO + 1))
     fi
     said=$(grep -c "^[[:space:]]*ok[[:space:]]" "$TMP/out.txt")
     SAID=$((SAID + said))
@@ -252,7 +268,7 @@ run_shared_test sockettimeout_tests.swift
 # numbers that really reach it out of the source, one call at a time, and
 # asks the rule what it does with the numbers that nobody writes down on
 # purpose.
-run_shared_test sockettimeoutvalues_tests.swift
+run_shared_test programshape_tests.swift
 
 # The book of the tests.
 #
@@ -267,6 +283,7 @@ book_compare "$OLD_BOOK" "$NEW_BOOK" "$ONLY"
 echo "  the places where the checks are made: $CHECKS"
 echo "  the checks that were lost:           $LOST"
 echo "  the tests that are gone:             $MISSING"
+echo "  the tests that check nothing:        $ZERO"
 
 if [ -z "$ONLY" ]; then
   # the new book is written down, so that the next run has something to
@@ -287,7 +304,7 @@ echo "  the tests that were built and failed: $FAILED"
 echo "  the tests that did not build:         $NOT_BUILT"
 echo "  the places where the tests check:     $CHECKS"
 echo "  the things the tests said:            $SAID"
-if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ] && [ "$LOST" = "0" ] && [ "$MISSING" = "0" ]; then
+if [ "$FAILED" = "0" ] && [ "$NOT_BUILT" = "0" ] && [ "$LOST" = "0" ] && [ "$MISSING" = "0" ] && [ "$ZERO" = "0" ]; then
     echo "=== every logic test of the list passed ==="
     exit 0
 fi
