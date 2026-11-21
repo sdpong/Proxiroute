@@ -45,6 +45,8 @@ enum LocalProxySocket {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 
+    // The timeout is cleared on purpose: the socket has to be able to wait
+    // as long as the connection lives.
     static func clearTimeout(_ fd: Int32) {
         var tv = timeval(tv_sec: 0, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

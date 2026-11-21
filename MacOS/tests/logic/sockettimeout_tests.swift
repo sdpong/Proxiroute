@@ -246,12 +246,34 @@ if let (fd, _) = udpSocketWaiting(0.5) {
 // seconds that is written down as it is. A time that is built out of a
 // variable is a time that can be rounded down to nothing, and a time of
 // nothing is a wait for ever.
+//
+// The helper is in this list too. It was not in it before, and a place that
+// is not looked at is a place that nobody looks at: the helper is a program
+// of its own, it opens sockets of its own, and it waits on them of its own.
 let sharedDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_SHARED"] ?? "")
 let extensionDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? "")
 let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? "")
+let helperDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_HELPER_DIR"] ?? "")
+
+// The places that are looked at are the ones that are there.
+//
+// An empty path is not a place: the empty path of a file url is the folder
+// the test is run from, and a folder that happens to hold some swift files
+// would look like a place that was looked at.
+var dirs: [URL] = []
+for (url, path) in [(sharedDir, ProcessInfo.processInfo.environment["PROXIRoute_SHARED"] ?? ""),
+                     (extensionDir, ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? ""),
+                     (appDir, ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? ""),
+                     (helperDir, ProcessInfo.processInfo.environment["PROXIRoute_HELPER_DIR"] ?? "")] {
+    guard !path.isEmpty else { continue }
+    var isDirectory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+          isDirectory.boolValue else { continue }
+    dirs.append(url)
+}
 
 var sources: [URL] = []
-for dir in [sharedDir, extensionDir, appDir] {
+for dir in dirs {
     guard let items = try? FileManager.default.contentsOfDirectory(at: dir,
                                                                   includingPropertiesForKeys: nil) else {
         continue
@@ -260,23 +282,72 @@ for dir in [sharedDir, extensionDir, appDir] {
 }
 
 ok("the sources of the program are there", sources.count > 20)
+ok("all four places of the program are looked at (the rule, the extension, the app and the helper)",
+   dirs.count == 4)
+ok("the helper is in the places that are looked at",
+   sources.contains { $0.lastPathComponent == "GatewayHelper.swift" })
 
-// timeval(tv_sec: <something>, tv_usec: <something>)
-let maker = try! NSRegularExpression(pattern: "timeval\\(tv_sec:\\s*([^,]+),\\s*tv_usec:\\s*([^\\)]+)\\)")
+// The times of a wait that the program writes down as they are.
+//
+// A time of zero is a special case. The timeout of a socket is cleared on
+// purpose in a few places - the connection is alive, and it has to be able
+// to wait as long as it lives - and a zero that is written down by accident
+// looks exactly like a zero that is written down on purpose. So every one of
+// those zeros has to say that it is on purpose, and the number of them is
+// written down here.
+//
+// The list is the point of it: a zero that nobody meant has to be added to
+// this list to be allowed, and one that is taken away has to be taken away
+// from it. Both of those are things a person has to think about.
+let clearedOnPurpose = [
+    "GatewayDataPlane.swift",   // the two defers that put the timeout back
+    "GatewayDataPlane.swift",
+    "LocalProxySocket.swift",   // clearTimeout
+]
+let marker = "cleared on purpose"
+
 var made: [String] = []
+var cleared: [String] = []
 for file in sources where file.lastPathComponent != "SocketTimeout.swift" {
     let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-    let range = NSRange(location: 0, length: (text as NSString).length)
-    for match in maker.matches(in: text, range: range) {
-        let seconds = (text as NSString).substring(with: match.range(at: 1))
-        let line = (text as NSString).substring(with: match.range(at: 0))
-        // the rule itself, or a whole number of seconds that is written down
-        if line.contains("SocketTimeout.timeValue") { continue }
-        if seconds.trimmingCharacters(in: .whitespaces).allSatisfy({ $0.isNumber }) { continue }
-        made.append("\(file.lastPathComponent): \(line.trimmingCharacters(in: .whitespaces))")
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+    for (number, line) in lines.enumerated() {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("timeval(") else { continue }
+        guard let open = trimmed.range(of: "timeval("),
+              let close = trimmed.range(of: ")", range: open.upperBound..<trimmed.endIndex) else { continue }
+        let inside = String(trimmed[open.upperBound..<close.lowerBound])
+        guard let secondsRange = inside.range(of: "tv_sec:") else { continue }
+        let after = String(inside[secondsRange.upperBound...])
+        let seconds = after.split(separator: ",").first.map(String.init)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        // the rule itself
+        if trimmed.contains("SocketTimeout.timeValue") { continue }
+        // a whole number of seconds that is written down
+        guard seconds.allSatisfy({ $0.isNumber }) else {
+            made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)")
+            continue
+        }
+        // a zero is a timeout that is cleared on purpose, and it has to say so
+        if Int(seconds) == 0 {
+            var around = trimmed
+            for index in stride(from: number - 1, through: max(0, number - 4), by: -1) {
+                around += "\n" + lines[index]
+            }
+            if around.contains(marker) {
+                cleared.append(file.lastPathComponent)
+            } else {
+                made.append("\(file.lastPathComponent):\(number + 1): \(trimmed)"
+                            + " (and it does not say that it is cleared on purpose)")
+            }
+        }
     }
 }
 ok("no place of the program builds a time of a wait on its own\(made.isEmpty ? "" : ": " + made.joined(separator: " | "))", made.isEmpty)
+ok("the times of a wait that are cleared on purpose are the ones on the list"
+   + (cleared.sorted() == clearedOnPurpose.sorted()
+      ? "" : ": the program has \(cleared.sorted()) and the list says \(clearedOnPurpose.sorted())"),
+   cleared.sorted() == clearedOnPurpose.sorted())
 
 // And no place of the program builds the time of a poll on its own.
 //

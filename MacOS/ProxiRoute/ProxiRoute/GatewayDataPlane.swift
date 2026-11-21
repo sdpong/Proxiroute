@@ -1060,6 +1060,8 @@ final class GatewayDataPlane {
         var tv = timeval(tv_sec: 3, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         defer {
+            // The timeout is cleared on purpose: the answer is being read now,
+            // and the connection has to be able to wait as long as it lives.
             tv = timeval(tv_sec: 0, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         }
@@ -1109,6 +1111,8 @@ final class GatewayDataPlane {
         var tv = SocketTimeout.timeValue(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         defer {
+            // The timeout is cleared on purpose: the client is being read
+            // now, and the connection has to be able to wait as long as it lives.
             tv = timeval(tv_sec: 0, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         }
