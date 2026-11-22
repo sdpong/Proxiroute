@@ -238,10 +238,18 @@ t("the app lets the dns proxy go when the book says so",
 // The entry of the dns proxy follows the hold.
 t("the entry of the dns proxy follows the hold",
   viewModelSource.contains("let enable = isDNSEnabled && !dnsOnHold"))
-// The check of the entry must not fight the hold: while the hold is on the
-// entry is off on purpose.
-t("the check of the entry does not fight the hold",
-  viewModelSource.contains("guard isDNSEnabled, !dnsOnHold else { return }"))
+// The check of the entry must not fight the hold: while the hold is on an
+// entry that is off on purpose is left alone.
+//
+// The first version of the hold kept the whole entry away while it was on,
+// and that was the same door from the other side - the hold could close the
+// door and could not open it. What has to be kept is not that the entry is
+// never touched while the hold is on, but that an entry that is off on
+// purpose is left alone: an entry that is gone is written again.
+t("the check of the entry leaves an entry that is off on purpose alone",
+  viewModelSource.contains("case .leaveItOff:"))
+t("the check of the entry writes an entry that is gone again",
+  viewModelSource.contains("case .writeItOff:"))
 // The choice of the person ends the hold.
 t("the choice of the person ends the hold", callsIt(viewModelSource, "dnsFallback.forget()"))
 // The machine is asked right away when the network changes: it was in the dark
@@ -292,6 +300,144 @@ t("the wait for the proxy is there",
   viewModelSource.contains("func askTheMachineAfterTheProxyIsBack"))
 t("the wait asks the machine through the proxy that has come back",
   viewModelSource.contains("isDarkWhenTheProxyAnswers"))
+
+// MARK: - the entry of the dns proxy: gone is not the same as off
+//
+// An entry that is off is the hold of the fallback: it is off on purpose, and
+// nothing is written while the hold is on.
+//
+// An entry that is gone is a fault. The system takes the whole configuration
+// away when the signature of the extension does not fit it any more, and the
+// repair of the tunnel takes it out on purpose. An entry that is gone has to
+// be written again even while the hold is on, and it stays off.
+//
+// The first version of the hold kept the entry away while it was on, and that
+// was the same door from the other side: the hold could close the door and
+// could not open it. That is what happened on the machine on the 22nd of
+// November 2026, when the entry was taken away at 12:24:46 and the machine
+// was in plain text until the app was started again by hand.
+t("an entry that is gone is written again and turned on",
+  DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: false) == .writeItOn)
+t("an entry that is gone is written again and stays off while the hold is on",
+  DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: true) == .writeItOff)
+t("an entry that is gone stays off even when it says it is on",
+  DNSFallbackBook.decide(entryIsThere: false, entryIsOn: true, hold: true) == .writeItOff)
+t("an entry that is there and on is looked at, not written",
+  DNSFallbackBook.decide(entryIsThere: true, entryIsOn: true, hold: false) == .checkTheProvider)
+t("an entry that is there and on is looked at even while the hold is on",
+  DNSFallbackBook.decide(entryIsThere: true, entryIsOn: true, hold: true) == .checkTheProvider)
+t("an entry that is there and off is written again when the hold wants it on",
+  DNSFallbackBook.decide(entryIsThere: true, entryIsOn: false, hold: false) == .writeItOn)
+t("an entry that is there and off is left alone while the hold is on",
+  DNSFallbackBook.decide(entryIsThere: true, entryIsOn: false, hold: true) == .leaveItOff)
+
+// The door has to open as well as close.
+//
+// The entry is taken away while the hold is on: it is written again, and it
+// stays off. The road comes back: the entry is written again and turned on,
+// and the machine is let go. Nothing in this path needs the app to be
+// restarted, and nothing needs the switch of the person.
+var doorBook = DNSFallbackBook.Book()
+t("the door starts open", !doorBook.holding)
+t("one dark answer does not close the door", doorBook.note(dark: true, now: start) == .none)
+t("two dark answers close the door",
+  doorBook.note(dark: true, now: start.addingTimeInterval(30)) == .hold)
+t("the door is closed now", doorBook.holding)
+t("the entry that is gone while the door is closed is written again and stays off",
+  DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: doorBook.holding) == .writeItOff)
+let backAt = start.addingTimeInterval(90)
+t("the way out may be tried again", doorBook.mayTry(now: backAt))
+t("the road is back and the door opens", doorBook.noteTrial(dark: false, now: backAt) == .release)
+t("the door is open now", !doorBook.holding)
+t("the entry is written again and turned on after the road came back",
+  DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: doorBook.holding) == .writeItOn)
+
+// The code has to do what the book says.
+//
+// The writer used to ask whether the entry was ours and to give up when it
+// was not - and the entry is not there exactly when it has to be written.
+t("the writer writes the entry again when it is gone",
+  viewModelSource.contains("if enable || !ours"))
+t("the writer does not give up when the entry is not there",
+  !viewModelSource.contains("guard loadError == nil, ours, manager.isEnabled"))
+t("the entry is looked at while the hold is on",
+  !viewModelSource.contains("guard isDNSEnabled, !dnsOnHold else { return }"))
+t("the decision about the entry is in the book",
+  viewModelSource.contains("DNSFallbackBook.decide("))
+t("the writer makes the protocol of the dns proxy in one place",
+  viewModelSource.contains("func dnsProxyProtocol()"))
+t("the watching of the entry does not stop while the hold is on",
+  viewModelSource.contains("if isDNSEnabled {\n            startDNSCheckTimer()"))
+t("the entry that is written again while the hold is on stays off",
+  viewModelSource.contains("manager.isEnabled = enable"))
+
+// The way to see what happens when the system takes the entry away.
+//
+// The command line takes the entry of the dns proxy out of the system and
+// says so. It does not touch the tunnel, so the app may be running at the
+// same time - that is what makes it a test of the fallback and not a repair
+// of the machine.
+//
+// Without it the fault of the round 72 could not be made to happen on the
+// machine: the system takes the entry away when the signature of the
+// extension does not fit the configuration any more, and that cannot be
+// asked for from the outside.
+let cliSource = (try? String(contentsOf: appDir.appendingPathComponent("CLIRunner.swift"),
+                             encoding: .utf8)) ?? ""
+t("the source of the command line is there", !cliSource.isEmpty)
+t("the command line takes the entry of the dns proxy away",
+  cliSource.contains("removeFromPreferences"))
+let takeAwayAt = cliSource.range(of: "if options.takeTheDNSEntryAway {")?.lowerBound
+let guiCheckAt = cliSource.range(of: "if guiIsRunning() {")?.lowerBound
+t("the entry is taken away before the app is asked to be closed",
+  takeAwayAt != nil && guiCheckAt != nil && takeAwayAt! < guiCheckAt!)
+t("only the entry of this app is taken away",
+  cliSource.contains("providerBundleIdentifier == extensionIdentifier"))
+// The system answers in its own time. The command line has to wait for the
+// answer, or it leaves before it has done anything - which is what the first
+// version of this option did, and the machine showed it: the option said
+// nothing and the entry was still there.
+//
+// The wait has a limit, and the limit is a number that is written down: a
+// wait that is for ever is not a wait that was thought of, and the check of
+// the shape of the program says so. The first version of this option waited
+// for ever, and the round 72 caught it there.
+let branchStart = cliSource.range(of: "if options.takeTheDNSEntryAway {")?.lowerBound
+let branchEnd = cliSource.range(of: "// the log view only reads")?.lowerBound
+let branchText = (branchStart != nil && branchEnd != nil)
+    ? String(cliSource[branchStart!..<branchEnd!]) : ""
+t("the command line waits for the system before it leaves",
+  branchText.contains("RunLoop.main.run(until:"))
+t("the wait of the command line has a limit that is written down",
+  branchText.contains("addingTimeInterval(10)"))
+t("the command line says when the system did not answer",
+  branchText.contains("did not answer about the DNS proxy entry"))
+
+// The entry is written even when the system does not answer about it.
+//
+// Writing the entry does not need the answer of the system: the entry is
+// written, and the system is told what it is. The read is only needed to know
+// what is there, and when the system does not answer there is nothing to know
+// - the entry has to be written all the same, because an entry that is not
+// there is a machine without a way out to the names.
+//
+// That is not a theory. On the 23rd of November 2026 the entry was taken away
+// and the system stopped answering about it: the entry was never written
+// again, and the hold of the fallback kept the door closed from the outside.
+let writeStart = viewModelSource.range(of: "private func writeTheDNSProxyEntry")?.lowerBound
+let writeEnd = viewModelSource.range(of: "// The configuration that goes with the dns proxy")?.lowerBound
+let writeSource = (writeStart != nil && writeEnd != nil)
+    ? String(viewModelSource[writeStart!..<writeEnd!]) : ""
+t("the writer does not ask the system before it writes",
+  !writeSource.isEmpty && !writeSource.contains("loadFromPreferences"))
+t("the writer of the entry is in one place",
+  viewModelSource.contains("func writeTheDNSProxyEntry(manager:"))
+t("the system is asked about the entry, and the answer is marked",
+  viewModelSource.contains("answered.value = true"))
+t("the entry is written when the system does not answer",
+  viewModelSource.contains("guard !answered.value else { return }"))
+t("the machine is told that the system did not answer",
+  viewModelSource.contains("the system did not answer about the dns proxy entry"))
 
 if fails == 0 {
     print("dns fallback tests: ALL PASS")

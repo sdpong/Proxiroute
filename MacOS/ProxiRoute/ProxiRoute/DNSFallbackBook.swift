@@ -127,4 +127,57 @@ enum DNSFallbackBook {
             nextTryAt = Date.distantPast
         }
     }
+
+    // What has to be done with the entry of the dns proxy in the system.
+    //
+    // The entry can be gone, and it can be off. Those are two different
+    // things, and the difference is the whole point of this decision:
+    //
+    //   - an entry that is off is the hold of the fallback: it is off on
+    //     purpose, and nothing is written while the hold is on.
+    //   - an entry that is gone is a fault. The system takes the whole
+    //     configuration away when the signature of the extension does not fit
+    //     it any more, and the repair of the tunnel takes it out on purpose.
+    //
+    // An entry that is gone has to be written again even while the hold is
+    // on. Without it there is no way back: the hold would keep it away for
+    // ever, the machine would walk in plain text for ever, and nothing would
+    // ever be able to turn the dns proxy on again. That is what happened on
+    // the twenty second of November 2026, and it was the same door from the
+    // other side: the first version of the hold could close the door and
+    // could not open it.
+    enum EntryDecision: Equatable {
+        // the entry is there and it is on: nothing is written, and the
+        // provider is asked whether it answers
+        case checkTheProvider
+        // the entry is there and it is off, and the hold wants it off:
+        // nothing is written
+        case leaveItOff
+        // the entry has to be written again, and it has to be on
+        case writeItOn
+        // the entry has to be written again, and it has to stay off
+        case writeItOff
+    }
+
+    // What has to be done with the entry of the dns proxy.
+    //
+    // entryIsThere: is the entry of this app in the system at all?
+    // entryIsOn: is that entry turned on?
+    // hold: is the fallback holding the dns proxy off right now?
+    static func decide(entryIsThere: Bool, entryIsOn: Bool, hold: Bool) -> EntryDecision {
+        if !entryIsThere {
+            // The entry is gone. It is written again, and it stays off while
+            // the hold is on: the machine is asked through the resolver of the
+            // network anyway, and what is wanted is that the entry is there
+            // when the way out is tried again.
+            return hold ? .writeItOff : .writeItOn
+        }
+        if entryIsOn {
+            // The entry is there and it is on. That is not the same as the
+            // provider answering, and the difference is asked about.
+            return .checkTheProvider
+        }
+        // The entry is there and it is off.
+        return hold ? .leaveItOff : .writeItOn
+    }
 }

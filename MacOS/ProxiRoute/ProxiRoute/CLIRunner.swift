@@ -99,6 +99,31 @@ enum CLI {
         if options.listProfiles { listProfiles(); exit(0) }
         if options.update { checkForUpdates() }
 
+        // The entry of the dns proxy can be taken away while the app is
+        // running. The entry is a thing of the system and not of the tunnel,
+        // so nothing is taken away from the app that is running: the app
+        // watches the entry and writes it again when it is gone.
+        //
+        // It is the way to see what happens when the system takes the entry
+        // away - which it does when the signature of the extension does not
+        // fit the configuration any more - and the way out of a machine whose
+        // entry is broken.
+        if options.takeTheDNSEntryAway {
+            takeTheDNSEntryAway()
+            // The run loop has to keep going: the system answers in its own
+            // time, and the work is done in the answer.
+            //
+            // The wait has a limit. The system answers in about a second when
+            // it answers at all, and ten seconds is long enough for it. A
+            // command that hangs is worse than a command that says that it
+            // could not do it.
+            RunLoop.main.run(until: Date().addingTimeInterval(10))
+            // The run loop is over and nothing was said: the system did not
+            // answer in the time that was given to it.
+            say("The system did not answer about the DNS proxy entry in ten seconds.")
+            exit(1)
+        }
+
         // the log view only reads: it does not control the extension, so it does
         // not have to wait for the app to be closed
         if options.followLog {
@@ -136,6 +161,37 @@ enum CLI {
         // to keep going until the work is done.
         RunLoop.main.run()
         exit(0)
+    }
+
+    // Takes the entry of the dns proxy out of the system and says what happened.
+    //
+    // Only the entry of this app is ever touched: the entry of another app
+    // carries another provider bundle id, and it is left alone.
+    //
+    // The work is done in the answer of the system, and the answer comes in
+    // its own time: the command leaves the answer alone and lets the run loop
+    // wait for it. When the answer does not come, the wait is over and the
+    // command says so.
+    private static func takeTheDNSEntryAway() {
+        let manager = NEDNSProxyManager.shared()
+        manager.loadFromPreferences { error in
+            if let error = error {
+                say("The DNS proxy entry could not be read: \(CLIText.safe(error.localizedDescription))")
+                exit(1)
+            }
+            guard manager.providerProtocol?.providerBundleIdentifier == extensionIdentifier else {
+                say("The DNS proxy entry of ProxiRoute is not in the system.")
+                exit(0)
+            }
+            manager.removeFromPreferences { error in
+                if let error = error {
+                    say("The DNS proxy entry could not be taken away: \(CLIText.safe(error.localizedDescription))")
+                    exit(1)
+                }
+                say("The DNS proxy entry was taken away. The app writes it again by itself.")
+                exit(0)
+            }
+        }
     }
 
     private static func listProfiles() {

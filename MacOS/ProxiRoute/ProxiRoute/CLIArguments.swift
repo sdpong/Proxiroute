@@ -9,6 +9,7 @@ struct CLIOptions: Equatable {
     var listProfiles = false
     var diagnose = false
     var followLog = false
+    var takeTheDNSEntryAway = false
     var profile: String?    // a saved profile name, or "-" for standard input
     var verbose = 0         // 0 silent, 1 log messages, 2 connections, 3 both
 }
@@ -19,7 +20,7 @@ enum CLIParseResult: Equatable {
 }
 
 enum CLIArguments {
-    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--help", "-h", "-?"]
+    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--help", "-h", "-?"]
 
     // true when the process was started for the command line. a normal launch from
     // Finder or the Dock passes none of these, so it stays the GUI
@@ -47,6 +48,7 @@ enum CLIArguments {
             case "--list-profiles": o.listProfiles = true
             case "--diagnose": o.diagnose = true
             case "--log": o.followLog = true
+            case "--take-the-dns-entry-away": o.takeTheDNSEntryAway = true
             case "--profile", "--verbose":
                 let value: String
                 if let inline = inline {
@@ -70,7 +72,8 @@ enum CLIArguments {
             i += 1
         }
         // running needs a profile, the other options stand on their own
-        if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog) && o.profile == nil {
+        if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog
+             || o.takeTheDNSEntryAway) && o.profile == nil {
             return .failure("--profile is required. Use --help.")
         }
         return .run(o)
@@ -91,6 +94,12 @@ enum CLIArguments {
                          when it cannot. No profile is needed.
       --log              Print what the system extension writes, and keep printing the
                          new lines. Press Ctrl+C to stop. No profile is needed.
+      --take-the-dns-entry-away
+                         Take the entry of the dns proxy out of the system and exit.
+                         The app writes it again by itself. It is the way to see what
+                         happens when the system takes the entry away, and the way
+                         out of a machine whose entry is broken. The tunnel is not
+                         touched, so the app may be running at the same time.
       --verbose <0-3>    Logging: 0 silent (default), 1 log messages, 2 connections, 3 both
       --update           Check for updates
       --version          Show the version

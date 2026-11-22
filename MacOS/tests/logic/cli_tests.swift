@@ -174,5 +174,18 @@ t("C1 control characters are replaced", CLIText.safe("a\u{9b}b") == "a?b")
 t("DEL is replaced", CLIText.safe("a\u{7f}b") == "a?b")
 t("empty stays empty", CLIText.safe("") == "")
 
+// ---- taking the entry of the dns proxy away
+//
+// The entry of the dns proxy is a thing of the system and not of the tunnel,
+// so it can be taken away while the app is running. That is the way to see
+// what the app does when the system takes the entry away, and the way out of
+// a machine whose entry is broken.
+t("--take-the-dns-entry-away means the command line",
+  CLIArguments.isCLI(["ProxiRoute", "--take-the-dns-entry-away"]))
+t("the entry of the dns proxy can be taken away without a profile",
+  opts(["--take-the-dns-entry-away"])?.takeTheDNSEntryAway == true)
+t("the entry is not taken away unless it is asked for",
+  opts(["--profile", "w"])?.takeTheDNSEntryAway == false)
+
 print(fails == 0 ? "cli tests: ALL PASS" : "cli tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

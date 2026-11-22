@@ -4,6 +4,16 @@ import SystemExtensions
 import Combine
 import AppKit
 
+// A flag that says whether the system answered.
+//
+// The system does not always answer about the dns proxy entry, and when it
+// does not, the entry has to be written anyway: writing it does not need the
+// answer. The flag is a class and not a variable because it is read and
+// written from two places.
+private final class DNSAnswered {
+    var value = false
+}
+
 class ProxiRouteViewModel: NSObject, ObservableObject {
     @Published var connections: [ConnectionLog] = []
     @Published var activityLogs: [ActivityLog] = []
@@ -2071,97 +2081,139 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // turned the entry off for a moment, and it turns it on again by
         // itself.
         let enable = isDNSEnabled && !dnsOnHold
-        // the entry can be turned off by the system at any time, and it is
-        // watched for as long as the person wants it
-        if enable {
+        // The entry can be turned off by the system at any time, and it is
+        // watched for as long as the person wants it.
+        //
+        // The hold of the fallback does not stop the watching. The entry has
+        // to be there when the way out is tried again, and the system can take
+        // the whole configuration away at any time - what the hold decides is
+        // what is written, not whether the entry is looked at.
+        if isDNSEnabled {
             startDNSCheckTimer()
         } else {
             stopDNSCheckTimer()
         }
         let manager = NEDNSProxyManager.shared()
+        // The system does not always answer about the dns proxy entry, and when
+        // it does not, the entry has to be written anyway: writing it does not
+        // need the answer.
+        //
+        // That is not a theory. On this machine the entry was taken away on the
+        // 23rd of November 2026 and the system stopped answering about it: the
+        // entry was never written again, the hold of the fallback kept the
+        // door closed from the outside, and the machine walked in plain text
+        // until the app was started again by hand.
+        let answered = DNSAnswered()
         manager.loadFromPreferences { [weak self] loadError in
+            answered.value = true
             guard let self = self else { return }
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
-            if enable {
-                let proto = NEDNSProxyProviderProtocol()
-                proto.providerBundleIdentifier = self.extensionIdentifier
-                // The policy and the list of servers go with the configuration
-                // of the dns proxy itself.
-                //
-                // The dns proxy is a provider of its own: it does not live in
-                // the tunnel and it is not restarted when the tunnel comes up.
-                // The policy used to reach it through the shared container of
-                // the app group, and when the two providers were not in the
-                // same process it never arrived: the dns proxy worked with the
-                // default policy, which does not resolve names remotely, and
-                // every name the resolver of the network did not know stayed
-                // unanswered.
-                //
-                // The system hands the configuration of a dns proxy to the
-                // provider when it starts. The policy goes there: the provider
-                // gets its own configuration from the system, and does not
-                // have to hope that it shares a process with the tunnel.
-                proto.providerConfiguration = self.dnsProviderConfiguration()
-                manager.providerProtocol = proto
-                manager.localizedDescription = "ProxiRoute DNS"
-                manager.isEnabled = true
-                manager.saveToPreferences { error in
-                    DispatchQueue.main.async {
-                        if let error = error {
-                            // The system refuses the configuration while the
-                            // extension is still waiting for its approval, and it
-                            // says so with a bare "permission denied". It is a state
-                            // that passes, so it is worth a few tries: without the
-                            // dns proxy there is no ip -> name map, and every rule
-                            // that names a host misses.
-                            if attempt < 12 {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                                    self.applyDNSProxy(attempt: attempt + 1)
-                                }
-                                return
-                            }
-                            // The failure is written into the log of the system
-                            // and not only into the log of the window: the app
-                            // can come up without a window, and then the log of
-                            // the window is nowhere to be seen.
-                            AppLog.write("the DNS proxy could not be written: \(error.localizedDescription)", level: "ERROR")
-                            self.addLog("ERROR", L10n.f("DNS proxy setup failed: %@. Host name rules and send hostname will not work.", error.localizedDescription))
-                        } else {
-                            AppLog.write("the DNS proxy is written")
-                            self.addLog("INFO", L10n.t("DNS proxy enabled"))
-                            // Writing the entry can take the tunnel down with it.
-                            //
-                            // The entry names the extension, and the system stops
-                            // the providers of an extension whose configuration it
-                            // does not know any more - the tunnel as well, and it
-                            // stays down until it is written again. The traffic of
-                            // this machine would go out unproxied while the window
-                            // says that it is taken over.
-                            //
-                            // The tunnel is not started again from here: the
-                            // system may stop it a moment later still, and a
-                            // start that is made too early is a start that is
-                            // made against a tunnel that is about to go down.
-                            // The keeper watches the tunnel and starts it again
-                            // when it is down and nobody asked for it.
-                        }
+            // The entry has to be there, even while the hold is on.
+            //
+            // The system takes the whole configuration away when the signature
+            // of the extension does not fit it any more, and the repair of the
+            // tunnel takes it out on purpose. Without the entry there is no way
+            // back: the hold would keep it away for ever, the machine would
+            // walk in plain text for ever, and nothing would ever be able to
+            // turn the dns proxy on again. That is what happened on the twenty
+            // second of November 2026, and it was the same door from the other
+            // side: the first version of the hold could close the door and
+            // could not open it.
+            if enable || !ours {
+                self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt)
+                return
+            }
+            // The entry is there and it has to be turned off.
+            //
+            // It is ours: the branch above takes an entry that is not ours
+            // as an entry that is gone, and writes our own in its place,
+            // so nothing of anybody else is ever touched.
+            let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
+            guard loadError == nil, manager.isEnabled else {
+                DispatchQueue.main.async { self.addLog("INFO", note) }
+                return
+            }
+            manager.isEnabled = false
+            manager.saveToPreferences { error in
+                DispatchQueue.main.async {
+                    if let error = error {
+                        self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
+                    } else {
+                        self.addLog("INFO", note)
                     }
                 }
-            } else {
-                let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
-                guard loadError == nil, ours, manager.isEnabled else {
-                    DispatchQueue.main.async { self.addLog("INFO", note) }
-                    return
-                }
-                manager.isEnabled = false
-                manager.saveToPreferences { error in
-                    DispatchQueue.main.async {
-                        if let error = error {
-                            self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
-                        } else {
-                            self.addLog("INFO", note)
+            }
+        }
+        // The system did not answer in five seconds. The entry is written
+        // anyway.
+        //
+        // Writing the entry does not need the answer of the system: the entry
+        // is written, and the system is told what it is. The read is only
+        // needed to know what is there, and when the system does not answer
+        // there is nothing to know - the entry has to be written all the same,
+        // because an entry that is not there is a machine without a way out to
+        // the names.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            guard !answered.value else { return }
+            AppLog.write("the system did not answer about the dns proxy entry: the entry is written without asking", level: "WARN")
+            self.addLog("WARN", L10n.t("The system did not answer about the DNS proxy entry. It is written again without asking."))
+            self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt)
+        }
+    }
+
+    // Writes the entry of the dns proxy into the system.
+    //
+    // It does not read the system first: writing the entry does not need to
+    // know what is in the system, and the system does not always answer when
+    // it is asked about it.
+    private func writeTheDNSProxyEntry(manager: NEDNSProxyManager, enable: Bool, attempt: Int) {
+        let proto = dnsProxyProtocol()
+        manager.providerProtocol = proto
+        manager.localizedDescription = "ProxiRoute DNS"
+        manager.isEnabled = enable
+        manager.saveToPreferences { error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    // The system refuses the configuration while the
+                    // extension is still waiting for its approval, and it
+                    // says so with a bare "permission denied". It is a state
+                    // that passes, so it is worth a few tries: without the
+                    // dns proxy there is no ip -> name map, and every rule
+                    // that names a host misses.
+                    if attempt < 12 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                            self.applyDNSProxy(attempt: attempt + 1)
                         }
+                        return
                     }
+                    // The failure is written into the log of the system
+                    // and not only into the log of the window: the app
+                    // can come up without a window, and then the log of
+                    // the window is nowhere to be seen.
+                    AppLog.write("the DNS proxy could not be written: \(error.localizedDescription)", level: "ERROR")
+                    self.addLog("ERROR", L10n.f("DNS proxy setup failed: %@. Host name rules and send hostname will not work.", error.localizedDescription))
+                } else {
+                    AppLog.write("the DNS proxy is written")
+                    if enable {
+                        self.addLog("INFO", L10n.t("DNS proxy enabled"))
+                    } else {
+                        self.addLog("INFO", L10n.t("The DNS proxy entry was written again and it is off: the machine is asked through the resolver of the network until the way out works again."))
+                    }
+                    // Writing the entry can take the tunnel down with it.
+                    //
+                    // The entry names the extension, and the system stops
+                    // the providers of an extension whose configuration it
+                    // does not know any more - the tunnel as well, and it
+                    // stays down until it is written again. The traffic of
+                    // this machine would go out unproxied while the window
+                    // says that it is taken over.
+                    //
+                    // The tunnel is not started again from here: the
+                    // system may stop it a moment later still, and a
+                    // start that is made too early is a start that is
+                    // made against a tunnel that is about to go down.
+                    // The keeper watches the tunnel and starts it again
+                    // when it is down and nobody asked for it.
                 }
             }
         }
@@ -2201,6 +2253,30 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             }
     }
 
+    // The protocol of the dns proxy of this app.
+    //
+    // The policy and the list of servers go with the configuration of the dns
+    // proxy itself.
+    //
+    // The dns proxy is a provider of its own: it does not live in the tunnel
+    // and it is not restarted when the tunnel comes up. The policy used to
+    // reach it through the shared container of the app group, and when the two
+    // providers were not in the same process it never arrived: the dns proxy
+    // worked with the default policy, which does not resolve names remotely,
+    // and every name the resolver of the network did not know stayed
+    // unanswered.
+    //
+    // The system hands the configuration of a dns proxy to the provider when
+    // it starts. The policy goes there: the provider gets its own
+    // configuration from the system, and does not have to hope that it shares
+    // a process with the tunnel.
+    private func dnsProxyProtocol() -> NEDNSProxyProviderProtocol {
+        let proto = NEDNSProxyProviderProtocol()
+        proto.providerBundleIdentifier = extensionIdentifier
+        proto.providerConfiguration = dnsProviderConfiguration()
+        return proto
+    }
+
     // macOS can turn the DNS proxy entry off by itself.
     //
     // The entry keeps the code signature of the extension it was written for,
@@ -2213,11 +2289,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // So the entry is looked at from time to time while the tunnel runs, and it
     // is written again when it is off.
     private func ensureDNSProxyEntry() {
-        // While the dns proxy is held off the entry is off on purpose, and it
-        // must not be written again here: the machine is asked through the
-        // resolver of the network while the hold is on, and the entry of the
-        // dns proxy would take that away from it.
-        guard isDNSEnabled, !dnsOnHold else { return }
+        // The entry is looked at as long as the person wants it, and the hold
+        // of the fallback does not stop the looking.
+        //
+        // The entry has to be there when the way out is tried again, and the
+        // system can take the whole configuration away at any time. What the
+        // hold decides is what is written, not whether the entry is looked at:
+        // an entry that is off on purpose is left alone, and an entry that is
+        // gone is written again.
+        guard isDNSEnabled else { return }
         let now = Date()
         guard now.timeIntervalSince(lastDNSCheckAt) > dnsCheckInterval else { return }
         lastDNSCheckAt = now
@@ -2226,15 +2306,31 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             guard let self = self, error == nil else { return }
             let manager = NEDNSProxyManager.shared()
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
-            guard !manager.isEnabled || !ours else {
+            switch DNSFallbackBook.decide(entryIsThere: ours,
+                                          entryIsOn: manager.isEnabled,
+                                          hold: self.dnsOnHold) {
+            case .checkTheProvider:
                 // The entry is there. That is not the same as the provider
                 // running, and the difference is asked about further down.
                 self.checkTheDNSProxyAnswers()
-                return
-            }
-            DispatchQueue.main.async {
-                self.addLog("INFO", L10n.t("The DNS proxy entry was off in the system. It is being written again, so host names are known again."))
-                self.applyDNSProxy()
+            case .leaveItOff:
+                // The entry is off because the hold wants it off. Nothing is
+                // written, and nothing is said about it.
+                break
+            case .writeItOn:
+                DispatchQueue.main.async {
+                    if ours {
+                        self.addLog("INFO", L10n.t("The DNS proxy entry was off in the system. It is being written again, so host names are known again."))
+                    } else {
+                        self.addLog("INFO", L10n.t("The DNS proxy entry was taken away by the system. It is written again, so host names are known again."))
+                    }
+                    self.applyDNSProxy()
+                }
+            case .writeItOff:
+                DispatchQueue.main.async {
+                    self.addLog("INFO", L10n.t("The DNS proxy entry was taken away by the system. It is written again, and it stays off until the way out works again."))
+                    self.applyDNSProxy()
+                }
             }
         }
     }
