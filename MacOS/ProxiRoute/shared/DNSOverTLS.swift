@@ -498,51 +498,27 @@ enum DNSOverTLS {
     // fresh by a check that goes on in the background, and the questions
     // themselves never pay for the check.
     private static let roadLock = NSLock()
-    private static var closedUntil: TimeInterval = 0
 
-    // how long the road is believed to be closed
-    static let closedMemory: TimeInterval = 10
-
-    // How long the road has been believed closed.
+    // The memory of the road: what is remembered about it, and for how long
+    // it is believed to be closed.
     //
-    // The questions that come inside that time do not ask the road at all:
-    // they go straight to the other road. So this is the number that says
-    // whether the road is worth asking six resolvers at once: the questions
-    // that find it closed are the ones the change pays for, and the
-    // questions that find it open are the ones that pay for it every time.
-    //
-    // The belief can end by itself, when the memory is over, so the time is
-    // settled before anything else is done with the memory.
-    private static var closedSeconds: TimeInterval = 0
-    private static var closedSince: TimeInterval = 0
-
-    private static func settleRoad(now: TimeInterval) {
-        if closedSince > 0, now >= closedUntil {
-            closedSeconds += closedUntil - closedSince
-            closedSince = 0
-        }
-    }
+    // The book of the memory is a value of its own, so that it can be proved
+    // on its own: the rule that a failure does not push the window of a road
+    // that is closed already further is the rule that a waking machine does
+    // not lose its names for ever, and it is proved there.
+    private static var road = DNSRoadBook()
 
     // The road did not answer: it is closed, or it is broken.
     static func noteRoadClosed(now: TimeInterval = Date().timeIntervalSince1970) {
         roadLock.lock()
-        settleRoad(now: now)
-        if closedUntil <= now {
-            // it was open a moment ago: the closed time starts here
-            closedSince = now
-        }
-        closedUntil = now + DNSOverTLS.closedMemory
+        road.noteClosed(now: now)
         roadLock.unlock()
     }
 
     // The road answered: it is open.
     static func noteRoadOpen(now: TimeInterval = Date().timeIntervalSince1970) {
         roadLock.lock()
-        if closedSince > 0 {
-            closedSeconds += now - closedSince
-            closedSince = 0
-        }
-        closedUntil = 0
+        road.noteOpen(now: now)
         roadLock.unlock()
     }
 
@@ -550,20 +526,38 @@ enum DNSOverTLS {
     static func roadIsClosed(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
         roadLock.lock()
         defer { roadLock.unlock() }
-        settleRoad(now: now)
-        return closedUntil > now
+        return road.isClosed(now: now)
     }
 
     // How long the road has been believed closed, in seconds.
     static func roadClosedSeconds(now: TimeInterval = Date().timeIntervalSince1970) -> TimeInterval {
         roadLock.lock()
         defer { roadLock.unlock() }
-        settleRoad(now: now)
-        var total = closedSeconds
-        if closedSince > 0, now < closedUntil {
-            total += now - closedSince
-        }
-        return total
+        return road.secondsClosed(now: now)
+    }
+
+    // The road of the resolvers that speaks tls is not the road it was.
+    //
+    // The network of the machine is a new one, and the connections that are
+    // kept open are bound to the network that is not there any more. They
+    // look open until they are used, and then the question waits for an
+    // answer that is never going to come.
+    //
+    // So they are thrown away here, and the road is asked again at once: the
+    // next question opens a new connection instead of waiting on a dead one
+    // for a timeout.
+    //
+    // It is called when the machine wakes up and when the network of the
+    // machine changes.
+    static func forgetTheRoad() {
+        poolLock.lock()
+        let all = pool.values.flatMap { $0 }
+        pool.removeAll()
+        poolLock.unlock()
+        all.forEach { $0.kill() }
+        roadLock.lock()
+        road.forget()
+        roadLock.unlock()
     }
 
     // The check of the road that goes on in the background.

@@ -1787,8 +1787,24 @@ class AppProxyProvider: NETransparentProxyProvider {
     override func sleep(completionHandler: @escaping () -> Void) {
         completionHandler()
     }
-    
+
     override func wake() {
+        // The machine was asleep.
+        //
+        // The network of the machine is a new one: the addresses are new and
+        // the connections of the old one are dead. They look open until they
+        // are used, and then the question waits for an answer that is never
+        // going to come. So they are thrown away here, and the next question
+        // opens a new connection.
+        //
+        // It was measured on the twenty second of November 2026: a machine
+        // that was woken up at eight in the morning did not answer a single
+        // name for eleven minutes, because the road of the resolvers that
+        // speak tls was believed to be closed and was never asked again. The
+        // window of that belief is not pushed further any more, and the
+        // connections of the old network are thrown away when the machine
+        // wakes up.
+        OldNetwork.forget()
     }
     
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {

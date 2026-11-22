@@ -204,7 +204,6 @@ final class GatewayDNSBridge {
                                         untilAllGiveUp: true)
             GatewayDoorTLSCosts.shared.noteAsked(seconds: Date().timeIntervalSince(mark0),
                                                   answered: first != nil)
-            GatewayDoorTLSCosts.shared.sayStatusIfDue()
         }
         if let first {
             DNSOverTLS.noteRoadOpen()
@@ -584,27 +583,21 @@ final class GatewayDNSBridge {
 // box: three and a third seconds, and nobody could say which part of it was
 // what.
 //
-// The line is said every time the road is asked. The road is asked rarely:
-// once when the app starts, and again when the memory that says it is closed
-// is over. The tunnel of the door is asked many times a minute, and its line
-// is said every ten questions.
+// The line is said every ten questions that came to the road, and the first
+// time, and the first time the road is asked again after a time of being
+// believed closed.
+//
+// The line is said when the road is skipped as well, and that is the part
+// that was missing: while the road was closed, every question of the
+// terminals went the other way, and the book of this road said nothing at
+// all about it. The questions that go the other way do not pay for this road,
+// and the line says so: they did not even ask, and they did not wait.
 final class GatewayDoorTLSCosts {
     static let shared = GatewayDoorTLSCosts()
 
-    // how many of the last questions are kept
-    private let limit = 200
-
     private let lock = NSLock()
-    // the questions that asked the road
-    private var questions = 0
-    // the ones the road answered
-    private var answered = 0
-    // the ones the road did not answer
-    private var noAnswer = 0
-    // the ones that did not even ask: the road was believed to be closed
-    private var skipped = 0
-    // how long the wait for the road took
-    private var waits: [Double] = []
+    // the book of the road
+    private var book = GatewayDoorTLSBook()
     // when this book began, so that the share of the time the road was
     // believed closed has something to be a share of
     private let began = Date().timeIntervalSince1970
@@ -612,59 +605,40 @@ final class GatewayDoorTLSCosts {
     private init() {}
 
     // The road was asked, and it answered or it did not.
+    //
+    // The line is said when the questions that came to the road cross a
+    // multiple of ten, the first time the road is used, and the first time
+    // it is used again after a time of being closed.
     func noteAsked(seconds: TimeInterval, answered: Bool) {
         lock.lock()
-        questions += 1
-        if answered {
-            self.answered += 1
-        } else {
-            noAnswer += 1
-        }
-        waits.append(seconds * 1000)
-        if waits.count > limit { waits.removeFirst() }
+        book.noteAsked(seconds: seconds, answered: answered)
+        let due = book.isLineDue()
+        let line = due ? GatewayDoorTLSCosts.summary(book: book, began: began) : nil
         lock.unlock()
+        if let line = line { AppLog.write(line) }
     }
 
     // The road was not asked: it was believed to be closed.
+    //
+    // The line is said the same way: the questions that came to the road are
+    // counted whether they asked it or not, and the count is the one that says
+    // when the line is due.
     func noteSkipped() {
         lock.lock()
-        skipped += 1
+        book.noteSkipped()
+        let due = book.isLineDue()
+        let line = due ? GatewayDoorTLSCosts.summary(book: book, began: began) : nil
         lock.unlock()
+        if let line = line { AppLog.write(line) }
     }
 
-    // The line of the road.
-    func sayStatusIfDue() {
-        lock.lock()
-        let line = GatewayDoorTLSCosts.summary(questions: questions, answered: answered,
-                                               noAnswer: noAnswer, skipped: skipped,
-                                               waits: waits, began: began)
-        lock.unlock()
-        AppLog.write(line)
-    }
-
-    private static func summary(questions: Int, answered: Int, noAnswer: Int,
-                                 skipped: Int, waits: [Double],
-                                 began: TimeInterval) -> String {
+    private static func summary(book: GatewayDoorTLSBook, began: TimeInterval) -> String {
         // how long the road was believed closed, and how long the book has
         // been open: the share of the time the road was closed is the number
         // that says whether asking the resolvers at the same time is worth
         // its price
-        let closed = DNSOverTLS.roadClosedSeconds()
-        let since = Date().timeIntervalSince1970 - began
-        let share = since > 0 ? Int(closed * 100 / since) : 0
-        return "DNS door tls: \(questions) question(s) went to the road that speaks tls, "
-            + "\(answered) were answered, the wait " + describe(waits)
-            + ", \(noAnswer) question(s) got no answer"
-            + ", \(skipped) question(s) did not ask because the road was believed closed"
-            + ", \(questions + skipped) question(s) came to the road"
-            + ", the road was believed closed for \(Int(closed)) of \(Int(since)) seconds (\(share) %)"
-    }
-
-    private static func describe(_ values: [Double]) -> String {
-        guard !values.isEmpty else { return "no question yet" }
-        let sorted = values.sorted()
-        return "\(values.count) question(s), \(Int(sorted[sorted.count / 2])) ms at the middle, "
-            + "\(Int(sorted.last ?? 0)) ms at the most"
+        book.summary(closedSeconds: DNSOverTLS.roadClosedSeconds(),
+                     sinceSeconds: Date().timeIntervalSince1970 - began)
     }
 }
 
@@ -681,9 +655,6 @@ final class GatewayDoorTLSCosts {
 // through the tunnel at once, and not after ten of them.
 final class GatewayDoorTunnelCosts {
     static let shared = GatewayDoorTunnelCosts()
-
-    // how many questions go through the tunnel before the line is said again
-    private static let sayEvery = 10
 
     // how many of the last questions are kept
     private let limit = 200
@@ -703,8 +674,8 @@ final class GatewayDoorTunnelCosts {
     private var openings: [Double] = []
     // how many ways out the last question had
     private var legs = 0
-    // the count of the last line that was said
-    private var lastSaid = 0
+    // when the line is due
+    private var due = GatewayLineDue()
 
     private init() {}
 
@@ -757,14 +728,10 @@ final class GatewayDoorTunnelCosts {
     func sayStatusIfDue() {
         lock.lock()
         let count = questions
-        let last = lastSaid
-        let band = count / GatewayDoorTunnelCosts.sayEvery
-        let lastBand = last / GatewayDoorTunnelCosts.sayEvery
-        guard count > 0, count == 1 || band > lastBand else {
+        guard due.isDue(count: count) else {
             lock.unlock()
             return
         }
-        lastSaid = count
         let line = GatewayDoorTunnelCosts.summary(questions: count, noWayOut: noWayOut,
                                                    answered: answered, noAnswer: noAnswer,
                                                    trips: trips, openings: openings, legs: legs)

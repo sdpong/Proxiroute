@@ -189,6 +189,17 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // start with a clean map so old browsing domains don't linger on disk
         DNSMapStore.shared.clear()
         ProviderDiagnostics.note("DNS proxy starting")
+        // The network of the machine is watched, so that the state of the old
+        // network is thrown away when the network changes.
+        //
+        // The dns proxy is a provider of its own: it does not live in the
+        // tunnel and it does not get the waking of the tunnel. A machine that
+        // was asleep has a new network, and the connections of the old one
+        // are dead, and the questions that go on them are answered by nothing.
+        InterfaceWatcher.shared.start()
+        InterfaceWatcher.shared.onChange {
+            OldNetwork.forget()
+        }
         // where the shared container of the app group is, for this process
         //
         // The extension runs as root and the app does not, so the two of them

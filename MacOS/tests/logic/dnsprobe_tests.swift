@@ -89,8 +89,22 @@ func callsIt(_ source: String, _ call: String) -> Bool {
 t("the app asks the proxy whether it answers", callsIt(viewModelSource, "DNSProxyProbe.isAnswering()"))
 t("the app writes the configuration again when the proxy does not answer",
   callsIt(viewModelSource, "self.addLog(\"INFO\", L10n.t(\"The DNS proxy was not called by the system."))
-t("the app asks only when it has not been answered",
-  callsIt(viewModelSource, "guard dnsProxyAnswers != true else { return }"))
+// The app has to ask again and again.
+//
+// The question used to be asked only until the first yes: a proxy that had
+// answered once was left alone afterwards. That had a hole in it - the system
+// can keep the entry and stop calling the provider at any time, and it was
+// seen after a new version of the extension was put in place - and then
+// nothing says anything about it any more.
+//
+// The question is asked again and again now, and the entry of the dns proxy
+// is not written again on every question: it is written again at most once a
+// minute, so that a system that refuses the configuration for a while has
+// the chance to accept it.
+t("the app asks the proxy again and again",
+  !callsIt(viewModelSource, "guard dnsProxyAnswers != true else { return }"))
+t("the app does not write the entry of the dns proxy on every question",
+  callsIt(viewModelSource, "dnsRewriteInterval"))
 
 if fails == 0 {
     print("dns proxy probe tests: ALL PASS")

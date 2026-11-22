@@ -883,6 +883,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // gateway go with them, and the traffic of the clients goes straight
         // to the router of the network.
         InterfaceList.shared.onPathChange = { [weak self] in
+            // The network of the machine is a new one: the connections that
+            // the app keeps open are bound to the network that is not there
+            // any more, and the answers that are remembered are about
+            // addresses that are not the addresses any more. They are thrown
+            // away here, so that the next question opens a new connection.
+            DNSOverTLS.forgetTheRoad()
+            DNSCache.clear()
             self?.gateway.networkChanged()
         }
         LocalProxyServer.setInterfaces(InterfaceList.shared.entries.map { (kind: $0.kind, name: $0.name) })
@@ -2209,28 +2216,49 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // is silent. The queries of the machine then go past it, the names of the
     // network are not known, and no window says anything about it.
     //
-    // The provider is asked, and the question is asked only when it has not
-    // been answered yet: a proxy that answers is asked once, and is left
-    // alone afterwards.
+    // The provider is asked, and the question is asked again and again: a
+    // proxy that has answered once was left alone afterwards, and that had a
+    // hole in it - the system can stop calling the provider at any time, and
+    // then nothing says anything about it any more.
     private func checkTheDNSProxyAnswers() {
-        guard dnsProxyAnswers != true else { return }
+        // The question is asked again and again, and not only until the first
+        // yes.
+        //
+        // A proxy that has answered once was left alone afterwards, and that
+        // had a hole in it: the system can keep the entry and stop calling
+        // the provider at any time - it was seen after a new version of the
+        // extension was put in place - and then the names of the machine are
+        // not known any more and no window says anything about it.
+        //
+        // The question is cheap: it is a name that is not a name, asked of
+        // the resolver of this machine, and the answer of this proxy is told
+        // apart from the answer of the resolver of the network.
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let answering = DNSProxyProbe.isAnswering()
             DispatchQueue.main.async {
-                guard let self = self, self.dnsProxyAnswers != true else { return }
-                self.dnsProxyAnswers = answering
+                guard let self = self else { return }
                 guard !answering else { return }
+                // The entry is not written again on every question: the
+                // system refuses the configuration while the extension is
+                // waiting for its approval, and that is a state that passes.
+                // Writing it every fifteen seconds would not let it pass.
+                let now = Date()
+                guard now.timeIntervalSince(self.lastDNSRewriteAt) > self.dnsRewriteInterval else { return }
+                self.lastDNSRewriteAt = now
                 self.addLog("INFO", L10n.t("The DNS proxy was not called by the system. It is being written again, so host names are known again."))
                 self.applyDNSProxy()
             }
         }
     }
 
+    // when the entry of the dns proxy was written again the last time
+    private var lastDNSRewriteAt = Date.distantPast
+    // how often the entry of the dns proxy is written again when it does not answer
+    private let dnsRewriteInterval: TimeInterval = 60
+
     // when the entry was looked at the last time, and how often
     private var lastDNSCheckAt = Date.distantPast
     private let dnsCheckInterval: TimeInterval = 30
-    // whether the dns proxy answered the last time it was asked
-    private var dnsProxyAnswers = false
 
     // the timer that keeps an eye on the DNS proxy entry
     private var dnsCheckTimer: Timer?
