@@ -512,8 +512,14 @@ check(answerBytes != nil, "the answer of the proxy comes back to the terminal")
 // of the questions that went out was one, and the first resolver of the
 // policy was asked first. They are asked at the same time now, and the
 // question goes out to every one of them.
+//
+// The list of the resolvers is put in order before it is said: the questions
+// go out at the same time, and the order in which they arrive is the order of
+// the threads, and it is not the same in every run. The book of the tests
+// marks what a test said, and a mark that moves in every run says that
+// something changed when nothing changed.
 check(relayProxy.served == before + policy.remoteResolvers.count,
-      "every resolver of the policy is asked (it went \(relayProxy.served - before) times, to \(relayProxy.asked))")
+      "every resolver of the policy is asked (it went \(relayProxy.served - before) times, to \(relayProxy.asked.sorted()))")
 check(Set(relayProxy.asked) == Set(policy.remoteResolvers),
       "the resolvers of the policy are the ones that are asked")
 

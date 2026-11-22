@@ -33,6 +33,92 @@ enum DNSProxyProbe {
         return isOurAnswer(answer)
     }
 
+    // The name that is asked about when the app wants to know whether the way
+    // out of this machine is open.
+    //
+    // It is a new name every time.
+    //
+    // The resolver of the machine keeps the answers it has, and a name that is
+    // asked again is answered from that memory: the road is not asked at all,
+    // and the answer says nothing about the road. That was seen on this
+    // machine on the 22nd of November 2026 - the question about a name that
+    // had been asked before did not reach the extension a second time. A name
+    // that is new every time goes out every time, and what comes back says
+    // something about the road.
+    //
+    // It lives under the .test domain, which is reserved for this and never
+    // resolves (RFC 6761), so that the name cannot be anybody's.
+    static func roadName(now: Date = Date(), serial: Int = nextSerial()) -> String {
+        return "p\(Int(now.timeIntervalSince1970))-\(serial).proxiroute.test"
+    }
+
+    // The number that makes the name of the road different every time.
+    private static let serialLock = NSLock()
+    private static var serialCount = 0
+    private static func nextSerial() -> Int {
+        serialLock.lock()
+        defer { serialLock.unlock() }
+        serialCount += 1
+        return serialCount
+    }
+
+    // Is the machine in the dark?
+    //
+    // The question is asked of the resolver of the machine, which is the dns
+    // proxy of this app while the proxy is on. The name is one that is not
+    // there, so that the answer says only whether somebody answered at all:
+    // "no such name" means the road answered, and the failure means that
+    // nobody answered and the machine has no name for anything.
+    //
+    // The wait is long enough for the whole way out: the road of the resolvers
+    // that speak tls is given a second and a tenth, and the road of the other
+    // side of the world three seconds. A question that is not answered in
+    // that time is dark as well - nobody answered it.
+    static func isDark(timeout: TimeInterval = 8) -> Bool {
+        return answerIsDark(ask(timeout: timeout, name: roadName()))
+    }
+
+    // Is the machine in the dark, and is it only asked after the dns proxy of
+    // this app has answered?
+    //
+    // The entry of the dns proxy is written back before the road is tried, and
+    // the system needs a moment to bring the provider back: the write itself
+    // took eight and a half seconds on this machine on the 22nd of November
+    // 2026. A question that is asked before the provider is back is a question
+    // that nobody answers, and the trial would say that the road is closed when
+    // it is open. That is what happened on this machine: four tries in a row
+    // failed and the machine stayed in the dark, and the entry of the dns proxy
+    // was a door that could be shut but not opened.
+    //
+    // So the proxy is waited for first. The question it refuses itself says
+    // that it is there, and only then the road is asked.
+    //
+    // The wait is given up after a while: a proxy that does not come back is a
+    // proxy that is not there, and the machine stays in the dark - which is the
+    // same place it was before the try.
+    static func isDarkWhenTheProxyAnswers(timeout: TimeInterval = 30,
+                                           isAnswering: () -> Bool = { DNSProxyProbe.isAnswering() },
+                                           ask: () -> [UInt8]? = { DNSProxyProbe.ask(timeout: 8, name: roadName()) }) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if isAnswering() { break }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return answerIsDark(ask())
+    }
+
+    // The reading of an answer.
+    //
+    // Nothing at all is dark: nobody answered. The failure is dark: the
+    // question was asked and nobody answered it. Everything else is light:
+    // somebody answered, and what it said does not matter - a name that is not
+    // there is an answer, and the machine is not in the dark because of it.
+    static func answerIsDark(_ answer: [UInt8]?) -> Bool {
+        guard let answer else { return true }
+        guard answer.count >= 4 else { return true }
+        return Int(answer[3] & 0x0F) == 2
+    }
+
     // Is this answer the one of this dns proxy?
     //
     // It refused a thing that is not a name, and it made the refusal itself:
@@ -53,8 +139,8 @@ enum DNSProxyProbe {
 
     // Sends the question to the resolver of this machine and waits for the
     // answer.
-    private static func ask(timeout: TimeInterval) -> [UInt8]? {
-        let query = makeQuery(name: probeName)
+    private static func ask(timeout: TimeInterval, name: String = probeName) -> [UInt8]? {
+        let query = makeQuery(name: name)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }

@@ -403,6 +403,13 @@ struct SettingsTabView: View {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if viewModel.dnsOnHold {
+                        Text(L10n.t("The DNS proxy is off for the moment: this machine could not get an answer for a name, so the names are asked of the network. The proxy is turned on again by itself when the way out works."))
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                 }
             }
             .formStyle(.grouped)

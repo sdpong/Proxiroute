@@ -223,6 +223,7 @@ run_test udprule_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/Proxy
 run_test dnsremote_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
 run_shared_test dnsmap_tests.swift
 run_test dnsprobe_tests.swift "$APP/DNSProxyProbe.swift"
+run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsroad_tests.swift
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 

@@ -18,6 +18,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // the system DNS proxy lets the extension learn which names belong to which addresses, which
     // host name rules and "send hostname" need. per profile, on by default
     @Published var isDNSEnabled = true
+    // Is the dns proxy held off right now?
+    //
+    // It is held off when the machine could not get an answer for a name: both
+    // roads of the dns were closed, and the dns proxy of this app could only
+    // say "the question was not answered". The switch of the person is not
+    // touched - the program turned the dns proxy off for a while, and it will
+    // turn it on again by itself. The window says so while it is so.
+    @Published private(set) var dnsOnHold = false
     // set once the extension is installed, the DNS entry is only touched after that
     private var extensionReady = false
     // the tunnel start is watched: macOS can stop it again at once without saying why (#282)
@@ -449,6 +457,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
         // the proxy server of the app needs to know the interfaces
         startLocalProxyInterfaceWatch()
+        // and the machine is asked now and then whether it can get an answer
+        // for a name at all: the dns proxy of this app must not leave the
+        // machine without a way out to the names of the network
+        startDNSFallbackTimer()
         // and it starts when the mode says so
         if runtimeMode.runsLocalProxyServer {
             startLocalProxyServer()
@@ -557,6 +569,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     func toggleDNS() {
         isDNSEnabled.toggle()
         UserDefaults.standard.set(isDNSEnabled, forKey: "dnsEnabled")
+        // The choice of the person is the choice of the person: the program
+        // does not hold the dns proxy off behind their back, and it does not
+        // take it back either.
+        dnsOnHold = false
+        dnsFallback.forget()
         applyDNSProxy()
     }
 
@@ -891,6 +908,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             DNSOverTLS.forgetTheRoad()
             DNSCache.clear()
             self?.gateway.networkChanged()
+            // The way out of the machine is asked right away: the network has
+            // changed, and the machine may be in the dark for a moment - it
+            // was in the dark after it woke up on the 22nd of November 2026.
+            self?.askTheMachineNow()
         }
         LocalProxyServer.setInterfaces(InterfaceList.shared.entries.map { (kind: $0.kind, name: $0.name) })
     }
@@ -2043,7 +2064,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // uses it as well, so it is of use in every mode - and the person asked
         // for it with a switch of its own. The switch decides, the mode does
         // not.
-        let enable = isDNSEnabled
+        //
+        // The hold of the fallback decides with it: when the machine could not
+        // get an answer for a name, the entry is turned off for a while, and
+        // the switch of the person says that the dns is wanted - the program
+        // turned the entry off for a moment, and it turns it on again by
+        // itself.
+        let enable = isDNSEnabled && !dnsOnHold
         // the entry can be turned off by the system at any time, and it is
         // watched for as long as the person wants it
         if enable {
@@ -2186,7 +2213,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // So the entry is looked at from time to time while the tunnel runs, and it
     // is written again when it is off.
     private func ensureDNSProxyEntry() {
-        guard isDNSEnabled else { return }
+        // While the dns proxy is held off the entry is off on purpose, and it
+        // must not be written again here: the machine is asked through the
+        // resolver of the network while the hold is on, and the entry of the
+        // dns proxy would take that away from it.
+        guard isDNSEnabled, !dnsOnHold else { return }
         let now = Date()
         guard now.timeIntervalSince(lastDNSCheckAt) > dnsCheckInterval else { return }
         lastDNSCheckAt = now
@@ -2277,6 +2308,177 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.dnsCheckTimer?.invalidate()
             self?.dnsCheckTimer = nil
+        }
+    }
+
+    // MARK: - the fallback: the machine must not be left in the dark
+
+    // The dns proxy of this app is the way out of the machine to the names of
+    // the network: it asks a resolver that speaks tls, and when that road is
+    // closed it asks a resolver on the other side of the world.
+    //
+    // When both roads are closed the extension can only say "the question was
+    // not answered", and the machine is left in the dark: no name is known,
+    // and nothing that uses a name can be reached. That is what happened on
+    // this machine after it woke up on the 22nd of November 2026, and the way
+    // out of it was to turn the dns proxy off by hand.
+    //
+    // So the machine is asked now and then whether it can get an answer, and
+    // the dns proxy is turned off for a while when the answer says that it
+    // cannot. The switch of the person is not touched: the program turns the
+    // entry off for a moment, and it turns it on again by itself.
+    private func checkTheWayOutOfTheMachine() {
+        guard isDNSEnabled else { return }
+        let now = Date()
+        if dnsFallback.holding {
+            // The entry is off while the hold is on, so the machine is asked
+            // through the resolver of the network now - and that answer says
+            // nothing about the way out of this app. The way out is tried
+            // again instead: the entry is written again and the machine is
+            // asked whether it can get an answer now.
+            guard dnsFallback.mayTry(now: now) else { return }
+            dnsOnHold = false
+            applyDNSProxy()
+            askTheMachineAfterTheProxyIsBack { dark in
+                let decision = self.dnsFallback.noteTrial(dark: dark, now: Date())
+                self.applyTheDecision(decision)
+            }
+            return
+        }
+        // The machine is asked now and then. The question is asked more often
+        // when the last answer was a failure: a road can be closed for a
+        // moment, and the machine should not stay in the dark for long when it
+        // is not.
+        let interval = lastTheMachineWasDark ? dnsAlarmInterval : dnsIdleInterval
+        guard now.timeIntervalSince(lastTheMachineWasAskedAt) > interval else { return }
+        askTheMachineNow()
+    }
+
+    // The machine is asked right away.
+    private func askTheMachineNow() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isDNSEnabled else { return }
+            self.lastTheMachineWasAskedAt = Date()
+            self.askTheMachine { dark in
+                self.lastTheMachineWasDark = dark
+                let decision = self.dnsFallback.note(dark: dark, now: Date())
+                self.applyTheDecision(decision)
+            }
+        }
+    }
+
+    // Asks the machine whether it can get an answer for a name.
+    //
+    // The question goes to the resolver of the machine, which is the dns proxy
+    // of this app while the entry is on. The answer says whether somebody
+    // answered at all.
+    //
+    // Only one question is on its way at a time: the answer of a question that
+    // is not there yet is not needed, and two of them at once would say
+    // nothing about the road that one of them is about.
+    private func askTheMachine(_ done: @escaping (Bool) -> Void) {
+        guard !theMachineIsBeingAsked else { return }
+        theMachineIsBeingAsked = true
+        DispatchQueue.global(qos: .utility).async {
+            let dark = DNSProxyProbe.isDark()
+            DispatchQueue.main.async {
+                self.theMachineIsBeingAsked = false
+                done(dark)
+            }
+        }
+    }
+
+    // The try: the entry is written back, and the machine is asked again.
+    //
+    // The proxy of this app needs a moment to come back after the entry was
+    // written: the system took eight and a half seconds to bring the provider
+    // back on this machine on the 22nd of November 2026. A question that is
+    // asked before the provider is back is a question that nobody answers, and
+    // the try would say that the road is closed when it is open - the machine
+    // would stay in the dark and the entry would be a door that could be shut
+    // but not opened.
+    //
+    // So the proxy is waited for first, and the road is asked after it.
+    private func askTheMachineAfterTheProxyIsBack(_ done: @escaping (Bool) -> Void) {
+        guard !theMachineIsBeingAsked else { return }
+        theMachineIsBeingAsked = true
+        DispatchQueue.global(qos: .utility).async {
+            AppLog.write("the try of the way out: waiting for the dns proxy to come back")
+            let dark = DNSProxyProbe.isDarkWhenTheProxyAnswers()
+            DispatchQueue.main.async {
+                self.theMachineIsBeingAsked = false
+                done(dark)
+            }
+        }
+    }
+
+    // What the book of the darkness says.
+    private func applyTheDecision(_ decision: DNSFallbackBook.Decision) {
+        switch decision {
+        case .none:
+            return
+        case .hold:
+            holdTheDNSProxy()
+        case .release:
+            releaseTheDNSProxy()
+        }
+    }
+
+    // The dns proxy is turned off for a while.
+    //
+    // The machine is asked through the resolver of the network from now on,
+    // and it has a way out to the names again. The names leave the machine in
+    // plain text while the hold is on - that is the price of a machine that
+    // has a network at all, and it is what the way out of the problem of the
+    // 22nd of November 2026 was.
+    private func holdTheDNSProxy() {
+        dnsOnHold = true
+        addLog("WARN", L10n.t("The DNS proxy was turned off: this machine could not get an answer for a name. The names are asked of the network until the way out works again."))
+        AppLog.write("the dns proxy was turned off: the machine could not get an answer for a name", level: "ERROR")
+        applyDNSProxy()
+    }
+
+    // The dns proxy is on again: the machine gets an answer for a name again.
+    private func releaseTheDNSProxy() {
+        dnsOnHold = false
+        addLog("INFO", L10n.t("The DNS proxy is on again: this machine gets an answer for a name again."))
+        AppLog.write("the dns proxy is on again", level: "INFO")
+    }
+
+    // the book of the darkness
+    private var dnsFallback = DNSFallbackBook.Book()
+    // when the machine was asked the last time
+    private var lastTheMachineWasAskedAt = Date.distantPast
+    // was the answer of the machine a failure the last time
+    private var lastTheMachineWasDark = false
+    // is a question on its way
+    private var theMachineIsBeingAsked = false
+
+    // How often the machine is asked when everything is fine.
+    //
+    // The question goes out to the road of the resolvers that speak tls and
+    // to the road of the other side of the world, and it is written down in
+    // the log of the extension every time. A name that is asked now and then
+    // keeps that log from growing for nothing.
+    //
+    // A minute is the wait: the machine is without a way out to the names of
+    // the network until the hold comes, and a hold that comes late is a hold
+    // that comes too late.
+    private let dnsIdleInterval: TimeInterval = 60
+
+    // How often the machine is asked when the last answer was a failure.
+    private let dnsAlarmInterval: TimeInterval = 30
+
+    // The timer that asks the machine whether it can get an answer.
+    private var dnsFallbackTimer: Timer?
+
+    private func startDNSFallbackTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.dnsFallbackTimer == nil else { return }
+            self.dnsFallbackTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                self?.checkTheWayOutOfTheMachine()
+            }
         }
     }
 
