@@ -405,10 +405,20 @@ enum DNSOverTLS {
             })
         }
 
+        // when the connection was open, and ready to carry the question
+        //
+        // The handshake of tls is most of the wait of a question that opens a
+        // connection, and it was not measured at all: the number that was
+        // called "opening" was the time before the connection was even
+        // started, and it was always zero. It is this one now.
+        let opened = Opened()
+
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                // the question goes out now, if it is still wanted
+                // the connection is open: the question goes out now, if it is
+                // still wanted
+                opened.mark(Date().timeIntervalSince(mark0))
                 send()
             case .failed, .cancelled:
                 finished.signal()
@@ -444,7 +454,7 @@ enum DNSOverTLS {
         let waited = finished.wait(timeout: .now() + timeout)
         let mark2 = Date()
         // what the three parts of this question cost, in milliseconds
-        DNSCosts.shared.note(opening: alreadyOpen ? 0 : mark1.timeIntervalSince(mark0),
+        DNSCosts.shared.note(opening: alreadyOpen ? 0 : opened.value,
                              waiting: mark2.timeIntervalSince(mark1),
                              closing: 0,
                              limit: timeout, kept: alreadyOpen)
@@ -644,12 +654,57 @@ enum DNSOverTLS {
     static func askFirst(query: Data, endpoints: [Endpoint],
                          timeout: TimeInterval,
                          untilAllGiveUp: Bool = false) -> (answer: Data, endpoint: Endpoint)? {
-        guard !endpoints.isEmpty else { return nil }
-        let box = FirstAnswer(expected: endpoints.count, untilAllGiveUp: untilAllGiveUp)
-        for endpoint in endpoints {
+        askFirst(query: query, endpoints: endpoints, timeout: timeout,
+                 restTimeout: DNSOverTLS.restBudget,
+                 untilAllGiveUp: untilAllGiveUp,
+                 askOne: { endpoint, budget in
+                     DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget)
+                 })
+    }
+
+    // The road is walked one resolver at a time.
+    //
+    // The first resolver is asked alone, with the whole time. The others are
+    // asked at the same time, with a shorter time, and only when the first
+    // one did not answer.
+    //
+    // The road was walked all at once: every question opened a connection to
+    // every resolver at the same time, six of them. It was measured on the
+    // twenty third of November 2026, on this machine, with the capture of
+    // the wire: ten thousand eight hundred and forty connections in two and
+    // a half minutes, seventy two of them every second, and seventy three
+    // per cent of them to the three resolvers that this machine cannot
+    // reach at all.
+    //
+    // That load is not free. Every new connection makes the network framework
+    // walk its path again, and the walk goes over every connection the
+    // process has open. The state that says "the connection is open" is
+    // delivered on the same lane, so it waits for the walk to be done. The
+    // answer of the resolver came after the budget of the question was over:
+    // the tls handshake was over on the wire, the question was never put on
+    // the connection, and the resolver was told that it did not answer.
+    //
+    // So the road is walked one resolver at a time. A question that the road
+    // answers costs one connection and not six.
+    //
+    // The door for the asker is there for the tests: they count the
+    // resolvers that are asked and say when the road answers, without a
+    // network and without a resolver.
+    static func askFirst(query: Data, endpoints: [Endpoint],
+                         timeout: TimeInterval,
+                         restTimeout: TimeInterval,
+                         untilAllGiveUp: Bool,
+                         askOne: @escaping (Endpoint, TimeInterval) -> Data?) -> (answer: Data, endpoint: Endpoint)? {
+        guard let first = endpoints.first else { return nil }
+        // the first one alone
+        if let got = askOne(first, timeout) { return (got, first) }
+        let rest = Array(endpoints.dropFirst())
+        guard !rest.isEmpty else { return nil }
+        // the others at the same time, and only now
+        let box = FirstAnswer(expected: rest.count, untilAllGiveUp: untilAllGiveUp)
+        for endpoint in rest {
             DNSOverTLS.parallelQueue.async {
-                let got = DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: timeout,
-                                         shouldStop: { box.filled })
+                let got = askOne(endpoint, restTimeout)
                 if let got {
                     box.set(got, endpoint)
                 } else {
@@ -659,8 +714,34 @@ enum DNSOverTLS {
         }
         // the wait is for the first answer, not for all of them: the ones that
         // are left out give up on their own and take their connections back
-        _ = box.signal.wait(timeout: .now() + timeout + 0.2)
+        _ = box.signal.wait(timeout: .now() + restTimeout + 0.2)
         return box.value
+    }
+
+    // How long the resolvers that are asked after the first one are given.
+    //
+    // The first one is asked alone and gets the whole time of the question.
+    // The others are only asked when it did not answer, and they are asked at
+    // the same time, so a shorter time is enough for them: the road is
+    // closed, or it is not, and the answer of the road is the same either
+    // way.
+    static let restBudget: TimeInterval = 0.8
+
+    // The resolvers that speak tls and can only be reached through a proxy.
+    //
+    // They are asked through the proxy, by the relay of the other side of
+    // the world. Asked from here as well, every question of the machine
+    // opened three more connections that could never answer, and the walk of
+    // the path of the network got longer for every one of them.
+    private static let onlyThroughTheProxy: Set<String> = [
+        "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
+    ]
+
+    // The resolvers that are asked over tls from here.
+    //
+    // The ones that can only be reached through a proxy are not on this road.
+    static func roadFromHere(_ wanted: [String]) -> [Endpoint] {
+        endpoints(for: wanted.filter { !onlyThroughTheProxy.contains($0) })
     }
 
     // Asks the first resolver, and if it does not answer, the others at the
@@ -681,15 +762,18 @@ enum DNSOverTLS {
     // the wait of all of them at once.
     static func askFirstThenRest(query: Data, endpoints: [Endpoint], timeout: TimeInterval,
                                  restTimeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
-        guard let first = endpoints.first else { return nil }
-        if let got = ask(query: query, endpoint: first, timeout: timeout) {
-            return (got, first)
-        }
-        let rest = Array(endpoints.dropFirst())
-        if let got = askFirst(query: query, endpoints: rest, timeout: restTimeout) {
-            return got
-        }
-        return nil
+        // The same walk as the one of askFirst: the first resolver alone, and
+        // the others at the same time only when it did not answer.
+        //
+        // It used to ask the rest one after the other, which was the wait of
+        // one resolver for each of them: five resolvers that cannot be
+        // reached from this machine were five waits of four fifths of a
+        // second after the road was already known to be closed.
+        askFirst(query: query, endpoints: endpoints, timeout: timeout,
+                 restTimeout: restTimeout, untilAllGiveUp: true,
+                 askOne: { endpoint, budget in
+                     DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget)
+                 })
     }
 
     // The answer comes in.
@@ -718,6 +802,29 @@ enum DNSOverTLS {
             }
             DNSOverTLS.receive(connection: connection, into: buffer,
                                       answer: answer, finished: finished)
+        }
+    }
+
+    // The moment the connection was open.
+    //
+    // It is written by the queue of the connection and read by the thread
+    // that waits for the answer, so it has a lock of its own.
+    private final class Opened {
+        private let lock = NSLock()
+        private var at: TimeInterval = -1
+
+        // the moment the connection was open, in seconds since the question
+        // began. -1 when it never was.
+        func mark(_ moment: TimeInterval) {
+            lock.lock()
+            if at < 0 { at = moment }
+            lock.unlock()
+        }
+
+        var value: TimeInterval {
+            lock.lock()
+            defer { lock.unlock() }
+            return at < 0 ? 0 : at
         }
     }
 

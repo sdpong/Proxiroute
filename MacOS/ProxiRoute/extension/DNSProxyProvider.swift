@@ -371,6 +371,15 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // what the three parts of a question over tls cost: the opening of the
         // connection, the waiting for the answer, and the closing of it
         ProviderDiagnostics.note("DNS tls costs: \(DNSCosts.shared.summary())")
+        // how many resolvers the road of the resolvers that speak tls holds.
+        //
+        // It is the number of connections that a question of the machine opens
+        // on it, and it was six until the twenty third of November 2026: the
+        // resolvers of the policy were asked from here as well, and three of
+        // them cannot be reached from here at all.
+        let road = DNSProxyProvider.tlsEndpoints(policy: DNSPolicyStore.shared.policy)
+        ProviderDiagnostics.note("DNS road: \(road.count) resolver(s) that can be reached from here: "
+            + road.map { $0.label }.joined(separator: ", "))
         // what the tunnel side costs: the wait for a socket, the round trip,
         // and the time the answer lay there waiting to be seen
         ProviderDiagnostics.note("DNS tunnel costs: \(DNSTunnelCosts.shared.summary())")
@@ -784,9 +793,17 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // are the ones that are reached through the proxy, and asking one of them
     // from here costs a timeout before it is given up on.
     private static func tlsEndpoints(policy: DNSPolicy) -> [DNSOverTLS.Endpoint] {
+        // The resolvers that can be reached from here, and only those.
+        //
+        // The resolvers of the policy are asked through the proxy, by the
+        // relay of the other side of the world. Asked from here as well, every
+        // question of the machine opened three more connections that could
+        // never answer, and the walk of the path of the network got longer for
+        // every one of them: the state that says "the connection is open" is
+        // delivered on the same lane, and it waited for the walk to be done.
         var list = DNSOverTLS.direct
         list.append(contentsOf: policy.remoteResolvers)
-        return DNSOverTLS.endpoints(for: list)
+        return DNSOverTLS.roadFromHere(list)
     }
 
     // The queue the questions that go to the other side of the world are asked

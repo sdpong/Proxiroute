@@ -235,7 +235,10 @@ enum GatewayDNSChannel {
         let policy = GatewayDNSChannel.policy
         lock.unlock()
         let hosts = GatewayDNSChannel.resolvers(of: policy).map { $0.host }
-        return DNSOverTLS.endpoints(for: hosts)
+        // The resolvers that can be reached from here. The ones that can only
+        // be reached through the proxy are asked through the proxy, and
+        // asking them from here opened connections that could never answer.
+        return DNSOverTLS.roadFromHere(hosts)
     }
 
     // The way out of the channel.
