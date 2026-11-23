@@ -45,6 +45,38 @@ enum DNSFallbackBook {
         // How many dark answers in a row before the dns proxy is turned off.
         static let darksToHold = 2
 
+        // How many questions the try asks.
+        //
+        // The try has to outlast the road. It was measured on this machine on
+        // the 23rd of November 2026:
+        //
+        //   - the network of the machine was ready four seconds after the
+        //     wi-fi came back: the tcp port of the resolver opened at once,
+        //     and the tls handshake with it took fifteen milliseconds.
+        //   - the road of the app was still closed a long time after that.
+        //     The app's own copy of the road answered at 11:13:36, and the
+        //     network had come back at 11:12:52: forty four seconds. The
+        //     road of the extension answered at 11:37:47, and the network
+        //     had come back at 11:36:24: eighty one seconds - while the tcp
+        //     port of the same resolver was open to another program of the
+        //     machine three seconds after the network was back, and stayed
+        //     open.
+        //   - the try of 11:12:51 gave up at 11:13:19, twenty eight seconds
+        //     after it began: it asked twice, fifteen seconds apart, and the
+        //     road was not back yet.
+        //
+        // So the try asks more than once and keeps asking: six questions,
+        // fifteen seconds apart, about a minute and three quarters. The
+        // questions are further apart than the memory of the road - ten
+        // seconds - so every question of the try is asked against the road
+        // itself and not against a road that is only believed to be closed.
+        //
+        // Six is a bet, and it is a bet that the next measurement will either
+        // confirm or correct: the road of the extension was measured to wake
+        // up after eighty one seconds, and six questions reach a hundred and
+        // five.
+        static let trialQuestions = 6
+
         // How long the book waits before it tries the way out again.
         //
         // The first try is after a minute: the road may open again in a
@@ -101,9 +133,28 @@ enum DNSFallbackBook {
         //
         // A machine that is still in the dark goes back to the hold, and the
         // next try waits longer. A machine that sees the light is let go.
-        mutating func noteTrial(dark: Bool, now: Date) -> Decision {
+        //
+        // The try is judged by the same rule as everything else: one dark
+        // answer is not enough. The rule of the two darks is the rule of the
+        // hold, and the try is a question about the same road.
+        //
+        // It was measured on this machine on the 23rd of November 2026: the
+        // try of 10:41:29 asked the road once, the wi-fi was coming back at
+        // that moment, and the address of the wi-fi takes about three seconds
+        // to come. The single question was not answered, and the machine was
+        // left in the dark until the next try five minutes later.
+        //
+        // The try of 11:12:51 asked twice and gave up twenty eight seconds
+        // after it began. The road of the app was still closed at that moment
+        // and came back forty four seconds after the network came back, so
+        // the try has to ask more than twice - see trialQuestions.
+        //
+        // darkAnswers: how many dark answers the road gave in a row at the
+        // end. A road that answered at the end gave none: the row of darks
+        // was ended by an answer.
+        mutating func noteTrial(darkAnswers: Int, now: Date) -> Decision {
             guard holding else { return .none }
-            if dark {
+            if darkAnswers >= Book.darksToHold {
                 trialWait = min(trialWait * 5, Book.longestTrialWait)
                 nextTryAt = now.addingTimeInterval(trialWait)
                 return .hold

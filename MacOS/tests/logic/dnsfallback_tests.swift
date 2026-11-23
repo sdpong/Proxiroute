@@ -21,6 +21,10 @@ import Foundation
 var fails = 0
 func t(_ name: String, _ ok: Bool) { if !ok { fails += 1; print("  FAIL \(name)") } else { print("  ok   \(name)") } }
 
+// The folder of the sources of the app: the tests read them, so that the
+// shape of the program can be looked at.
+let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? "")
+
 // MARK: - the book of the darkness
 
 let start = Date(timeIntervalSince1970: 1_700_000_000)
@@ -61,28 +65,44 @@ t("the first try waits", !held.mayTry(now: start.addingTimeInterval(59)))
 t("the try may be made after a minute", held.mayTry(now: start.addingTimeInterval(61)))
 
 // A try that does not work waits longer, and longer again.
+//
+// The try is judged by the number of dark answers in a row, and the rule is
+// the rule of the hold: two of them. One dark answer is not enough - it was
+// measured on this machine on the 23rd of November 2026 that the address of
+// the wi-fi takes about three seconds to come, and a try that asked once while
+// the wi-fi was coming back left the machine in the dark for five more
+// minutes.
 t("a try that does not work holds again",
-  held.noteTrial(dark: true, now: start.addingTimeInterval(61)) == .hold)
+  held.noteTrial(darkAnswers: 2, now: start.addingTimeInterval(61)) == .hold)
 t("and the next try waits longer than the first one",
   !held.mayTry(now: start.addingTimeInterval(61 + 299)))
 t("and it may be made later", held.mayTry(now: start.addingTimeInterval(61 + 301)))
 t("a second try that does not work waits longer still",
-  held.noteTrial(dark: true, now: start.addingTimeInterval(61 + 301)) == .hold)
+  held.noteTrial(darkAnswers: 2, now: start.addingTimeInterval(61 + 301)) == .hold)
 t("and the wait does not grow for ever",
   !held.mayTry(now: start.addingTimeInterval(61 + 301 + 899)))
 t("but it is still made", held.mayTry(now: start.addingTimeInterval(61 + 301 + 901)))
 
 // A try that works lets the machine go.
 t("a try that works releases the dns proxy",
-  held.noteTrial(dark: false, now: start.addingTimeInterval(2000)) == .release)
+  held.noteTrial(darkAnswers: 0, now: start.addingTimeInterval(2000)) == .release)
 t("the book does not hold any more", !held.holding)
+
+// One dark answer is not enough: the machine is let go.
+var oneDark = DNSFallbackBook.Book()
+_ = oneDark.note(dark: true, now: start)
+_ = oneDark.note(dark: true, now: start)
+t("the hold is on before the try", oneDark.holding)
+t("one dark answer lets the machine go",
+  oneDark.noteTrial(darkAnswers: 1, now: start.addingTimeInterval(61)) == .release)
+t("and the book does not hold any more", !oneDark.holding)
 
 // The wait starts again from the beginning after a try that worked.
 var again = DNSFallbackBook.Book()
 _ = again.note(dark: true, now: start)
 _ = again.note(dark: true, now: start)
-_ = again.noteTrial(dark: true, now: start)
-_ = again.noteTrial(dark: false, now: start)
+_ = again.noteTrial(darkAnswers: 2, now: start)
+_ = again.noteTrial(darkAnswers: 0, now: start)
 t("the machine is let go", !again.holding)
 t("and the wait starts again", !again.mayTry(now: start.addingTimeInterval(2000 + 59)))
 
@@ -148,12 +168,13 @@ t("every label of the name of the road is a name",
 
 var polls = 0
 var roadAsked = 0
-let lightAfterTheProxyAnswered = DNSProxyProbe.isDarkWhenTheProxyAnswers(
+let lightAfterTheProxyAnswered = DNSProxyProbe.countTheDarks(
     timeout: 1,
+    wait: { },
     isAnswering: { polls += 1; return true },
     ask: { roadAsked += 1; return answer(code: 3) })
 t("the road is asked once", roadAsked == 1)
-t("a road that answers is not dark", !lightAfterTheProxyAnswered)
+t("a road that answers is not dark", lightAfterTheProxyAnswered == 0)
 t("the proxy was asked", polls >= 1)
 
 // The proxy that needs a moment: the road is asked only after it answered.
@@ -161,8 +182,9 @@ var latePolls = 0
 var theProxyAnswered = false
 var lateRoadAsked = 0
 var askedWhileTheProxyWasAway = false
-_ = DNSProxyProbe.isDarkWhenTheProxyAnswers(
+_ = DNSProxyProbe.countTheDarks(
     timeout: 5,
+    wait: { },
     isAnswering: {
         latePolls += 1
         if latePolls >= 3 { theProxyAnswered = true }
@@ -180,25 +202,101 @@ t("the proxy was asked until it answered", latePolls >= 3)
 // stays in the dark - which is the same place it was before the try.
 var foreverPolls = 0
 var foreverRoad = 0
-let darkWithoutTheProxy = DNSProxyProbe.isDarkWhenTheProxyAnswers(
+let darkWithoutTheProxy = DNSProxyProbe.countTheDarks(
     timeout: 2.5,
+    wait: { },
     isAnswering: { foreverPolls += 1; return false },
     ask: { foreverRoad += 1; return nil })
-t("a proxy that does not come back leaves the machine in the dark", darkWithoutTheProxy)
-t("the road is asked even when the proxy did not come back", foreverRoad == 1)
+t("a proxy that does not come back leaves the machine in the dark",
+  darkWithoutTheProxy == DNSFallbackBook.Book.trialQuestions)
+t("the road is asked even when the proxy did not come back",
+  foreverRoad == DNSFallbackBook.Book.trialQuestions)
 t("the wait is given up", foreverPolls >= 2)
 
 // The reading of the road does not change: the failure is still dark.
 t("the failure of the road is dark when the proxy answered",
-  DNSProxyProbe.isDarkWhenTheProxyAnswers(timeout: 1,
-                                           isAnswering: { true }, ask: { answer(code: 2) }))
+  DNSProxyProbe.countTheDarks(timeout: 1, wait: { },
+                              isAnswering: { true }, ask: { answer(code: 2) })
+  == DNSFallbackBook.Book.trialQuestions)
 t("the road that says the name is not there is not dark",
-  !DNSProxyProbe.isDarkWhenTheProxyAnswers(timeout: 1,
-                                            isAnswering: { true }, ask: { answer(code: 3) }))
+  DNSProxyProbe.countTheDarks(timeout: 1, wait: { },
+                              isAnswering: { true }, ask: { answer(code: 3) }) == 0)
+
+// The try asks the road more than once, and it waits between the questions.
+//
+// One question was the fault of the round 72: the try of 10:41:29 asked once
+// while the wi-fi was coming back, and the machine was left in the dark for
+// five more minutes.
+var askedOnce = 0
+var waits = 0
+var answers = [false, true]
+let oneDarkThenLight = DNSProxyProbe.countTheDarks(
+    timeout: 1,
+    wait: { waits += 1 },
+    isAnswering: { true },
+    ask: { askedOnce += 1; return answer(code: answers[askedOnce - 1] ? 3 : 2) })
+t("the road is asked twice when the first answer is dark", askedOnce == 2)
+t("and there is a wait between the questions", waits == 1)
+t("one dark answer and one light answer is not a closed road", oneDarkThenLight == 0)
+
+// The row of the darks is the row at the end.
+//
+// The try asks five questions now, and a row that was ended by an answer is a
+// row of nothing: the try of five questions that answered at the fourth is a
+// try that worked, and it is not a try that failed because the first three
+// questions were dark.
+//
+// The first version counted the darks that came before the answer and stopped
+// there. With two questions that was the same thing, and with five questions
+// it was not: a try that was dark three times and then answered would have
+// been counted as three darks in a row, and the machine would have been left
+// in the dark although the road had answered.
+var rowAnswers = [false, false, true]
+var rowAsked = 0
+let darkTwiceThenLight = DNSProxyProbe.countTheDarks(
+    timeout: 1,
+    wait: { },
+    isAnswering: { true },
+    ask: { rowAsked += 1; return answer(code: rowAnswers[rowAsked - 1] ? 3 : 2) })
+t("the road is asked until it answers", rowAsked == 3)
+t("a row that was ended by an answer is a row of nothing", darkTwiceThenLight == 0)
+
+// The try has to outlast the road.
+//
+// It was measured on this machine on the 23rd of November 2026: the network
+// was ready four seconds after the wi-fi came back - the tcp port of the
+// resolver opened at once and the tls handshake with it took fifteen
+// milliseconds - and the road of the app was still closed forty four seconds
+// later. The try of 11:12:51 gave up twenty eight seconds after it began,
+// sixteen seconds too early.
+//
+// So the try asks more than twice. The road of the extension was measured to
+// wake up eighty one seconds after the network of the machine came back, and
+// the questions are fifteen seconds apart.
+t("the try asks more than twice", DNSFallbackBook.Book.trialQuestions >= 4)
+t("the try asks enough questions to outlast the road",
+  DNSFallbackBook.Book.trialQuestions * 15 >= 81)
+t("the try can reach the number of darks that holds the dns proxy",
+  DNSFallbackBook.Book.trialQuestions >= DNSFallbackBook.Book.darksToHold)
+
+// The wait between the questions has to be longer than the memory of the road.
+//
+// The road that is found closed is remembered for a while, and the questions
+// that come in that time are not asked of it at all. A second question that
+// came before the memory is over would be asked against a road that is
+// believed to be closed, and it would say nothing.
+t("the memory of the road is ten seconds", DNSRoadBook.closedMemory == 10)
+t("the wait between the questions of the try is longer than the memory of the road",
+  15 > DNSRoadBook.closedMemory)
+let probeSource = (try? String(contentsOf: appDir.appendingPathComponent("DNSProxyProbe.swift"),
+                               encoding: .utf8)) ?? ""
+t("the source of the probe is there", !probeSource.isEmpty)
+t("the wait between the questions is a number that is written down",
+  probeSource.contains("Thread.sleep(forTimeInterval: 15)"))
+t("the wait is not a variable", !probeSource.contains("Thread.sleep(forTimeInterval: gap)"))
 
 // MARK: - the shape of the app
 
-let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? "")
 let viewModelSource = (try? String(contentsOf: appDir.appendingPathComponent("ProxiRouteViewModel.swift"),
                                     encoding: .utf8)) ?? ""
 
@@ -288,6 +386,18 @@ let writeAt = watchBody.range(of: "applyDNSProxy()")?.lowerBound
 t("the entry is written again before the machine is asked",
   letGoAt != nil && writeAt != nil && letGoAt! < writeAt!)
 
+// A try that is on its way is left alone.
+//
+// The try asks the road for a minute and a half now, and the check of the
+// machine comes every fifteen seconds. Without this the entry of the dns
+// proxy would be written again under the try: the provider would be stopped
+// and started while the try is asking the road, and the question that was on
+// its way would be answered by nothing.
+let busyGuardAt = watchBody.range(of: "guard !theMachineIsBeingAsked else { return }")?.lowerBound
+t("the watch leaves a try that is on its way alone", busyGuardAt != nil)
+t("and it says so before the entry is written again",
+  busyGuardAt != nil && writeAt != nil && busyGuardAt! < writeAt!)
+
 // The try waits for the proxy of this app to come back before the machine is
 // asked. The system needs a moment to bring the provider back after the entry
 // was written - eight and a half seconds on this machine on the 22nd of
@@ -299,7 +409,35 @@ t("the try waits for the proxy before it asks the machine",
 t("the wait for the proxy is there",
   viewModelSource.contains("func askTheMachineAfterTheProxyIsBack"))
 t("the wait asks the machine through the proxy that has come back",
-  viewModelSource.contains("isDarkWhenTheProxyAnswers"))
+  viewModelSource.contains("countTheDarks"))
+
+// The try is judged by the number of dark answers, not by one of them.
+t("the try counts the dark answers",
+  viewModelSource.contains("noteTrial(darkAnswers: darks"))
+t("the number of the dark answers is said out loud",
+  viewModelSource.contains("dark answer(s) in a row"))
+
+// The time the system takes to answer about the entry is written down.
+//
+// The question of the round 73 was "when does the system not answer", and a
+// question that is only guessed at cannot be answered.
+t("the time of the read of the entry is written down",
+  viewModelSource.contains("the dns proxy entry was read from"))
+t("the time of the write of the entry is written down",
+  viewModelSource.contains("the dns proxy entry was written from"))
+t("the system is asked how long it took",
+  viewModelSource.contains("the system answered in"))
+
+// An answer that comes after the entry was written without asking must not
+// write the entry a second time.
+//
+// Writing it again would change the configuration of the proxy all over
+// again: the provider would be stopped and started once more, and the machine
+// would be without its way out to the names for those seconds.
+t("the entry is written without asking when the system does not answer",
+  viewModelSource.contains("answered.written = true"))
+t("the answer that comes late does not write the entry again",
+  viewModelSource.contains("if answered.written {"))
 
 // MARK: - the entry of the dns proxy: gone is not the same as off
 //
@@ -347,10 +485,21 @@ t("the entry that is gone while the door is closed is written again and stays of
   DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: doorBook.holding) == .writeItOff)
 let backAt = start.addingTimeInterval(90)
 t("the way out may be tried again", doorBook.mayTry(now: backAt))
-t("the road is back and the door opens", doorBook.noteTrial(dark: false, now: backAt) == .release)
+t("the road is back and the door opens", doorBook.noteTrial(darkAnswers: 0, now: backAt) == .release)
 t("the door is open now", !doorBook.holding)
 t("the entry is written again and turned on after the road came back",
   DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: doorBook.holding) == .writeItOn)
+
+// One dark answer in the try does not close the door again.
+//
+// The door is judged by the same rule as the try: two dark answers in a row.
+var doorAfterOneDark = DNSFallbackBook.Book()
+_ = doorAfterOneDark.note(dark: true, now: start)
+_ = doorAfterOneDark.note(dark: true, now: start)
+t("the door is closed before the try", doorAfterOneDark.holding)
+t("one dark answer in the try does not close it again",
+  doorAfterOneDark.noteTrial(darkAnswers: 1, now: start.addingTimeInterval(90)) == .release)
+t("and the door is open", !doorAfterOneDark.holding)
 
 // The code has to do what the book says.
 //

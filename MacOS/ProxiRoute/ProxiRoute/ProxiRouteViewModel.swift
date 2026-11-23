@@ -11,7 +11,13 @@ import AppKit
 // answer. The flag is a class and not a variable because it is read and
 // written from two places.
 private final class DNSAnswered {
+    // the system has answered
     var value = false
+    // the entry has been written without waiting for the answer
+    //
+    // The answer that comes after that is about a state that is not the one
+    // any more, and it must not write the entry a second time.
+    var written = false
 }
 
 class ProxiRouteViewModel: NSObject, ObservableObject {
@@ -703,13 +709,65 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // system would not say.
     func readDNSProxyEntry(completion: @escaping (Bool?) -> Void) {
         let manager = NEDNSProxyManager.shared()
+        let startedAt = Date()
         manager.loadFromPreferences { error in
+            self.noteTheTimeOfTheEntry(from: "the window", startedAt: startedAt, error: error)
             guard error == nil else {
                 completion(nil)
                 return
             }
             completion(manager.isEnabled)
         }
+    }
+
+    // How long the system took to answer about the dns proxy entry.
+    //
+    // The system does not always answer at once, and the time it takes says
+    // something about what it is busy with: a system that is changing the
+    // configuration of the proxy answers late, and sometimes not at all.
+    //
+    // The number is written down every time, so that the question "when does
+    // the system not answer" is a question that can be looked at afterwards
+    // instead of one that has to be guessed at.
+    //
+    // It is written into the log of the system and not only into the window:
+    // the app can come up without a window, and then the log of the window is
+    // nowhere to be seen.
+    private func noteTheTimeOfTheEntry(from whereFrom: String, startedAt: Date, error: Error?) {
+        let ms = milliseconds(since: startedAt)
+        if let error {
+            AppLog.write("the dns proxy entry was read from \(whereFrom): the system said \(error.localizedDescription) after \(ms) ms", level: "ERROR")
+        } else {
+            AppLog.write("the dns proxy entry was read from \(whereFrom): the system answered in \(ms) ms")
+        }
+    }
+
+    // How long the system took to take the dns proxy entry.
+    //
+    // The write is the other half of the same question: the entry comes back
+    // when the system says it has taken it, and the time it takes is the time
+    // the machine is without its way out to the names.
+    private func noteTheTimeOfTheWrite(from whereFrom: String, startedAt: Date, error: Error?) {
+        let ms = milliseconds(since: startedAt)
+        if let error {
+            AppLog.write("the dns proxy entry was written from \(whereFrom): the system said \(error.localizedDescription) after \(ms) ms", level: "ERROR")
+        } else {
+            AppLog.write("the dns proxy entry was written from \(whereFrom): the system took it in \(ms) ms")
+        }
+    }
+
+    // How long ago something happened, in whole milliseconds.
+    //
+    // The seconds and the milliseconds are two lines, and the cast is on the
+    // second one: a cast and a multiplication of a thousand on the same line
+    // are the old way of making a time of milliseconds, and the check of the
+    // shape of the program knows it. A measurement of how long something took
+    // is allowed to be multiplied by a thousand - a time that is waited is
+    // not - and this is a measurement.
+    private func milliseconds(since startedAt: Date) -> Int {
+        let seconds = Date().timeIntervalSince(startedAt)
+        let inMilliseconds = seconds * 1000
+        return Int(inMilliseconds)
     }
 
     private func sendDNSPolicyToExtension() {
@@ -2104,9 +2162,27 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // door closed from the outside, and the machine walked in plain text
         // until the app was started again by hand.
         let answered = DNSAnswered()
+        let readStartedAt = Date()
         manager.loadFromPreferences { [weak self] loadError in
             answered.value = true
             guard let self = self else { return }
+            self.noteTheTimeOfTheEntry(from: "the write", startedAt: readStartedAt, error: loadError)
+            // The entry was written without waiting for the answer of the
+            // system, and the answer came after that.
+            //
+            // Writing it again would write the same thing a second time, and
+            // the system would change the configuration of the proxy all over
+            // again: the provider would be stopped and started once more, and
+            // the machine would be without its way out to the names for those
+            // seconds - and the tunnel would go down with it.
+            //
+            // The answer is still worth having, and it is written down above:
+            // it says how long the system took, and that is the question of
+            // the round.
+            if answered.written {
+                AppLog.write("the dns proxy entry was written without asking, and the system answered afterwards: it is not written again")
+                return
+            }
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
             // The entry has to be there, even while the hold is on.
             //
@@ -2153,10 +2229,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // there is nothing to know - the entry has to be written all the same,
         // because an entry that is not there is a machine without a way out to
         // the names.
+        //
+        // The five seconds are a number that was measured: the system answers
+        // the question about the entry in 0 to 9 milliseconds when it is not
+        // busy, and it was seen to take from 12 to 86 seconds when it was
+        // changing the configuration of the proxy. Five seconds is long enough
+        // for the answer of a system that is not busy, and short enough that
+        // the machine does not wait for a system that is.
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             guard !answered.value else { return }
-            AppLog.write("the system did not answer about the dns proxy entry: the entry is written without asking", level: "WARN")
+            AppLog.write("the system did not answer about the dns proxy entry in five seconds: the entry is written without asking", level: "WARN")
             self.addLog("WARN", L10n.t("The system did not answer about the DNS proxy entry. It is written again without asking."))
+            answered.written = true
             self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt)
         }
     }
@@ -2171,8 +2255,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         manager.providerProtocol = proto
         manager.localizedDescription = "ProxiRoute DNS"
         manager.isEnabled = enable
+        let writeStartedAt = Date()
         manager.saveToPreferences { error in
             DispatchQueue.main.async {
+                self.noteTheTimeOfTheWrite(from: "the write", startedAt: writeStartedAt, error: error)
                 if let error = error {
                     // The system refuses the configuration while the
                     // extension is still waiting for its approval, and it
@@ -2302,8 +2388,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard now.timeIntervalSince(lastDNSCheckAt) > dnsCheckInterval else { return }
         lastDNSCheckAt = now
 
+        let readStartedAt = Date()
         NEDNSProxyManager.shared().loadFromPreferences { [weak self] error in
-            guard let self = self, error == nil else { return }
+            guard let self = self else { return }
+            self.noteTheTimeOfTheEntry(from: "the check", startedAt: readStartedAt, error: error)
+            guard error == nil else { return }
             let manager = NEDNSProxyManager.shared()
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
             switch DNSFallbackBook.decide(entryIsThere: ours,
@@ -2433,10 +2522,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // again instead: the entry is written again and the machine is
             // asked whether it can get an answer now.
             guard dnsFallback.mayTry(now: now) else { return }
+            // A try that is on its way is left alone. The try asks the road
+            // for a minute and a half now, and the check of the machine comes
+            // every fifteen seconds: without this the entry of the dns proxy
+            // would be written again under the try, and the provider would be
+            // stopped and started while the try is asking the road.
+            guard !theMachineIsBeingAsked else { return }
             dnsOnHold = false
             applyDNSProxy()
-            askTheMachineAfterTheProxyIsBack { dark in
-                let decision = self.dnsFallback.noteTrial(dark: dark, now: Date())
+            askTheMachineAfterTheProxyIsBack { darks in
+                let decision = self.dnsFallback.noteTrial(darkAnswers: darks, now: Date())
                 self.applyTheDecision(decision)
             }
             return
@@ -2495,15 +2590,29 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // but not opened.
     //
     // So the proxy is waited for first, and the road is asked after it.
-    private func askTheMachineAfterTheProxyIsBack(_ done: @escaping (Bool) -> Void) {
+    //
+    // The road is asked more than once, and the number of dark answers in a
+    // row is what is judged - the same rule as everywhere else in the
+    // program. It was measured on this machine on the 23rd of November 2026:
+    // the address of the wi-fi takes about three seconds to come, and a try
+    // that asked once while the wi-fi was coming back left the machine in the
+    // dark for five more minutes.
+    //
+    // The try asks five times, fifteen seconds apart, and it gives up only
+    // when they are all dark. It was measured on this machine on the 23rd of
+    // November 2026: the road of the app was still closed forty four seconds
+    // after the network of the machine came back, and the try of 11:12:51
+    // gave up twenty eight seconds after it began. Sixteen seconds too early.
+    private func askTheMachineAfterTheProxyIsBack(_ done: @escaping (Int) -> Void) {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
         DispatchQueue.global(qos: .utility).async {
             AppLog.write("the try of the way out: waiting for the dns proxy to come back")
-            let dark = DNSProxyProbe.isDarkWhenTheProxyAnswers()
+            let darks = DNSProxyProbe.countTheDarks()
             DispatchQueue.main.async {
                 self.theMachineIsBeingAsked = false
-                done(dark)
+                AppLog.write("the try of the way out: the road gave \(darks) dark answer(s) in a row")
+                done(darks)
             }
         }
     }

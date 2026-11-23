@@ -96,15 +96,64 @@ enum DNSProxyProbe {
     // The wait is given up after a while: a proxy that does not come back is a
     // proxy that is not there, and the machine stays in the dark - which is the
     // same place it was before the try.
-    static func isDarkWhenTheProxyAnswers(timeout: TimeInterval = 30,
-                                           isAnswering: () -> Bool = { DNSProxyProbe.isAnswering() },
-                                           ask: () -> [UInt8]? = { DNSProxyProbe.ask(timeout: 8, name: roadName()) }) -> Bool {
+    //
+    // The number of dark answers in a row.
+    //
+    // One dark answer is not enough. The whole program believes that a road
+    // that is closed for a moment is not closed - the hold itself waits for a
+    // second dark answer before it turns the dns proxy off - and the try was
+    // the one place where a single dark answer sent the machine back into the
+    // dark for five more minutes.
+    //
+    // It was measured on this machine on the 23rd of November 2026: the
+    // address of the wi-fi takes about three seconds to come (2.65 s, 3.20 s,
+    // 2.65 s), and a question that is asked in that time cannot be answered.
+    // The try of 10:41:29 asked once, the question was asked at the moment the
+    // wi-fi was coming back, and the machine was back in the dark until the
+    // next try five minutes later.
+    //
+    // The questions are far enough apart. The road that is found closed is
+    // remembered for a while - ten seconds - and the questions that come in
+    // that time are not asked of it at all. A second question that came before
+    // the memory is over would be asked against a road that is believed to be
+    // closed, and it would say nothing.
+    //
+    // The try keeps asking until the road answers or the questions are used
+    // up. It was measured on this machine on the 23rd of November 2026: the
+    // network was ready three seconds after the wi-fi came back - the tcp
+    // port of the resolver opened at once and the tls handshake with it took
+    // fifteen milliseconds - and the road of the extension was still closed
+    // eighty one seconds later. The try of 11:12:51 gave up twenty eight
+    // seconds after it began, and the road came back seventeen seconds later
+    // than that.
+    //
+    // The row of the darks is the row at the end. A road that answered ends
+    // the row, and the row that was ended by an answer is a row of nothing:
+    // the try of five questions that answered at the fourth is a try that
+    // worked, and it is not a try that failed because the first three
+    // questions were dark.
+    static func countTheDarks(times: Int = DNSFallbackBook.Book.trialQuestions,
+                              timeout: TimeInterval = 30,
+                              wait: () -> Void = { Thread.sleep(forTimeInterval: 15) },
+                              isAnswering: () -> Bool = { DNSProxyProbe.isAnswering() },
+                              ask: () -> [UInt8]? = { DNSProxyProbe.ask(timeout: 8, name: roadName()) }) -> Int {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if isAnswering() { break }
             Thread.sleep(forTimeInterval: 1)
         }
-        return answerIsDark(ask())
+        // The number of dark answers in a row. A road that answers ends the
+        // row, and the row is the answer of the road.
+        var darks = 0
+        for index in 0..<times {
+            if !answerIsDark(ask()) {
+                darks = 0
+                break
+            }
+            darks += 1
+            if index < times - 1 { wait() }
+        }
+        return darks
     }
 
     // The reading of an answer.
