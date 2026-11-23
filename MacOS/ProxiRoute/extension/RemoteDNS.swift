@@ -408,6 +408,13 @@ enum RemoteDNS {
     // answer. A question over tcp is a tunnel of its own, and it is closed
     // again as soon as the answer is there.
     //
+    // The servers are asked one after the other. The road over tcp is the
+    // last one: the udp road is asked first, and this one is there for the
+    // names that the udp road does not answer. A server that is not there
+    // must not eat the name - the question goes to the next server, and the
+    // one that is not there is left alone for a while, so that the next name
+    // does not pay a timeout for it again.
+    //
     // The answer goes into the same box as the answers of the udp road, so
     // that the road which answers first is the one that wins - whichever of
     // the two it is.
@@ -422,28 +429,43 @@ enum RemoteDNS {
         // come back
         guard left > 0.2, !resolvers.isEmpty else { return }
         let (known, unknown) = order(endpoints)
-        guard let server = (known + unknown).first(where: { !RemoteDNS.isPaused($0) }) else { return }
-        ProviderDiagnostics.note("DNS remote: asking \(name) over tcp through \(server.label)",
-                                 atMostEvery: RemoteDNS.sayInterval, key: "asktcp:\(name)")
-        let client = Socks5DNSOverTCP(endpoint: server)
-        let group = DispatchGroup()
-        for resolver in resolvers {
-            group.enter()
-            queue.async {
-                defer { group.leave() }
-                guard let answer = client.ask(query: query,
-                                              destination: resolver.host,
-                                              port: resolver.port,
-                                              timeout: min(RemoteDNS.hedgeWait, left)) else { return }
-                box.setFirst(answer, from: server)
-            }
-        }
-        // the answer is waited for, but the wait ends as soon as there is one:
-        // the udp road may have answered in the meantime, and that answer is
-        // as good as this one
-        while group.wait(timeout: .now() + 0.02) == .timedOut {
+        for server in known + unknown {
+            // the answer is there: there is nothing left to ask
             if box.value != nil { return }
             if Date() >= deadline { return }
+            // the server is left alone for a moment: it is not asked
+            if RemoteDNS.isPaused(server) { continue }
+            ProviderDiagnostics.note("DNS remote: asking \(name) over tcp through \(server.label)",
+                                     atMostEvery: RemoteDNS.sayInterval, key: "asktcp:\(name)")
+            // what happened to this server: a server that cannot be reached
+            // is not there, and the next name has to know it
+            let outcome = ServerOutcome()
+            let client = Socks5DNSOverTCP(endpoint: server) {
+                outcome.markGone()
+            }
+            let group = DispatchGroup()
+            let leftForThisServer = deadline.timeIntervalSinceNow
+            for resolver in resolvers {
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    guard let answer = client.ask(query: query,
+                                                  destination: resolver.host,
+                                                  port: resolver.port,
+                                                  timeout: min(RemoteDNS.hedgeWait, leftForThisServer)) else { return }
+                    box.setFirst(answer, from: server)
+                }
+            }
+            // the answer is waited for, but the wait ends as soon as there is one:
+            // the udp road may have answered in the meantime, and that answer is
+            // as good as this one
+            while group.wait(timeout: .now() + 0.02) == .timedOut {
+                if box.value != nil { return }
+                if Date() >= deadline { return }
+            }
+            // the server is not there: it is left alone for a while, and the
+            // question goes to the next server
+            if outcome.isGone { RemoteDNS.pause(server) }
         }
     }
 
@@ -529,6 +551,11 @@ enum RemoteDNS {
         pausedUntil[endpoint] = now + pauseFor(endpoint: endpoint)
         relays[endpoint]?.close()
         relays[endpoint] = nil
+        // The server is not known to be there any more. The list of the
+        // servers that were reached is a list of the ones that are there, and
+        // a server that is gone must not be asked before the ones that are
+        // there - it is asked again when the wait is over.
+        reachable.remove(endpoint)
     }
 
     // A server that answered is there, and the next failure is a new one: the
@@ -537,6 +564,8 @@ enum RemoteDNS {
         lock.lock()
         pausedUntil[endpoint] = nil
         failures[endpoint] = nil
+        // the server answered: it is there
+        reachable.insert(endpoint)
         lock.unlock()
     }
 

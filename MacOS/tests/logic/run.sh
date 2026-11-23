@@ -238,6 +238,7 @@ run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagn
 run_test socks5dns_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
 run_test udp_routes_tests.swift "$EXT/UDPRouteTable.swift"
 run_test dnsrelaystore_tests.swift "$EXT/DNSRelayStore.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
+run_shared_test relayselection_tests.swift
 run_test dnsstatus_tests.swift "$EXT/DNSStatusWriter.swift" "$APP/DNSStatusLine.swift" "$APP/ExtensionLogReader.swift" "$APP/ToolRunner.swift" "$APP/L10n.swift"
 run_test flowfailure_tests.swift "$EXT/FlowFailure.swift"
 run_test diagnostics_tests.swift "$EXT/ProviderDiagnostics.swift"

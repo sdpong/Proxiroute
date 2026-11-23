@@ -12,7 +12,7 @@ struct ProxyChain: Identifiable, Codable, Equatable {
     // the ids of the proxies, in the order they are walked through
     var proxyIds: [String]
 
-    static let actionPrefix = "chain:"
+    static let actionPrefix = RelaySelection.chainPrefix
 
     // the action a rule uses to point at this chain
     var action: String { ProxyChain.actionPrefix + id }

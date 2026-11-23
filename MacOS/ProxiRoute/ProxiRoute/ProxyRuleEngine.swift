@@ -318,7 +318,7 @@ enum ProxyRuleEngine {
 
     // the prefix a rule uses to point at a chain. The app writes chains
     // with the same prefix (ProxyChain.actionPrefix).
-    static let chainActionPrefix = "chain:"
+    static let chainActionPrefix = RelaySelection.chainPrefix
 
     // the id of the chain a rule points at, when it points at one
     static func chainId(from action: String) -> String? {

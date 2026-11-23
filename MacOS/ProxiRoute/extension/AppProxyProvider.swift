@@ -577,6 +577,9 @@ class AppProxyProvider: NETransparentProxyProvider {
         routeOptionsLock.lock()
         routeOptions = options
         routeOptionsLock.unlock()
+        // the global mode is above the rules, and it says which proxy the dns
+        // questions may go through
+        publishRelayList()
     }
     // The health of the proxies the chains walk through. a hop that does not
     // answer is skipped, until a probe says it answers again.
@@ -1484,20 +1487,14 @@ class AppProxyProvider: NETransparentProxyProvider {
         // whether a socks5 proxy is there at all: a udp flow asks for it every
         // time, and walking the list every time is work for nothing
         hasSocks5Proxy = storedProxyConfigs.values.contains { $0.type.lowercased() == "socks5" }
-        // the servers that can carry a dns query to a resolver somewhere else.
-        // the dns proxy provider cannot be sent a message, so the list is
-        // written where it can be read back
-        let relayEndpoints = storedProxyConfigs.values
-            .filter { $0.type.lowercased() == "socks5" }
-            .map { Socks5RelayEndpoint(host: $0.host,
-                                       port: UInt16(clamping: $0.port),
-                                       username: $0.username ?? "",
-                                       password: $0.password ?? "") }
         // a proxy that was pointed somewhere else is probed again right away: the
         // old answer says nothing about the new place
         let moved = movedProxies(previous: previousConfigs)
         proxyLock.unlock()
-        DNSRelayStore.shared.publish(relayEndpoints)
+        // the servers that can carry a dns query to a resolver somewhere else.
+        // the dns proxy provider cannot be sent a message, so the list is
+        // written where it can be read back
+        publishRelayList()
         if !moved.isEmpty {
             chainHealthLock.lock()
             for id in moved {
@@ -1508,6 +1505,39 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
         diag("Proxy configs updated: \(configCount) config(s), \(chainCount) chain(s)")
         writeChainHealth()
+    }
+
+    // The servers that can carry a dns query to a resolver somewhere else.
+    //
+    // The list is the list of the proxies the rules name: a dns question is
+    // traffic, and it goes out through the proxy that carries the traffic. A
+    // proxy that no rule names is not one of them - and a proxy that is not
+    // there at all is worse, because every name that is asked pays a timeout
+    // for it.
+    //
+    // The list is written every time the rules or the proxies change: the dns
+    // proxy provider reads it from the shared container, and a list that is a
+    // moment old is a list that names a proxy the rules do not name.
+    private func publishRelayList() {
+        proxyLock.lock()
+        let proxies = storedProxyConfigs.map { entry in
+            RelaySelection.Proxy(id: entry.key,
+                                  type: entry.value.type,
+                                  host: entry.value.host,
+                                  port: entry.value.port,
+                                  username: entry.value.username ?? "",
+                                  password: entry.value.password ?? "")
+        }
+        let chains = storedChains
+        proxyLock.unlock()
+        rulesLock.lock()
+        var actions = rules.filter { $0.rule.enabled }.map { $0.rule.action }
+        rulesLock.unlock()
+        // the global mode is above the rules: everything goes to one proxy
+        let route = currentRouteOptions()
+        if route.globalMode { actions.append(route.globalProxyId) }
+        let wire = RelaySelection.wire(proxies, chains: chains, actions: actions)
+        DNSRelayStore.shared.publish(DNSRelayStore.decode(wire))
     }
 
     // The proxies whose address or type changed. the health of those is unknown
@@ -1555,6 +1585,8 @@ class AppProxyProvider: NETransparentProxyProvider {
             return (rule, item.matcher)
         }
         rulesLock.unlock()
+        // the rules say which proxies the dns questions may go through
+        publishRelayList()
         let summary = "Rules: \(built.count) applied, \(rejected) rejected" + (firstReason.map { " (the first one: \($0))" } ?? "")
         log(summary)
         diag(summary)
@@ -1701,6 +1733,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                 nextRuleId += 1
                 rules.append((rule, ProxyRule.Matcher(rule)))
                 rulesLock.unlock()
+                publishRelayList()
 
                 let response: [String: Any] = [
                     "status": "ok",
@@ -1736,6 +1769,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             let count = rules.count
             rules.removeAll()
             rulesLock.unlock()
+            publishRelayList()
             let response: [String: Any] = ["status": "ok", "cleared": count]
             completionHandler?(try? JSONSerialization.data(withJSONObject: response))
         
@@ -1745,6 +1779,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             storedProxyConfigs.removeAll()
             warnedKeys.removeAll()
             proxyLock.unlock()
+            publishRelayList()
             completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "ok"]))
 
         case "getFlows":

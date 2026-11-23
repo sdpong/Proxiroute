@@ -192,6 +192,20 @@ final class FakeSocks5TCPServer {
         if relaySocket >= 0 { Darwin.close(relaySocket); relaySocket = -1 }
     }
 
+    // The server stops taking connections, and its relay stays.
+    //
+    // This is the server that was there a moment ago and is not there now:
+    // the road of the udp still goes out (the socket of the relay is open),
+    // and the road of the tcp cannot even be opened.
+    //
+    // It is the shape of the proxy that goes away while the machine is busy:
+    // the port answers for a while and then it does not.
+    func stopListening() {
+        let closing = listener
+        listener = -1
+        if closing >= 0 { Darwin.close(closing) }
+    }
+
     private var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return running
@@ -444,6 +458,59 @@ if relay.start() {
     relay.stop()
 } else {
     t("the server of the test starts", false)
+}
+
+// MARK: - the name that a server that is not there must not eat
+
+// Two servers: one that is there, and one that is not there.
+//
+// The server that is not there was there a moment ago: the relay of it is
+// open, so the road of the udp still goes out and comes back with no answer -
+// and the road of the tcp cannot even be opened.
+//
+// A name that is asked of it must not be lost. The question goes to the
+// server that is there, and the server that is not there is left alone for a
+// while, so that the next name does not pay a timeout for it again.
+let gone = FakeSocks5TCPServer()
+let there = FakeSocks5TCPServer()
+if gone.start(), there.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["127.0.0.1:53"]
+    gone.setAnswersUDP(false)
+    there.setAnswersUDP(false)
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(gone.listenPort),
+                                "username": "",
+                                "password": ""],
+                               ["host": "localhost",
+                                "port": Int(there.listenPort),
+                                "username": "",
+                                "password": ""]])
+
+    // the first question: the server that is going to go away is there, and
+    // the name is answered by it
+    let first = RemoteDNS.answer(query: question(0x4714), name: "first.example.com", policy: policy)
+    t("the name is answered while the server is there", first != nil)
+
+    // the server goes away: its relay stays, its listener does not
+    gone.stopListening()
+
+    // the second question: the server that is not there must not eat the name
+    let second = RemoteDNS.answer(query: question(0x4715), name: "second.example.com", policy: policy)
+    t("the name is answered by the server that is there", second != nil)
+    t("the server that is there was asked over tcp", there.tunnelCount >= 1)
+
+    // the third question: the server that is not there is left alone
+    let tunnelsBefore = gone.tunnelCount
+    let third = RemoteDNS.answer(query: question(0x4716), name: "third.example.com", policy: policy)
+    t("the name is answered without the server that is not there", third != nil)
+    t("the server that is not there is not asked again", gone.tunnelCount == tunnelsBefore)
+
+    gone.stop()
+    there.stop()
+} else {
+    t("the servers of the test start", false)
 }
 
 if fails > 0 {

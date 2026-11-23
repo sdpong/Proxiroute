@@ -30,9 +30,18 @@ import Foundation
 // which is what dns over tcp is.
 final class Socks5DNSOverTCP {
     private let endpoint: Socks5RelayEndpoint
+    // what to do when the server is not there at all
+    //
+    // A question that goes to a server that cannot be reached says one thing
+    // about the server and nothing about the name. The caller has to know it:
+    // otherwise the next name asks the same server again and waits for it
+    // again, and the names that a server that is there could answer never get
+    // asked.
+    private let onTheServerIsNotThere: (() -> Void)?
 
-    init(endpoint: Socks5RelayEndpoint) {
+    init(endpoint: Socks5RelayEndpoint, onTheServerIsNotThere: (() -> Void)? = nil) {
         self.endpoint = endpoint
+        self.onTheServerIsNotThere = onTheServerIsNotThere
     }
 
     // Asks one resolver one question and waits for the answer.
@@ -47,7 +56,13 @@ final class Socks5DNSOverTCP {
         guard let control = Socks5UDPRelay.openTCP(host: endpoint.host,
                                                    port: endpoint.port,
                                                    timeout: timeout) else {
-            ProviderDiagnostics.note("Socks5 tcp dns: cannot open a connection to \(endpoint.label)")
+            // The line is not written every time: a server that is not there
+            // is asked again by every name until it is left alone, and a line
+            // for every one of them fills the log with the same sentence.
+            ProviderDiagnostics.note("Socks5 tcp dns: cannot open a connection to \(endpoint.label)",
+                                     atMostEvery: 30, key: "tcpgone:\(endpoint.label)")
+            // the server is not there: the caller has to know it
+            onTheServerIsNotThere?()
             return nil
         }
         defer { Darwin.close(control.socket) }
@@ -60,13 +75,15 @@ final class Socks5DNSOverTCP {
         guard Socks5UDPRelay.writeAll(socket, bytes: &greeting) else { return nil }
         guard let methodReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
               methodReply.count == 2, methodReply[0] == 0x05 else {
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the greeting")
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the greeting",
+                                     atMostEvery: 30, key: "tcpgreet:\(endpoint.label)")
             return nil
         }
         let method = methodReply[1]
         if method == 0xFF {
             // the server does not accept any method this client knows
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) accepts no method this client knows")
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) accepts no method this client knows",
+                                     atMostEvery: 30, key: "tcpmethod:\(endpoint.label)")
             return nil
         }
         if method == 0x02 {
@@ -79,20 +96,23 @@ final class Socks5DNSOverTCP {
             guard Socks5UDPRelay.writeAll(socket, bytes: &auth) else { return nil }
             guard let authReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
                   authReply.count == 2, authReply[1] == 0x00 else {
-                ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the name and the password")
+                ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the name and the password",
+                                         atMostEvery: 30, key: "tcppass:\(endpoint.label)")
                 return nil
             }
         }
 
         // the request: connect to the resolver
         guard var request = Socks5DNSOverTCP.connectRequest(destination: destination, port: port) else {
-            ProviderDiagnostics.note("Socks5 tcp dns: cannot ask \(destination):\(port)")
+            ProviderDiagnostics.note("Socks5 tcp dns: cannot ask \(destination):\(port)",
+                                     atMostEvery: 30, key: "tcpask:\(endpoint.label):\(destination)")
             return nil
         }
         guard Socks5UDPRelay.writeAll(socket, bytes: &request) else { return nil }
         guard let head = Socks5UDPRelay.readExactly(socket, count: 4, deadline: deadline),
               head.count == 4, head[0] == 0x05 else {
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the request for a tunnel")
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the request for a tunnel",
+                                     atMostEvery: 30, key: "tcpreq:\(endpoint.label)")
             return nil
         }
         guard head[1] == 0x00 else {
@@ -102,7 +122,8 @@ final class Socks5DNSOverTCP {
             // is not rare: the port 53 is one of the ports a proxy is asked to
             // keep shut. The udp road is still there, and the question is
             // asked there.
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the tunnel to \(destination):\(port) with \(head[1])")
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the tunnel to \(destination):\(port) with \(head[1])",
+                                     atMostEvery: 30, key: "tcprefuse:\(endpoint.label):\(destination)")
             return nil
         }
         // the address that comes with the answer is of no use here, but it has
@@ -138,7 +159,8 @@ final class Socks5DNSOverTCP {
         // to another question
         guard query.count >= 2, answer.count >= 2,
               answer[0] == query[0], answer[1] == query[1] else {
-            ProviderDiagnostics.note("Socks5 tcp dns: the answer of \(destination):\(port) is about another question")
+            ProviderDiagnostics.note("Socks5 tcp dns: the answer of \(destination):\(port) is about another question",
+                                     atMostEvery: 30, key: "tcpwrong:\(endpoint.label):\(destination)")
             return nil
         }
         return answer

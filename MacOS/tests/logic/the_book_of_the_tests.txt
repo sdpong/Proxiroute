@@ -77,6 +77,7 @@ profilesafety_tests.swift 11 b364eae02d2fa16d
 programshape_tests.swift 13 77c9b4014055654e
 proxyhandshake_tests.swift 13 70a0d1c05a5300c8
 proxytargetname_tests.swift 23 2cd124c345508504
+relayselection_tests.swift 17 47269b1ea4d62ed1
 route_tests.swift 17 bcb37beb0419c7d5
 rule_agreement_tests.swift 5 122ebd4f3eb35433
 ruleengine_tests.swift 46 86c0fd73b1361510
@@ -86,7 +87,7 @@ runtimemode_tests.swift 9 755d54349c227f6e
 signature_tests.swift 22 a6ba5101d6d4064e
 sockettimeout_tests.swift 46 79dacb0224e01c4a
 socks4_tests.swift 28 591b66adf2eae538
-socks5dns_tests.swift 20 034134b72251f495
+socks5dns_tests.swift 26 460ecf36281fffb5
 socks5relay_tests.swift 58 6b880cb6fb95e7e1
 toolrunner_tests.swift 14 11aa9de236723ddd
 trafficmerge_tests.swift 44 5dae56b5630355af

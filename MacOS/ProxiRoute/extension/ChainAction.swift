@@ -6,7 +6,7 @@ import Foundation
 // proxy can never be mistaken for one another, no matter what a proxy or a
 // chain is called.
 enum ChainAction {
-    static let prefix = "chain:"
+    static let prefix = RelaySelection.chainPrefix
 
     static func isChain(_ action: String) -> Bool {
         return action.hasPrefix(prefix)

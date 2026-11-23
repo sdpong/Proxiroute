@@ -2323,20 +2323,39 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // else.
     //
     // Only a socks5 server can: an http proxy has no way to carry a
-    // datagram, so it is of no use for a query that goes out as one. The
-    // extension builds the same list when the tunnel comes up - this one is
-    // the list the dns proxy provider starts with.
+    // datagram, so it is of no use for a query that goes out as one.
+    //
+    // And only the proxies the rules name: a dns question is traffic, and it
+    // goes out through the proxy that carries the traffic. A proxy that no
+    // rule names is not one of them - and a proxy that is not there at all is
+    // worse, because every name that is asked pays a timeout for it.
+    //
+    // The extension builds the same list when the tunnel comes up - this one is
+    // the list the dns proxy provider starts with. The rule is in one place,
+    // so the two cannot drift apart.
     private func dnsRelayEndpoints() -> [[String: Any]] {
-        return proxyConfigs
-            .filter { $0.type.lowercased() == "socks5" }
-            .map { config in
-                [
-                    "host": config.host,
-                    "port": Int(config.port),
-                    "username": config.username ?? "",
-                    "password": config.password ?? ""
-                ]
-            }
+        // the proxies of the profile
+        let proxies = proxyConfigs.map { config in
+            RelaySelection.Proxy(id: config.id,
+                                  type: config.type,
+                                  host: config.host,
+                                  port: config.port,
+                                  username: config.username ?? "",
+                                  password: config.password ?? "")
+        }
+        // the chains of the profile: the id of a chain and the proxies it walks through
+        var chains: [String: [String]] = [:]
+        for chain in self.chains { chains[chain.id] = chain.proxyIds }
+        // the rules that are on. they are the rules the extension is given, so
+        // the two lists are made of the same rules
+        let saved = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        var actions: [String] = []
+        for rule in saved where rule["enabled"] as? Bool ?? true {
+            if let action = rule["action"] as? String { actions.append(action) }
+        }
+        // the global mode is above the rules: everything goes to one proxy
+        if routeSettings.globalMode { actions.append(routeSettings.globalProxyId) }
+        return RelaySelection.wire(proxies, chains: chains, actions: actions)
     }
 
     // The protocol of the dns proxy of this app.
