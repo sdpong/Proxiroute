@@ -75,8 +75,20 @@ enum ExtensionLogReader {
         let proxyTotals: [(proxy: String, up: Int64, down: Int64, connections: Int)]?
         /// What the extension said about the health of a proxy of a chain, when it says anything.
         var chainHealth: ChainHealthEvent? = nil
+        /// What the extension said about the road of the resolvers that speak tls, when it says anything.
+        ///
+        /// The extension writes it down when the road opens and when it is
+        /// found closed again, and the app lets the machine go as soon as the
+        /// road is there.
+        var roadEvent: RoadEvent? = nil
         /// "ERROR" when the extension wrote it as an error, "INFO" otherwise.
         let level: String
+    }
+
+    /// What the extension said about its road.
+    struct RoadEvent {
+        /// whether the road is open
+        let open: Bool
     }
 
     /// What the extension said about the health of a proxy of a chain.
@@ -310,7 +322,22 @@ enum ExtensionLogReader {
         let level = parts[2] == "Ee" ? "ERROR" : "INFO"
         let text = String(parts[5])
         return Line(date: date, text: text, connection: parse(text), flowEvent: parseFlow(text),
-                    proxyTotals: parseProxyTotals(text), chainHealth: parseChainHealth(text), level: level)
+                    proxyTotals: parseProxyTotals(text), chainHealth: parseChainHealth(text),
+                    roadEvent: parseRoad(text), level: level)
+    }
+
+    /// Reads the state of the road of the resolvers that speak tls out of one
+    /// of the extension's lines.
+    //
+    // The extension writes:
+    //   DNS road: light
+    //   DNS road: dark
+    static func parseRoad(_ text: String) -> RoadEvent? {
+        guard text.hasPrefix("DNS road: ") else { return nil }
+        let body = String(text.dropFirst("DNS road: ".count))
+        if body == "light" { return RoadEvent(open: true) }
+        if body == "dark" { return RoadEvent(open: false) }
+        return nil
     }
 
     // Reads the health of a proxy of a chain out of one of the extension's lines.

@@ -3,7 +3,7 @@ import Foundation
 // What the DNS proxy is doing, read back from the unified log.
 //
 // The extension writes one line like this while it runs:
-//   DNSStatus running queries 12 answers 11 names 7 last api.dia.es -> 0.0.0.56
+//   DNSStatus running road light queries 12 answers 11 names 7 last api.dia.es -> 0.0.0.56
 //
 // The log is the only channel a build that is not signed by a developer has: the
 // message channel between the app and its own extension is checked against the
@@ -11,6 +11,12 @@ import Foundation
 struct DNSStatus: Equatable {
     // whether the DNS proxy is running
     var running: Bool = false
+    // whether the road of the resolvers that speak tls answered the last time
+    // it was asked
+    //
+    // Light means that it is there. Dark means that it did not answer, and
+    // that the machine has to find its names somewhere else for the moment.
+    var roadOpen: Bool = false
     // how many queries it took
     var queries: Int = 0
     // how many answers it got back
@@ -36,6 +42,8 @@ struct DNSStatus: Equatable {
         var index = 0
         while index < words.count {
             switch words[index] {
+            case "road":
+                if index + 1 < words.count { status.roadOpen = words[index + 1] == "light" }
             case "queries":
                 if index + 1 < words.count { status.queries = Int(words[index + 1]) ?? 0 }
             case "answers":

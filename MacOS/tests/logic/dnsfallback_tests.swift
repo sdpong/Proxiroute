@@ -170,7 +170,7 @@ var polls = 0
 var roadAsked = 0
 let lightAfterTheProxyAnswered = DNSProxyProbe.countTheDarks(
     timeout: 1,
-    wait: { },
+    sleepOneStep: { },
     isAnswering: { polls += 1; return true },
     ask: { roadAsked += 1; return answer(code: 3) })
 t("the road is asked once", roadAsked == 1)
@@ -184,7 +184,7 @@ var lateRoadAsked = 0
 var askedWhileTheProxyWasAway = false
 _ = DNSProxyProbe.countTheDarks(
     timeout: 5,
-    wait: { },
+    sleepOneStep: { },
     isAnswering: {
         latePolls += 1
         if latePolls >= 3 { theProxyAnswered = true }
@@ -204,7 +204,7 @@ var foreverPolls = 0
 var foreverRoad = 0
 let darkWithoutTheProxy = DNSProxyProbe.countTheDarks(
     timeout: 2.5,
-    wait: { },
+    sleepOneStep: { },
     isAnswering: { foreverPolls += 1; return false },
     ask: { foreverRoad += 1; return nil })
 t("a proxy that does not come back leaves the machine in the dark",
@@ -215,11 +215,11 @@ t("the wait is given up", foreverPolls >= 2)
 
 // The reading of the road does not change: the failure is still dark.
 t("the failure of the road is dark when the proxy answered",
-  DNSProxyProbe.countTheDarks(timeout: 1, wait: { },
+  DNSProxyProbe.countTheDarks(timeout: 1, sleepOneStep: { },
                               isAnswering: { true }, ask: { answer(code: 2) })
   == DNSFallbackBook.Book.trialQuestions)
 t("the road that says the name is not there is not dark",
-  DNSProxyProbe.countTheDarks(timeout: 1, wait: { },
+  DNSProxyProbe.countTheDarks(timeout: 1, sleepOneStep: { },
                               isAnswering: { true }, ask: { answer(code: 3) }) == 0)
 
 // The try asks the road more than once, and it waits between the questions.
@@ -232,12 +232,67 @@ var waits = 0
 var answers = [false, true]
 let oneDarkThenLight = DNSProxyProbe.countTheDarks(
     timeout: 1,
-    wait: { waits += 1 },
+    sleepOneStep: { waits += 1 },
     isAnswering: { true },
     ask: { askedOnce += 1; return answer(code: answers[askedOnce - 1] ? 3 : 2) })
 t("the road is asked twice when the first answer is dark", askedOnce == 2)
-t("and there is a wait between the questions", waits == 1)
+t("and there is a wait between the questions", waits == DNSProxyProbe.waitSteps)
 t("one dark answer and one light answer is not a closed road", oneDarkThenLight == 0)
+
+// The wait is cut short when the road of the extension opens.
+//
+// The machine is in the dark while the entry of the dns proxy is on and the
+// road of the extension is not there, and the whole point of the try is to end
+// that window as soon as it can be ended. The wait used to be one sleep of
+// fifteen seconds, and the road of the extension was measured to wake up in
+// two and a half seconds: the window was many times longer than the thing it
+// was waiting for.
+//
+// So the wait is in steps of a second, and the road is looked at between the
+// steps.
+//
+// The road that is asked about is the one that opened after the last question:
+// a road that opened before it does not make the next question any more likely
+// to be answered, and the try would ask the machine over and over without
+// waiting for anything.
+var shortWaits = 0
+var openedAfterTheQuestion = Date()
+_ = DNSProxyProbe.countTheDarks(
+    timeout: 1,
+    sleepOneStep: { shortWaits += 1 },
+    isAnswering: { true },
+    ask: {
+        // the road opens a moment after the question was asked
+        openedAfterTheQuestion = Date().addingTimeInterval(0.5)
+        return answer(code: 2)
+    },
+    roadOpenedAt: { openedAfterTheQuestion })
+t("a road that opened after the question cuts the wait short", shortWaits == 0)
+
+// The road that opened before the question is not a reason to hurry: the
+// question is asked again anyway, and the wait is the whole of it.
+var longWaits = 0
+_ = DNSProxyProbe.countTheDarks(
+    timeout: 1,
+    sleepOneStep: { longWaits += 1 },
+    isAnswering: { true },
+    ask: { answer(code: 2) },
+    roadOpenedAt: { Date(timeIntervalSince1970: 1_700_000_000) })
+t("a road that opened before the question does not cut the wait short",
+  longWaits == (DNSFallbackBook.Book.trialQuestions - 1) * DNSProxyProbe.waitSteps)
+
+// The reading of the moment, on its own.
+let lastAskedAt = Date(timeIntervalSince1970: 1_700_000_100)
+t("a road that has not opened at all does not cut the wait short",
+  !DNSProxyProbe.theWaitIsCutShort(roadOpenedAt: nil, lastAskedAt: lastAskedAt))
+t("a road that opened before the question does not cut the wait short",
+  !DNSProxyProbe.theWaitIsCutShort(roadOpenedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                                    lastAskedAt: lastAskedAt))
+t("a road that opened after the question cuts the wait short",
+  DNSProxyProbe.theWaitIsCutShort(roadOpenedAt: Date(timeIntervalSince1970: 1_700_000_200),
+                                  lastAskedAt: lastAskedAt))
+t("a road that opened at the moment of the question does not cut the wait short",
+  !DNSProxyProbe.theWaitIsCutShort(roadOpenedAt: lastAskedAt, lastAskedAt: lastAskedAt))
 
 // The row of the darks is the row at the end.
 //
@@ -255,7 +310,7 @@ var rowAnswers = [false, false, true]
 var rowAsked = 0
 let darkTwiceThenLight = DNSProxyProbe.countTheDarks(
     timeout: 1,
-    wait: { },
+    sleepOneStep: { },
     isAnswering: { true },
     ask: { rowAsked += 1; return answer(code: rowAnswers[rowAsked - 1] ? 3 : 2) })
 t("the road is asked until it answers", rowAsked == 3)
@@ -292,7 +347,8 @@ let probeSource = (try? String(contentsOf: appDir.appendingPathComponent("DNSPro
                                encoding: .utf8)) ?? ""
 t("the source of the probe is there", !probeSource.isEmpty)
 t("the wait between the questions is a number that is written down",
-  probeSource.contains("Thread.sleep(forTimeInterval: 15)"))
+  probeSource.contains("Thread.sleep(forTimeInterval: 1)")
+  && probeSource.contains("static let waitSteps = 15"))
 t("the wait is not a variable", !probeSource.contains("Thread.sleep(forTimeInterval: gap)"))
 
 // MARK: - the shape of the app

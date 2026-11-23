@@ -454,10 +454,33 @@ enum DNSOverTLS {
         let waited = finished.wait(timeout: .now() + timeout)
         let mark2 = Date()
         // what the three parts of this question cost, in milliseconds
-        DNSCosts.shared.note(opening: alreadyOpen ? 0 : opened.value,
+        //
+        // A connection that never said that it was open is not in the list of
+        // the openings: it would be there as no time at all, and the middle of
+        // the list would then say "0 ms" half the time.
+        DNSCosts.shared.note(opening: alreadyOpen ? 0 : (opened.never ? -1 : opened.value),
                              waiting: mark2.timeIntervalSince(mark1),
                              closing: 0,
                              limit: timeout, kept: alreadyOpen)
+        if !alreadyOpen && opened.never {
+            // The connection never said that it was open.
+            //
+            // The question goes out when that state comes, and the state
+            // comes on the walk of the path of the network, which goes over
+            // every connection the process has open. If it does not come in
+            // time, the question is never put on the connection, and the
+            // resolver is told that it did not answer.
+            //
+            // It was measured on the twenty third of November 2026, with the
+            // capture of the wire: the handshake was over on the wire and the
+            // question was never on it.
+            //
+            // The number of the opening said "0 ms", and it said that because
+            // the opening that never was was counted as no time at all. That
+            // is a number that lies, and a number that lies is worse than no
+            // number.
+            DNSCosts.shared.noteNeverOpened()
+        }
         sendLock.lock()
         let wasStopped = stopped
         sendLock.unlock()
@@ -522,13 +545,60 @@ enum DNSOverTLS {
     static func noteRoadClosed(now: TimeInterval = Date().timeIntervalSince1970) {
         roadLock.lock()
         road.noteClosed(now: now)
+        let changed = roadAnswered
+        roadAnswered = false
+        let hook = roadStateHook
         roadLock.unlock()
+        if changed { hook?(false) }
     }
 
     // The road answered: it is open.
     static func noteRoadOpen(now: TimeInterval = Date().timeIntervalSince1970) {
         roadLock.lock()
         road.noteOpen(now: now)
+        let changed = !roadAnswered
+        roadAnswered = true
+        let hook = roadStateHook
+        roadLock.unlock()
+        if changed { hook?(true) }
+    }
+
+    // Whether the road answered the last time it was asked.
+    //
+    // The memory says whether the road is *believed* to be closed, and that is
+    // a different thing: a road that is believed to be closed is not asked for
+    // ten seconds, and it may well be open all that time. What is wanted here
+    // is the last thing that was seen.
+    //
+    // It is what the app asks about, because the app has to let the machine go
+    // as soon as the road is there, and the memory would keep it waiting for
+    // the end of the ten seconds.
+    static func theRoadIsOpen() -> Bool {
+        roadLock.lock()
+        defer { roadLock.unlock() }
+        return roadAnswered
+    }
+
+    // Whether the road answered the last time it was asked.
+    private static var roadAnswered = false
+
+    // Told when the road opens, and when it is found closed again.
+    //
+    // The extension sets it, so that the app hears about the road from the
+    // extension itself and does not have to wait for its own question to find
+    // out that the road is there.
+    //
+    // It is called outside of the lock: what it does is not known here, and it
+    // may well ask the road a question of its own.
+    private static var roadStateHook: ((Bool) -> Void)?
+
+    // Who is told when the state of the road changes.
+    //
+    // The app does not set it: the app has its own road of its own, and the
+    // state of that one is not the state of the road of the extension.
+    static func setRoadStateHook(_ hook: ((Bool) -> Void)?) {
+        roadLock.lock()
+        roadStateHook = hook
         roadLock.unlock()
     }
 
@@ -597,7 +667,61 @@ enum DNSOverTLS {
     // either open, and the questions go to it, or it is closed, and the
     // questions go to the road of the other side of the world.
     static func startRoadProbe(query: Data, endpoints: [Endpoint]) {
+        startRoadProbe(
+            query: query,
+            endpoints: endpoints,
+            asking: { endpoint, budget in
+                DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget)
+            },
+            comingBackAfter: { seconds, body in
+                probeQueue.asyncAfter(deadline: .now() + seconds) { body() }
+            })
+    }
+
+    // The check asks one resolver, and not all of them.
+    //
+    // Every new connection makes the network framework walk its path again,
+    // and the walk goes over every connection the process has open. The
+    // state that says "the connection is open" is delivered on that walk, so
+    // the more connections there are, the later that state comes - and a
+    // question that is put on the connection too late never goes out at all.
+    // It was measured on the twenty third of November 2026, with the capture
+    // of the wire: the handshake was over on the wire and the question was
+    // never on it.
+    //
+    // The check has to know one thing: whether the road is there. One
+    // resolver says it, and one connection is enough.
+    static func startRoadProbe(query: Data,
+                               endpoints: [Endpoint],
+                               asking: @escaping (Endpoint, TimeInterval) -> Data?,
+                               comingBackAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void) {
         guard !endpoints.isEmpty else { return }
+        startRoadProbe(
+            askingTheRoad: {
+                guard let first = endpoints.first else { return false }
+                return asking(first, 1.2) != nil
+            },
+            comingBackAfter: comingBackAfter)
+    }
+
+    // The check of the road, with the question and the clock given to it.
+    //
+    // The question and the clock are given to it so that the check can be
+    // walked through without a network: the tests give it a road of their own
+    // and a clock that does not wait.
+    //
+    // The check goes on until the road answers. It used to go on until the
+    // memory of a closed road was over, and that memory lasts ten seconds: a
+    // road that woke up after that was not looked for again until the next
+    // question of the machine came.
+    //
+    // It is measured on this machine on the twenty third of November 2026:
+    // the road of the extension was still closed eighty one seconds after the
+    // network of the machine came back.
+    static func startRoadProbe(askingTheRoad: @escaping () -> Bool,
+                               comingBackAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void,
+                               isOpen: @escaping () -> Bool = { theRoadIsOpen() },
+                               rounds: Int = 400) {
         probeLock.lock()
         if probeRunning {
             probeLock.unlock()
@@ -606,19 +730,64 @@ enum DNSOverTLS {
         probeRunning = true
         probeLock.unlock()
 
-        probeQueue.async {
-            let got = askFirstThenRest(query: query, endpoints: endpoints,
-                                       timeout: 1.2, restTimeout: 0.8)
-            if got == nil {
+        runTheProbeChain(
+            ask: {
+                if askingTheRoad() {
+                    noteRoadOpen()
+                    return true
+                }
                 noteRoadClosed()
-            } else {
-                noteRoadOpen()
-            }
-            probeLock.lock()
-            probeRunning = false
-            probeLock.unlock()
-        }
+                return false
+            },
+            isOpen: isOpen,
+            comeBackAfter: comingBackAfter,
+            interval: probeInterval,
+            rounds: rounds,
+            finished: {
+                probeLock.lock()
+                probeRunning = false
+                probeLock.unlock()
+            })
     }
+
+    // The chain of the check of the road.
+    //
+    // It is a function of its own pieces, so that it can be proved without a
+    // network: the tests give it their own road, their own clock and their
+    // own questions.
+    //
+    // ask: asks the road once, and says whether it answered.
+    // isOpen: says whether the road is known to be open. The chain stops
+    //   then: somebody else has found the thing the chain is looking for.
+    // comeBackAfter: waits the time that is given, and runs the body.
+    // interval: how long the chain waits between two of its rounds.
+    // rounds: how many rounds the chain asks at most. It is the end of a chain
+    //   that never finds the road.
+    // finished: runs when the chain is over.
+    static func runTheProbeChain(ask: @escaping () -> Bool,
+                                 isOpen: @escaping () -> Bool,
+                                 comeBackAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void,
+                                 interval: TimeInterval,
+                                 rounds: Int = 400,
+                                 finished: @escaping () -> Void = {}) {
+        var asked = 0
+        func askAgain() {
+            if asked >= rounds { finished(); return }
+            asked += 1
+            if isOpen() { finished(); return }
+            if ask() { finished(); return }
+            comeBackAfter(interval) { askAgain() }
+        }
+        askAgain()
+    }
+
+    // How long the check of the road waits before it looks again.
+    //
+    // Three seconds: the road of the machine was measured to be awake two
+    // and a half seconds after the network of the machine came back on the
+    // twenty third of November 2026, and a check that comes back in three
+    // seconds finds it while it is still warm.
+    static let probeInterval: TimeInterval = 3
 
     // The queue the resolvers are asked on when they are asked at the same
     // time. It is one queue for the whole program: a queue for every question
@@ -744,38 +913,6 @@ enum DNSOverTLS {
         endpoints(for: wanted.filter { !onlyThroughTheProxy.contains($0) })
     }
 
-    // Asks the first resolver, and if it does not answer, the others at the
-    // same time.
-    //
-    // Asking all of them at the same time is the fastest way to find out that
-    // nobody answers, but it is six connections for every question, and the
-    // resolver is a machine that is asked a lot. On the twentieth of November
-    // 2026 that load was enough to make questions fail that should not have
-    // failed: the resolver of AliDNS, which answers in about a hundred
-    // milliseconds, did not answer within half a second once, and the name
-    // was given up on.
-    //
-    // So the road is walked in two steps. The first resolver is asked alone,
-    // the way it was always asked, and only when it does not answer the rest
-    // are asked at the same time. The load of an ordinary question stays what
-    // it was, and the wait of a closed road is the wait of one resolver plus
-    // the wait of all of them at once.
-    static func askFirstThenRest(query: Data, endpoints: [Endpoint], timeout: TimeInterval,
-                                 restTimeout: TimeInterval) -> (answer: Data, endpoint: Endpoint)? {
-        // The same walk as the one of askFirst: the first resolver alone, and
-        // the others at the same time only when it did not answer.
-        //
-        // It used to ask the rest one after the other, which was the wait of
-        // one resolver for each of them: five resolvers that cannot be
-        // reached from this machine were five waits of four fifths of a
-        // second after the road was already known to be closed.
-        askFirst(query: query, endpoints: endpoints, timeout: timeout,
-                 restTimeout: restTimeout, untilAllGiveUp: true,
-                 askOne: { endpoint, budget in
-                     DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget)
-                 })
-    }
-
     // The answer comes in.
     //
     // It comes in pieces, and the two bytes in front say how long the whole
@@ -825,6 +962,13 @@ enum DNSOverTLS {
             lock.lock()
             defer { lock.unlock() }
             return at < 0 ? 0 : at
+        }
+
+        // Whether the connection ever said that it was open.
+        var never: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return at < 0
         }
     }
 
@@ -939,6 +1083,9 @@ final class DNSCosts {
     // how many questions found a connection that was open already, but that
     // the other side had closed in the meantime
     private var brokeKept = 0
+    // how many questions were never put on the connection, because the
+    // connection never said that it was open
+    private var neverOpened = 0
     // how many of the last questions are kept
     private let limit = 200
 
@@ -947,14 +1094,20 @@ final class DNSCosts {
     func note(opening: TimeInterval, waiting: TimeInterval, closing: TimeInterval,
               limit given: TimeInterval, kept onKeptConnection: Bool) {
         lock.lock()
-        openings.append(opening * 1000)
+        // an opening of less than zero is an opening that never was: it is
+        // counted apart, and it does not go into the list of the openings
+        if opening >= 0 {
+            openings.append(opening * 1000)
+            if openings.count > limit {
+                openings.removeFirst()
+            }
+        }
         waitings.append(waiting * 1000)
         closings.append(closing * 1000)
         limits.append(given * 1000)
         overshoots.append((waiting - given) * 1000)
         if onKeptConnection { kept += 1 } else { fresh += 1 }
-        if openings.count > limit {
-            openings.removeFirst()
+        if waitings.count > limit {
             waitings.removeFirst()
             closings.removeFirst()
             limits.removeFirst()
@@ -969,6 +1122,14 @@ final class DNSCosts {
     func noteBrokeKept() {
         lock.lock()
         brokeKept += 1
+        lock.unlock()
+    }
+
+    // A connection that never said that it was open: the question was never
+    // put on it, and the resolver was told that it did not answer.
+    func noteNeverOpened() {
+        lock.lock()
+        neverOpened += 1
         lock.unlock()
     }
 
@@ -992,6 +1153,7 @@ final class DNSCosts {
             + ", " + String(kept) + " went on a connection that was open already, "
             + String(fresh) + " opened one"
             + ", " + String(brokeKept) + " found a connection that had been closed"
+            + ", " + String(neverOpened) + " never saw the connection open"
     }
 
     // How many of the waits went past the limit that was given for them.

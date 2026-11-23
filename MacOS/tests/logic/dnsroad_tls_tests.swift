@@ -127,7 +127,16 @@ t("the app asks the resolvers that can be reached from here",
 t("the time until the connection is open is measured",
   dnsOverTLSSource.contains("opened.mark("))
 t("the number that was called the opening is the time until the connection was open",
-  dnsOverTLSSource.contains("opening: alreadyOpen ? 0 : opened.value"))
+  dnsOverTLSSource.contains("opened.never ? -1 : opened.value"))
+// An opening that never was is not an opening of no time at all.
+//
+// It was "0 ms" until the round 75, and a number that says zero when nothing
+// happened is a number that lies: it made the whole thing look like a slow
+// network, and nobody counted the connections.
+t("an opening that never was is counted apart, and not as no time at all",
+  dnsOverTLSSource.contains("noteNeverOpened"))
+t("the road can tell that a connection never opened",
+  dnsOverTLSSource.contains("var never: Bool"))
 
 // The reading of the sources has to prove that it read the file it means.
 t("the source that is read is the road of the program",

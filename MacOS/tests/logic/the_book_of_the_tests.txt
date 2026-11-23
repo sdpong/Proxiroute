@@ -18,7 +18,7 @@ chainstorage_tests.swift 16 7e8da7980629e295
 cli_tests.swift 115 64aff2de9f432ec0
 diagnostics_tests.swift 7 d5e786b25e42c07c
 dnscache_tests.swift 26 7e9566c5e88992bf
-dnsfallback_tests.swift 130 45078ef634968931
+dnsfallback_tests.swift 136 2768183c21f07c73
 dnsmap_tests.swift 39 323cda12901a091c
 dnsparser_tests.swift 87 e724d5ac16e67e67
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
@@ -26,8 +26,9 @@ dnsprobe_tests.swift 15 4f0f16262309ecc1
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
 dnsroad_tests.swift 43 5b7539bb26f44eb4
-dnsroad_tls_tests.swift 26 b7de38b8340f57d3
-dnsstatus_tests.swift 24 9f8fcde9686ee0c3
+dnsroad_tls_tests.swift 28 9f17994dfe90aa1d
+dnsroadprobe_tests.swift 24 f898ab418677049f
+dnsstatus_tests.swift 40 52b6369acd0d2122
 extensioncleanup_tests.swift 9 19238c110b96c0a6
 extensioninstall_tests.swift 37 c03baf3bd9737431
 extensionlog_tests.swift 100 e868c8f4293fe775

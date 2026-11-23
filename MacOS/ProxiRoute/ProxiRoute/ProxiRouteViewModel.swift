@@ -2608,7 +2608,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         theMachineIsBeingAsked = true
         DispatchQueue.global(qos: .utility).async {
             AppLog.write("the try of the way out: waiting for the dns proxy to come back")
-            let darks = DNSProxyProbe.countTheDarks()
+            // The road of the extension is watched while the try asks the
+            // machine: the machine is in the dark while the entry of the dns
+            // proxy is on and that road is not there, and the try does not
+            // have to sit out the whole of its interval when the road opens.
+            let darks = DNSProxyProbe.countTheDarks(roadOpenedAt: { self.roadOfTheExtension.opened })
             DispatchQueue.main.async {
                 self.theMachineIsBeingAsked = false
                 AppLog.write("the try of the way out: the road gave \(darks) dark answer(s) in a row")
@@ -2638,6 +2642,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // 22nd of November 2026 was.
     private func holdTheDNSProxy() {
         dnsOnHold = true
+        // what the extension said about its road is of no use any more: the
+        // provider is stopped while the hold is on, and the road of a provider
+        // that is not running is not there.
+        roadOfTheExtension.forget()
         addLog("WARN", L10n.t("The DNS proxy was turned off: this machine could not get an answer for a name. The names are asked of the network until the way out works again."))
         AppLog.write("the dns proxy was turned off: the machine could not get an answer for a name", level: "ERROR")
         applyDNSProxy()
@@ -2652,6 +2660,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     // the book of the darkness
     private var dnsFallback = DNSFallbackBook.Book()
+    // when the road of the extension opened the last time
+    //
+    // The extension says it in the unified log, and the try of the way out
+    // reads it: the machine is in the dark while the entry of the dns proxy
+    // is on and that road is not there.
+    private let roadOfTheExtension = ExtensionRoadState()
     // when the machine was asked the last time
     private var lastTheMachineWasAskedAt = Date.distantPast
     // was the answer of the machine a failure the last time
@@ -3303,6 +3317,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // the extension says which hop of a chain does not answer, and
                 // when it answers again
                 chainHealth[health.label] = health.alive
+            } else if let road = line.roadEvent {
+                // the extension says that its road of the resolvers that speak
+                // tls opened
+                //
+                // The try of the way out is watching it: the machine is in the
+                // dark while the entry of the dns proxy is on and that road is
+                // not there, and the try does not have to sit out the whole of
+                // its interval when the road is there.
+                if road.open {
+                    roadOfTheExtension.noteOpened(at: line.date)
+                }
             } else if let totals = line.proxyTotals {
                 // the totals the extension counted itself. they are the numbers the table shows
                 extensionTotals = totals

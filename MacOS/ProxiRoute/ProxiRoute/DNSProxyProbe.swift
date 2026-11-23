@@ -27,6 +27,14 @@ enum DNSProxyProbe {
     // The name that is not a name. A resolver never asks anybody about it.
     static let probeName = "alive?probe.proxiroute"
 
+    // How many steps the wait between two questions of the try has.
+    //
+    // Fifteen steps of a second: the wait used to be one sleep of fifteen
+    // seconds, and the road of the extension was measured to wake up in two
+    // and a half seconds. The window was many times longer than the thing it
+    // was waiting for.
+    static let waitSteps = 15
+
     // Is the dns proxy answering the dns of this machine?
     static func isAnswering(timeout: TimeInterval = 2) -> Bool {
         guard let answer = ask(timeout: timeout) else { return false }
@@ -97,6 +105,9 @@ enum DNSProxyProbe {
     // proxy that is not there, and the machine stays in the dark - which is the
     // same place it was before the try.
     //
+    // Asks the machine whether it can get an answer for a name, and says how
+    // many dark answers came in a row.
+    //
     // The number of dark answers in a row.
     //
     // One dark answer is not enough. The whole program believes that a road
@@ -132,11 +143,39 @@ enum DNSProxyProbe {
     // the try of five questions that answered at the fourth is a try that
     // worked, and it is not a try that failed because the first three
     // questions were dark.
+    //
+    // The wait between the questions is not only a wait.
+    //
+    // The extension writes down the moment its road opens, and the app reads
+    // it back from the unified log: the road of the extension is not the road
+    // of the app, and the app cannot see it for itself. So the wait looks at
+    // the road between its steps, and it does not sit out the rest of the
+    // interval when the road is there.
+    //
+    // The machine is in the dark while the entry of the dns proxy is on and
+    // the road is not there, and the whole point of the try is to end that
+    // window as soon as it can be ended. The wait used to be one sleep of
+    // fifteen seconds, and the road of the extension was measured to wake up
+    // in two and a half seconds on the twenty third of November 2026: the
+    // window was many times longer than the thing it was waiting for.
+    //
+    // The road that is asked about is the one that opened after the last
+    // question: a road that opened before it does not make the next question
+    // any more likely to be answered, and the try would ask the machine over
+    // and over without waiting for anything.
+    //
+    // roadOpenedAt: when the road of the extension opened the last time, or
+    // nil when it has not opened at all.
+    //
+    // sleepOneStep: one step of the wait. It is given to the tests, so that
+    // they do not have to wait fifteen seconds for a thing they are not
+    // measuring.
     static func countTheDarks(times: Int = DNSFallbackBook.Book.trialQuestions,
                               timeout: TimeInterval = 30,
-                              wait: () -> Void = { Thread.sleep(forTimeInterval: 15) },
+                              sleepOneStep: () -> Void = { Thread.sleep(forTimeInterval: 1) },
                               isAnswering: () -> Bool = { DNSProxyProbe.isAnswering() },
-                              ask: () -> [UInt8]? = { DNSProxyProbe.ask(timeout: 8, name: roadName()) }) -> Int {
+                              ask: () -> [UInt8]? = { DNSProxyProbe.ask(timeout: 8, name: roadName()) },
+                              roadOpenedAt: () -> Date? = { nil }) -> Int {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if isAnswering() { break }
@@ -146,14 +185,35 @@ enum DNSProxyProbe {
         // row, and the row is the answer of the road.
         var darks = 0
         for index in 0..<times {
+            let askedAt = Date()
             if !answerIsDark(ask()) {
                 darks = 0
                 break
             }
             darks += 1
-            if index < times - 1 { wait() }
+            if index < times - 1 {
+                // The wait is in steps of a second, and the road of the
+                // extension is looked at between the steps.
+                var left = DNSProxyProbe.waitSteps
+                while left > 0 {
+                    if theWaitIsCutShort(roadOpenedAt: roadOpenedAt(), lastAskedAt: askedAt) { break }
+                    sleepOneStep()
+                    left -= 1
+                }
+            }
         }
         return darks
+    }
+
+    // Whether the wait of the try is cut short.
+    //
+    // The road that is asked about is the one that opened after the last
+    // question: a road that opened before it does not make the next question
+    // any more likely to be answered, and the try would ask the machine over
+    // and over without waiting for anything.
+    static func theWaitIsCutShort(roadOpenedAt: Date?, lastAskedAt: Date) -> Bool {
+        guard let roadOpenedAt else { return false }
+        return roadOpenedAt > lastAskedAt
     }
 
     // The reading of an answer.

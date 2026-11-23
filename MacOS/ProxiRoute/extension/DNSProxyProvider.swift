@@ -158,8 +158,19 @@ class DNSProxyProvider: NEDNSProxyProvider {
             // has been open: the share of the questions that went without
             // asking is the number that says whether asking six resolvers at
             // once is worth its price
-            let closed = DNSOverTLS.roadClosedSeconds()
+            //
+            // The memory of the road belongs to the process of the extension
+            // and it outlives the provider: the provider is stopped and
+            // started again every time the entry of the dns proxy is written,
+            // and the seconds that the road was closed are still counted. So
+            // the share is taken of the seconds of this provider and it cannot
+            // be more than a hundred per cent.
+            //
+            // It was more than that on the twenty third of November 2026: it
+            // said 1814 %, and a share of more than a hundred per cent is a
+            // share of nothing.
             let since = Date().timeIntervalSince1970 - began
+            let closed = min(DNSOverTLS.roadClosedSeconds(), since)
             let share = since > 0 ? Int(closed * 100 / since) : 0
             return "the resolvers that speak tls: \(asked) question(s) went to the road, "
                 + "the wait of the last \(tls.count) of them: " + Roads.middle(tls)
@@ -238,6 +249,23 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // own: it is the difference between a site that is down and a site
         // that the app gave up on.
         ProviderDiagnostics.note(DNSProxyProvider.policySummary())
+        // The state of the road of the resolvers that speak tls is said when
+        // it changes.
+        //
+        // The app is trying the way out of the machine, and it has to let the
+        // machine go as soon as the road is there. The app cannot see the road
+        // of this process on its own: the two of them are two processes in two
+        // different homes, and the only channel between them is the unified
+        // log.
+        //
+        // The road is said when it changes and not every time it is asked: a
+        // road that flaps would fill the log with it, and the app follows the
+        // log and reads every line of it.
+        DNSOverTLS.setRoadStateHook { open in
+            ProviderDiagnostics.note(open ? "DNS road: light" : "DNS road: dark")
+        }
+        // the road has not answered yet: it is not known to be there
+        ProviderDiagnostics.note("DNS road: dark")
         writeStatus(running: true)
         completionHandler(nil)
     }
@@ -344,6 +372,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         lastStatusAt = now
         let snapshot = counters.snapshot()
         ProviderDiagnostics.note(DNSStatusWriter.make(running: running,
+                                                   road: DNSOverTLS.theRoadIsOpen(),
                                                    queries: snapshot.queries,
                                                    answers: snapshot.answers,
                                                    names: snapshot.names,
