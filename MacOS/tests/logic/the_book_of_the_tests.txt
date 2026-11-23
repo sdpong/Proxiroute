@@ -25,6 +25,7 @@ dnspolicy_tests.swift 91 077e4e2328f3b7d1
 dnsprobe_tests.swift 15 4f0f16262309ecc1
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
+dnsremoteanswer_tests.swift 40 58c972bc404faf3e
 dnsroad_tests.swift 43 5b7539bb26f44eb4
 dnsroad_tls_tests.swift 28 9f17994dfe90aa1d
 dnsroadprobe_tests.swift 24 f898ab418677049f

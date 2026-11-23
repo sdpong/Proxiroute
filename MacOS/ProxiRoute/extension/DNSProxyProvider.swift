@@ -933,11 +933,39 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                      atMostEvery: DNSProxyProvider.sayInterval, key: "none:\(name)")
             return nil
         }
-        // the answer has to be about the name that was asked for
-        guard let parsed = DNSParser.parse(answer) else { return nil }
-        DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
-        counters.countAnswer(name: parsed.domain, addresses: parsed.ips)
-        ProviderDiagnostics.note("DNS answer from the proxy: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
+        // A message that came back is an answer, even when it carries no
+        // address.
+        //
+        // A question about the ipv6 address of a name that has none is
+        // answered with "there is none", and a question about a record that
+        // is not an address is answered with the records the name has. Both
+        // are answers, and both are the answer of the far side of the world.
+        //
+        // The parser cannot tell them apart from no answer at all: it returns
+        // nothing when there is no address in the answer. So the message
+        // itself is what says whether the road answered.
+        //
+        // Before, the answer was thrown away when it carried no address, and
+        // the answer of the resolver of this Mac was written back over it -
+        // the leak that the remote mode is there to prevent. It happened
+        // ninety seven times in thirteen minutes of the machine on the
+        // twenty third of November 2026, and every one of them said in the
+        // log that the other side of the world had no answer, while it had
+        // answered in a hundred and fifty milliseconds.
+        guard let remote = DNSParser.remoteAnswer(answer) else { return nil }
+        if let domain = remote.name {
+            // the map of the names is for the answers that carry an address:
+            // there is nothing to map when there is no address
+            if !remote.addresses.isEmpty {
+                DNSMapStore.shared.record(domain: domain, ips: remote.addresses)
+            }
+            counters.countAnswer(name: domain, addresses: remote.addresses)
+            if remote.addresses.isEmpty {
+                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it")
+            } else {
+                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", "))")
+            }
+        }
         return answer
     }
 }

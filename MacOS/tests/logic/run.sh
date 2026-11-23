@@ -230,6 +230,14 @@ run_test dnsroad_tls_tests.swift
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift
+# The answer of the road of the other side of the world, and the question of
+# whether it answered at all.
+#
+# The road answers in a hundred and fifty milliseconds, and the answer was
+# thrown away when it carried no address - so the answer of the resolver of
+# this Mac was written back over it. This test holds the two apart: the
+# message that came back is the answer, whatever it holds in it.
+run_shared_test dnsremoteanswer_tests.swift
 run_shared_test dnscache_tests.swift
 run_shared_test upstreamhealth_tests.swift
 run_test activitylogsink_tests.swift "$APP/ActivityLogSink.swift"

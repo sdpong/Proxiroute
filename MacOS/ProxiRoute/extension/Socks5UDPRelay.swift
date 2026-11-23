@@ -348,7 +348,7 @@ final class Socks5UDPRelay {
             //
             // It used to be said to nobody: the question was simply lost, and
             // the name looked like a name that does not exist.
-            ProviderDiagnostics.note("Socks5 relay: every socket is at work, the question for \(destination):\(port) did not go out (\(socketsAtWork) sockets at work)",
+            ProviderDiagnostics.note("Socks5 relay: every socket is at work, the question for \(destination):\(port) did not go out (\(socketsAtWork) sockets at work) through \(endpoint.label)",
                                      atMostEvery: 30, key: "busy:\(endpoint.label):\(destination)")
             DNSTunnelCosts.shared.noteWithoutSocket()
             return (nil, false)
@@ -375,7 +375,7 @@ final class Socks5UDPRelay {
         defer { giveBack(socket, generation: number) }
         // there has to be time left for the question itself
         guard budget > Socks5UDPRelay.minimumRetrySlice else {
-            ProviderDiagnostics.note("Socks5 relay: the question for \(destination):\(port) had no time left after waiting for a socket",
+            ProviderDiagnostics.note("Socks5 relay: the question for \(destination):\(port) had no time left after waiting for a socket (\(endpoint.label))",
                                      atMostEvery: 30, key: "notime:\(endpoint.label):\(destination)")
             return (nil, false)
         }
@@ -420,12 +420,12 @@ final class Socks5UDPRelay {
                 return send(fd, base, packet.count, 0)
             }
             guard sent == packet.count else {
-                ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out")
+                ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out (\(endpoint.label))")
                 // the datagram did not leave: the relay is broken, and the server
                 // behind it is very likely not there
                 return (nil, true)
             }
-            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out (\(socketsAtWork) sockets at work, \(socketsAtWorkAtTheMost) at the most)",
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out through \(endpoint.label) (\(socketsAtWork) sockets at work, \(socketsAtWorkAtTheMost) at the most)",
                                      atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
             // the round trip starts here: from the datagram going out to the
             // answer coming back
@@ -464,11 +464,11 @@ final class Socks5UDPRelay {
             // the time is what makes certain that it is read.
             slice = left
             retried = true
-            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again",
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again through \(endpoint.label)",
                                      atMostEvery: 30, key: "again:\(endpoint.label):\(destination)")
         }
 
-        ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time",
+        ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time through \(endpoint.label)",
                                  atMostEvery: 30, key: "none:\(endpoint.label):\(destination)")
         // The question got out and the server had no answer for it, so
         // the server is there. A relay whose control connection is

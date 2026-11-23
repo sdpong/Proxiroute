@@ -50,6 +50,47 @@ enum DNSParser {
         return ips.isEmpty ? nil : (qname.lowercased(), ips)
     }
 
+    // Is this message a response?
+    //
+    // It is the question the extension asks the road of the other side of the
+    // world: "did anything answer at all?". A message that came back with the
+    // bit of a response set is an answer, whatever it holds - a name that does
+    // not exist, a name that has no address of the kind that was asked for, a
+    // name that is there with a text record and nothing else.
+    //
+    // The parser cannot say that: parse() returns nothing when there is no
+    // address in the answer, and nothing means the same thing for a resolver
+    // that said nothing at all.
+    static func isAResponse(_ data: Data) -> Bool {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return false }
+        // the bit that says "this is a response" and not a question
+        guard b[2] & 0x80 != 0 else { return false }
+        // a response carries the question it answers
+        let qdCount = Int(b[4]) << 8 | Int(b[5])
+        return qdCount >= 1
+    }
+
+    // The answer of the road of the other side of the world, read out of the
+    // message that came back.
+    //
+    // nil when the road said nothing at all. An answer that carries no address
+    // is an answer: the name has no address of the kind that was asked for, or
+    // the question was about a record that is not an address - and the far side
+    // of the world says so, and that is the truth.
+    //
+    // Measured on the twenty third of November 2026: the road of the other
+    // side of the world answered in a hundred and fifty milliseconds, and the
+    // answer was thrown away because it carried no address - and the answer of
+    // the resolver of this Mac was written back instead, which is the very leak
+    // the road is there to prevent. It happened ninety seven times in
+    // thirteen minutes of the machine.
+    static func remoteAnswer(_ data: Data) -> (name: String?, addresses: [String])? {
+        guard isAResponse(data) else { return nil }
+        if let parsed = parse(data) { return (parsed.domain, parsed.ips) }
+        return (questionName(data), [])
+    }
+
     // How many records the answer carries, of any kind.
     //
     // It is what tells an answer that is not an address apart from no answer
