@@ -331,7 +331,8 @@ final class Socks5UDPRelay {
                                        trip: trip,
                                        total: Date().timeIntervalSince(started),
                                        answered: answered,
-                                       retried: retried)
+                                       retried: retried,
+                                       pair: "\(endpoint.label) -> \(destination):\(port)")
         }
         let budget = timeout - Date().timeIntervalSince(started)
         let socket: Int32
@@ -948,17 +949,29 @@ final class DNSTunnelCosts {
     private var lost = 0
     // how many questions were asked a second time
     private var retried = 0
+    // how many questions every pair of a tunnel and a resolver asked, and how
+    // many of them were answered
+    //
+    // The loss of the tunnel was one number for the whole of it, and it did
+    // not say whose loss it was. The pair is the thing that answers: a
+    // tunnel that answers for one resolver does not answer for another one,
+    // and which pairs answer changes with the node behind the tunnel.
+    private var pairs: [String: (asked: Int, answered: Int)] = [:]
     // how many of the last questions are kept
     private let limit = 200
 
     private init() {}
 
     func note(socket: TimeInterval, trip: TimeInterval, total: TimeInterval,
-              answered: Bool, retried: Bool) {
+              answered: Bool, retried: Bool, pair: String) {
         lock.lock()
         sockets.append(socket * 1000)
         trips.append(trip * 1000)
         totals.append(total * 1000)
+        var entry = pairs[pair] ?? (asked: 0, answered: 0)
+        entry.asked += 1
+        if answered { entry.answered += 1 }
+        pairs[pair] = entry
         if answered {
             self.answered += 1
             answeredTrips.append(trip * 1000)
@@ -977,6 +990,24 @@ final class DNSTunnelCosts {
             totals.removeFirst()
         }
         lock.unlock()
+    }
+
+    // The pairs, and what every one of them did.
+    //
+    // The pairs that missed the most are the ones that are worth looking at,
+    // so they come first. The pairs that were never asked are not in here.
+    func pairsSummary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pairs.isEmpty else { return "no question yet" }
+        let rows = pairs.sorted { lhs, rhs in
+            let left = lhs.value.asked - lhs.value.answered
+            let right = rhs.value.asked - rhs.value.answered
+            if left != right { return left > right }
+            return lhs.key < rhs.key
+        }
+        return rows.prefix(8).map { "\($0.key) \($0.value.asked) asked, \($0.value.answered) answered" }
+            .joined(separator: "; ")
     }
 
     func noteWithoutSocket() {

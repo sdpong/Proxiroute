@@ -126,6 +126,10 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // the questions that did ask the road, counted without a limit: the
         // list above keeps only the last two hundred
         private var asked = 0
+        // the questions of the other side of the world that were answered
+        private var remoteAnswered = 0
+        // the questions of the other side of the world that were not
+        private var remoteMissed = 0
         // when this book began, so that the share of the time the road was
         // believed closed has something to be a share of
         private let began = Date().timeIntervalSince1970
@@ -144,10 +148,18 @@ class DNSProxyProvider: NEDNSProxyProvider {
             lock.unlock()
         }
 
-        func addRemote(_ ms: Double) {
+        func addRemote(_ ms: Double, answered: Bool) {
             lock.lock()
             remote.append(ms)
             if remote.count > 200 { remote.removeFirst() }
+            // the questions of the other side of the world that were answered
+            // and the ones that were not, counted without a limit
+            //
+            // The list above keeps only the last two hundred, and the road
+            // was never counted with a number of successes and a number of
+            // failures: there was no way to tell whether the other side of
+            // the world was answering the names or not.
+            if answered { remoteAnswered += 1 } else { remoteMissed += 1 }
             lock.unlock()
         }
 
@@ -175,6 +187,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
             return "the resolvers that speak tls: \(asked) question(s) went to the road, "
                 + "the wait of the last \(tls.count) of them: " + Roads.middle(tls)
                 + ", the other side of the world: " + Roads.describe(remote)
+                + ", \(remoteAnswered) of the questions of the other side of the world were answered"
+                + ", \(remoteMissed) of them were not"
                 + ", \(skipped) question(s) went without asking anybody"
                 + ", \(asked + skipped) question(s) came to the road"
                 + ", the road was believed closed for \(Int(closed)) of \(Int(since)) seconds (\(share) %)"
@@ -415,6 +429,14 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // the same numbers, with the questions that were answered apart from
         // the questions that were lost
         ProviderDiagnostics.note("DNS tunnel answers: \(DNSTunnelCosts.shared.answeredSummary())")
+        // the pairs of a tunnel and a resolver, and what every one of them did
+        //
+        // The loss of the tunnel was one number for the whole of it, and it
+        // did not say whose loss it was. The pair is the thing that answers:
+        // a tunnel that answers for one resolver does not answer for another
+        // one, and which pairs answer changes with the node behind the
+        // tunnel.
+        ProviderDiagnostics.note("DNS tunnel pairs: \(DNSTunnelCosts.shared.pairsSummary())")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
@@ -767,7 +789,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 // names that a resolver here does not know.
                 let remoteStart = Date()
                 let far = self.answerRemotely(query: query, excluded: false)
-                self.roads.addRemote(Date().timeIntervalSince(remoteStart) * 1000)
+                self.roads.addRemote(Date().timeIntervalSince(remoteStart) * 1000, answered: far != nil)
                 if let far {
                     if let key { DNSCache.remember(far, for: key) }
                     flow.writeDatagrams([far], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }

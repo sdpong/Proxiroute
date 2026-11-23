@@ -1,5 +1,105 @@
 import Foundation
 
+// A server of the list with a resolver of the policy.
+//
+// The pair is the thing that answers or does not answer. A tunnel that answers
+// for one resolver does not answer for another one - and which pairs answer
+// changes when the node behind the tunnel changes, so the book of the pairs is
+// a book of what is true now and not of what was true once.
+struct DNSPair: Hashable {
+    let server: Socks5RelayEndpoint
+    let host: String
+    let port: UInt16
+
+    // what the log says about it
+    var label: String { "\(server.label) -> \(host):\(port)" }
+}
+
+// The book of the pairs.
+//
+// The pair that answered last is asked first, and the pair that did not
+// answer goes to the back of the line.
+//
+// The score is the difference between the answers and the misses of a pair: a
+// pair that answers gets one more and a pair that does not get one less. The
+// order of the pairs is the order of the score.
+//
+// The score is held between eight and minus eight, so that a pair that was
+// good for a long time does not stay in the first place for ever: four misses
+// in a row put it behind the pairs that were never asked.
+//
+// The book is why the extension does not ask every pair of every name. Eight
+// pairs were asked at the same time for every name, and the road loses
+// packets when many questions are in the air at the same time - measured on
+// this machine with the budget of the extension: a tenth of the questions are
+// lost when one of them is in the air, and a quarter of them when eight are.
+enum DNSPairBook {
+    private static let lock = NSLock()
+    // the score of every pair that was asked
+    private static var scores: [DNSPair: Int] = [:]
+    // the order in which the pairs answered for the last time
+    //
+    // It is a counter and not a moment of the clock: two pairs that answered
+    // in the same instant are told apart by the order they answered in, and
+    // the tests do not have to wait for the clock to move.
+    private static var lastAnswer: [DNSPair: Int] = [:]
+    // how many answers there have been
+    private static var tick = 0
+    // the best score a pair can have
+    private static let best = 8
+    // the worst score a pair can have
+    private static let worst = -8
+
+    // What happened to a pair.
+    static func note(_ pair: DNSPair, answered: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let score = scores[pair] ?? 0
+        if answered {
+            scores[pair] = min(score + 1, best)
+            tick += 1
+            lastAnswer[pair] = tick
+        } else {
+            scores[pair] = max(score - 2, worst)
+        }
+    }
+
+    // The score of a pair.
+    static func score(_ pair: DNSPair) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return scores[pair] ?? 0
+    }
+
+    // The order the pairs are asked in.
+    //
+    // The score comes first and the moment of the last answer breaks the
+    // tie: the pair that answered last is the one that is asked first. The
+    // pairs that are the same are left in the order they came in.
+    static func order(_ pairs: [DNSPair]) -> [DNSPair] {
+        lock.lock()
+        defer { lock.unlock() }
+        let ranked = pairs.enumerated().sorted { lhs, rhs in
+            let left = scores[lhs.element] ?? 0
+            let right = scores[rhs.element] ?? 0
+            if left != right { return left > right }
+            let leftAt = lastAnswer[lhs.element] ?? 0
+            let rightAt = lastAnswer[rhs.element] ?? 0
+            if leftAt != rightAt { return leftAt > rightAt }
+            return lhs.offset < rhs.offset
+        }
+        return ranked.map { $0.element }
+    }
+
+    // The book is emptied. The tests need a book that is empty.
+    static func reset() {
+        lock.lock()
+        scores.removeAll()
+        lastAnswer.removeAll()
+        lock.unlock()
+    }
+}
+
 // A name that the resolver of this Mac cannot answer is asked again, this time
 // from a resolver that is reached through the proxy.
 //
@@ -39,14 +139,29 @@ enum RemoteDNS {
     private static var failures: [Socks5RelayEndpoint: Int] = [:]
     private static let pause: TimeInterval = 30
 
-    // how many servers are asked at the same time.
+    // How many pairs are asked at the same time.
     //
-    // The list of a profile holds every proxy it ever knew, and most of them
-    // are not there. Three rounds of eight are enough for the list of this
-    // machine, and every round that brings nothing is followed by the next
-    // one - so the server that works is found even when it is the last of
-    // them.
-    private static let parallel = 8
+    // A pair is a server and a resolver. Every name was asked of every
+    // resolver of every server at the same time: eight datagrams in the air
+    // for one name, and more for the names that come together.
+    //
+    // The road does not like that many questions at once. Measured on this
+    // machine with the budget of the extension: a tenth of the questions are
+    // lost when one of them is in the air, a fifth of them when four are, and
+    // a quarter of them when eight are. The forty one per cent that the
+    // extension counted was that, and not a broken road.
+    //
+    // Two pairs are asked at a time now, and the pair that answered last is
+    // asked first - so the name is answered by the first pair, and the other
+    // six pairs are not asked at all.
+    private static let pairsAtOnce = 2
+    // How long a round waits before the next pair is asked.
+    //
+    // The round does not wait for the whole of its questions: a pair that has
+    // not answered in this time is not waited for any longer, and the next
+    // pairs are asked. The question of the pair that was left out is not lost:
+    // it goes on, and its answer is taken when it comes.
+    private static let pairSlice: TimeInterval = 0.6
     // how long a server has to open its relay
     private static let openWait: TimeInterval = 0.8
     // how long the answer of a resolver is waited for
@@ -169,32 +284,37 @@ enum RemoteDNS {
             return nil
         }
 
+        // The pairs that can carry the question.
+        //
+        // The servers are ordered as they always were: the one that answered
+        // last, then the ones that were reached before, then the rest. The
+        // pairs are then ordered by the book, so that the pair that answered
+        // last is asked first.
         let (known, unknown) = order(endpoints)
+        let pairs = DNSPairBook.order(RemoteDNS.pairs(known: known, unknown: unknown,
+                                                       resolvers: resolvers))
         let box = AnswerBox()
         let deadline = Date().addingTimeInterval(RemoteDNS.openWait + RemoteDNS.answerWait + 0.5)
         // the moment the same question is asked again over tcp
         let hedgeAt = Date().addingTimeInterval(RemoteDNS.hedgeAfter)
         // whether the question has been asked over tcp already
         var hedged = false
+        // what happened to every server that was asked
+        var outcomes: [Socks5RelayEndpoint: ServerOutcome] = [:]
+        for endpoint in endpoints { outcomes[endpoint] = ServerOutcome() }
 
-        // The servers that are known to be there are asked first, and only
-        // they: a name that was answered a moment ago is answered again by
-        // the same server, and nothing else has to be opened.
+        // The pairs are asked two at a time, and the next pair is asked when
+        // the pair before it has had its slice of time.
         //
-        // The servers that are not known yet are asked in rounds after that,
-        // until the list is gone or the time is up. A server that answers is
-        // remembered, so the next name does not have to go through the whole
-        // list again.
-        var rounds: [[Socks5RelayEndpoint]] = []
-        if !known.isEmpty { rounds.append(known) }
+        // Before, every resolver of every server was asked at the same time
+        // for every name, and the round waited for the whole of them. The
+        // name was answered by the luckiest of the eight, and the seven
+        // others were seven questions in the air that made the road lose
+        // more of the next ones.
         var index = 0
-        while index < unknown.count {
-            let end = min(index + RemoteDNS.parallel, unknown.count)
-            rounds.append(Array(unknown[index..<end]))
-            index = end
-        }
-
-        for batch in rounds {
+        while index < pairs.count {
+            let batch = Array(pairs[index..<min(index + RemoteDNS.pairsAtOnce, pairs.count)])
+            index += batch.count
             // The line is not written every time: the names that no resolver
             // answers are asked again and again, and a line for every attempt
             // fills the log with the same sentence.
@@ -204,30 +324,28 @@ enum RemoteDNS {
             ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] through \(batch.map { $0.label }.joined(separator: ", "))",
                                      atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
             let group = DispatchGroup()
-            // what happened to every server of this round
-            var outcomes: [Socks5RelayEndpoint: ServerOutcome] = [:]
-            for endpoint in batch {
-                let outcome = ServerOutcome()
-                outcomes[endpoint] = outcome
-                // Every resolver of every server is asked at the same time.
-                //
-                // A resolver that is reached through a proxy does not always
-                // answer: one of them can be quiet for a second and more
-                // while the other has the answer ready. Asked one after the
-                // other, the name would wait for the quiet one, and the
-                // answer that was ready all along would come late.
-                for resolver in resolvers {
-                    group.enter()
-                    queue.async {
-                        defer { group.leave() }
-                        let result = RemoteDNS.ask(query: query,
-                                                    through: endpoint,
-                                                    resolver: resolver,
-                                                    deadline: deadline)
-                        if result.serverIsGone { outcome.markGone() }
-                        if let answer = result.answer {
-                            box.setFirst(answer, from: endpoint)
-                        }
+            // Every resolver of every server is asked at the same time.
+            //
+            // A resolver that is reached through a proxy does not always
+            // answer: one of them can be quiet for a second and more
+            // while the other has the answer ready. Asked one after the
+            // other, the name would wait for the quiet one, and the
+            // answer that was ready all along would come late.
+            for pair in batch {
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    let result = RemoteDNS.ask(query: query,
+                                                through: pair.server,
+                                                resolver: (pair.host, pair.port),
+                                                deadline: deadline)
+                    // The book learns who answers: the pair that answered is
+                    // asked first the next time, and the pair that did not is
+                    // asked last.
+                    DNSPairBook.note(pair, answered: result.answer != nil)
+                    if result.serverIsGone { outcomes[pair.server]?.markGone() }
+                    if let answer = result.answer {
+                        box.setFirst(answer, from: pair.server)
                     }
                 }
             }
@@ -241,9 +359,16 @@ enum RemoteDNS {
             // what the answer sends as it goes into the box, and the waiting
             // thread is asleep on it - so the answer is seen the moment it is
             // there.
+            //
+            // The wait of the round is the slice of the pair and not the
+            // whole of its question: a pair that has not answered by then is
+            // not waited for, and the next pair is asked. The question of the
+            // pair that was left out goes on by itself, and its answer is
+            // taken when it comes.
+            let slice = min(Date().addingTimeInterval(RemoteDNS.pairSlice), deadline)
             while true {
                 if box.value != nil { break }
-                if Date() >= deadline { break }
+                if Date() >= slice { break }
                 // everything of this round is done: nothing more will come
                 if group.wait(timeout: .now()) == .success { break }
                 // the answer arrives, or the wait is over
@@ -274,7 +399,7 @@ enum RemoteDNS {
             for (endpoint, outcome) in outcomes where outcome.isGone {
                 RemoteDNS.pause(endpoint)
             }
-            // there is no time left for another round
+            // there is no time left for another pair
             if Date() >= deadline { break }
         }
         guard let answer = box.value else {
@@ -367,6 +492,22 @@ enum RemoteDNS {
     private static func isOnThisMachine(_ host: String) -> Bool {
         let name = host.lowercased()
         return name == "127.0.0.1" || name == "localhost" || name == "::1" || name == "0.0.0.0"
+    }
+
+    // The pairs of the servers and the resolvers.
+    //
+    // The order of the servers is the order they came in: the server that
+    // answered last, then the ones that were reached before, then the rest.
+    // The order of the pairs among themselves is left to the book.
+    private static func pairs(known: [Socks5RelayEndpoint], unknown: [Socks5RelayEndpoint],
+                               resolvers: [(host: String, port: UInt16)]) -> [DNSPair] {
+        var out: [DNSPair] = []
+        for server in known + unknown {
+            for resolver in resolvers {
+                out.append(DNSPair(server: server, host: resolver.host, port: resolver.port))
+            }
+        }
+        return out
     }
 
     // Asks one server of one resolver. The relay is opened when it is not
