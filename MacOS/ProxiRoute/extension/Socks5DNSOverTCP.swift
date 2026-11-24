@@ -112,11 +112,25 @@ final class DNSTCPBook {
     // The count of the times the road was started comes first, so that it is
     // there even when the road was never asked anything: "the road was not
     // needed" is a thing that has to be said out loud too.
+    //
+    // The names are said in the same way: they are said even when there is no
+    // question yet, because a book that has nothing in it is not a book that
+    // says nothing. Before, the count of the names was behind the guard and
+    // was swallowed by "no question yet" - the same thing that happened to
+    // the count of the times the road was started, and it is fixed in the
+    // same way.
+    //
+    // The names that are counted are the names the program really got: the
+    // one that hands the answer to the program is the one that counts it,
+    // and not the extension that made the answer. An answer that comes after
+    // the three seconds of the provider are over is an answer the program
+    // never got.
     func summary() -> String {
         lock.lock()
         defer { lock.unlock() }
         var out = "the road was started \(fallbacks) time(s) as the fallback of the udp road"
-        guard !pairs.isEmpty else { return out + ", no question yet" }
+        let names = ", the names the program really got: \(namesByUDP) by the udp road, \(namesByTCP) by the tcp road"
+        guard !pairs.isEmpty else { return out + names + ", no question yet" }
         var asked = 0
         var answered = 0
         for entry in pairs.values {
@@ -124,7 +138,7 @@ final class DNSTCPBook {
             answered += entry.answered
         }
         out += ", \(asked) question(s), \(answered) answered, \(asked - answered) not answered"
-        out += ", the names of the other side of the world: \(namesByUDP) by the udp road, \(namesByTCP) by the tcp road"
+        out += names
         let rows = pairs.sorted { lhs, rhs in
             let left = lhs.value.asked - lhs.value.answered
             let right = rhs.value.asked - rhs.value.answered

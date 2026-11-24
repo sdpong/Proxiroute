@@ -904,7 +904,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         private let lock = NSLock()
         private var stored: Data?
         // the road the answer came in on: the udp road or the tcp road
-        private var road: String?
+        private var road: DNSRoad?
 
         func set(_ data: Data?) {
             lock.lock()
@@ -919,9 +919,13 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // over tcp is the road that saves the names that the road over udp
         // says nothing about, and there was no way to see how many of them it
         // saved.
-        func setRoad(_ label: String) {
+        //
+        // The road itself is kept and not its name: the name of the road is
+        // said in the log, but the counting of the names is done with the
+        // road itself, so that it cannot be counted for the wrong one.
+        func setRoad(_ road: DNSRoad) {
             lock.lock()
-            road = label
+            self.road = road
             lock.unlock()
         }
 
@@ -933,6 +937,13 @@ class DNSProxyProvider: NEDNSProxyProvider {
 
         // The road the answer came in on.
         var roadLabel: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return road?.label
+        }
+
+        // The road itself, for the counting of the names.
+        var roadKind: DNSRoad? {
             lock.lock()
             defer { lock.unlock() }
             return road
@@ -976,7 +987,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         let group = DispatchGroup()
         DNSProxyProvider.remoteQueue.async(group: group) { [weak self] in
             box.set(RemoteDNS.answer(query: query, name: name, policy: policy,
-                                     onTheRoad: { label in box.setRoad(label) }))
+                                     onTheRoad: { road in box.setRoad(road) }))
             self?.writeStatus(running: true)
         }
         // the answer is waited for with a limit: the program that asked must
@@ -992,6 +1003,22 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                      atMostEvery: DNSProxyProvider.sayInterval, key: "none:\(name)")
             return nil
         }
+        // The answer is in hand and it goes back to the program that asked:
+        // this is the moment the name is counted for the road that answered
+        // it.
+        //
+        // The extension used to count it as soon as it had an answer in its own
+        // box. That answer could come after the three seconds of the provider
+        // were over - and then the program had already been given the answer
+        // of the resolver of this machine, which is the leak the remote mode
+        // is there to prevent, while the book said that the tcp road had
+        // saved the name.
+        //
+        // Measured on the twenty fourth of November 2026, over fifteen minutes
+        // of a busy machine: ninety names were counted that the program never
+        // received, twenty five of them over tcp. Here the name is counted
+        // only when it is really going back.
+        //
         // A message that came back is an answer, even when it carries no
         // address.
         //
@@ -1011,27 +1038,46 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // twenty third of November 2026, and every one of them said in the
         // log that the other side of the world had no answer, while it had
         // answered in a hundred and fifty milliseconds.
+        //
+        // The counting is after this guard, and not one line before it: a
+        // message that is not a response at all never goes back to the
+        // program, and a name that is counted for it is a name the program
+        // never got.
         guard let remote = DNSParser.remoteAnswer(answer) else { return nil }
-        if let domain = remote.name {
+        // The name of the answer is the name that is in it, and the name that
+        // was asked when the answer carries none: the line of the answer has
+        // to name something, and a name that is counted is a name that is in
+        // the log.
+        let domain = remote.name ?? name
+        if let real = remote.name {
             // the map of the names is for the answers that carry an address:
             // there is nothing to map when there is no address
             if !remote.addresses.isEmpty {
-                DNSMapStore.shared.record(domain: domain, ips: remote.addresses)
+                DNSMapStore.shared.record(domain: real, ips: remote.addresses)
             }
-            counters.countAnswer(name: domain, addresses: remote.addresses)
-            // The road that answered is said with the answer.
-            //
-            // Before, the line said that the other side of the world had
-            // answered and did not say which of the two roads had done it. The
-            // road over tcp is the road that saves the names that the road
-            // over udp says nothing about, and there was no way to see how
-            // many names it saved.
-            let road = box.roadLabel ?? "over an unknown road"
-            if remote.addresses.isEmpty {
-                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it (\(road))")
-            } else {
-                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", ")) (\(road))")
-            }
+            counters.countAnswer(name: real, addresses: remote.addresses)
+        }
+        // The road that answered is said with the answer.
+        //
+        // Before, the line said that the other side of the world had
+        // answered and did not say which of the two roads had done it. The
+        // road over tcp is the road that saves the names that the road
+        // over udp says nothing about, and there was no way to see how
+        // many names it saved.
+        let road = box.roadLabel ?? "over an unknown road"
+        // The line of the answer is written before the name is counted: the
+        // two are then never apart in the log, and a book that says more
+        // names than the log shows is a book that counts something that
+        // never happened.
+        if remote.addresses.isEmpty {
+            ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it (\(road))")
+        } else {
+            ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", ")) (\(road))")
+        }
+        // The name is counted here: the answer is going back to the program
+        // now, and this is the last moment at which that is true.
+        if let kind = box.roadKind {
+            DNSTCPBook.shared.noteName(overTCP: kind == .tcp)
         }
         return answer
     }

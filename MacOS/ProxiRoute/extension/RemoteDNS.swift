@@ -308,8 +308,11 @@ enum RemoteDNS {
     // The road that answered is told to the caller: the answer of the udp
     // road and the answer of the tcp road are both an answer, and before
     // there was no way to tell which of the two it was.
+    //
+    // The road is told and nothing more: the name is not counted here. See
+    // roadSaid.
     static func answer(query: Data, name: String, policy: DNSPolicy,
-                       onTheRoad: ((String) -> Void)? = nil) -> Data? {
+                       onTheRoad: ((DNSRoad) -> Void)? = nil) -> Data? {
         let resolvers = policy.remoteResolverAddresses
         guard !resolvers.isEmpty else {
             // A name that cannot be asked is not the same as a name that was
@@ -498,16 +501,24 @@ enum RemoteDNS {
         return answer
     }
 
-    // The road that answered, said to the caller and written in the book.
+    // The road that answered, said to the caller.
     //
-    // The book of the tcp road says how many names the udp road answered and
-    // how many the tcp road answered. Before, there was no way to tell how
-    // many of the names that the udp road said nothing about were saved by
-    // the tcp road - and the tcp road was the road that never wrote a line.
-    private static func roadSaid(box: AnswerBox, onTheRoad: ((String) -> Void)?) {
+    // The name is NOT counted here any more.
+    //
+    // The extension cannot know whether the program that asked got the
+    // answer: the provider waits three seconds for this function to come
+    // back, and an answer that arrives after that is an answer the program
+    // never got - it was given the answer of the resolver of this machine,
+    // which is the leak the remote mode is there to prevent. Measured on the
+    // twenty fourth of November 2026, over fifteen minutes of a busy
+    // machine, ninety names were counted that the program never received,
+    // twenty five of them over tcp.
+    //
+    // The one that hands the answer to the program is the one that knows the
+    // program got it, and it is the one that counts it.
+    private static func roadSaid(box: AnswerBox, onTheRoad: ((DNSRoad) -> Void)?) {
         guard let road = box.road else { return }
-        DNSTCPBook.shared.noteName(overTCP: road == .tcp)
-        onTheRoad?(road.label)
+        onTheRoad?(road)
     }
 
     // The order the servers are asked in, and the ones that are known to be

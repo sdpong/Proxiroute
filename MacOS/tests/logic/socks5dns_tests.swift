@@ -586,7 +586,7 @@ if voiced.start() {
     voiced.setAnswersUDP(true)
     var udpRoad = ""
     let overUDP = RemoteDNS.answer(query: question(0x4720), name: "udp.example.com", policy: policy,
-                                    onTheRoad: { udpRoad = $0 })
+                                    onTheRoad: { udpRoad = $0.label })
     t("a name that the udp road answers is answered", overUDP != nil)
     t("the name is said to have come over the udp road", udpRoad == "over udp")
 
@@ -594,13 +594,25 @@ if voiced.start() {
     voiced.setAnswersUDP(false)
     var tcpRoad = ""
     let overTCP = RemoteDNS.answer(query: question(0x4721), name: "tcp.example.com", policy: policy,
-                                    onTheRoad: { tcpRoad = $0 })
+                                    onTheRoad: { tcpRoad = $0.label })
     t("a name that the udp road does not answer is answered over tcp", overTCP != nil)
     t("the name is said to have come over the tcp road", tcpRoad == "over tcp")
 
     let book = DNSTCPBook.shared.summary()
-    t("the book says how many names each of the two roads answered",
-      book.contains("1 by the udp road, 1 by the tcp road"))
+    // The extension does not count the names any more.
+    //
+    // It cannot know whether the program that asked got the answer: the
+    // provider waits three seconds for the extension to come back, and an
+    // answer that arrives after that is an answer the program never got - it
+    // was given the answer of the resolver of this machine, which is the leak
+    // the remote mode is there to prevent.
+    //
+    // On the twenty fourth of November 2026, over fifteen minutes of a busy
+    // machine, ninety names were counted that the program never received, and
+    // twenty five of them were over tcp. The one that hands the answer to the
+    // program is the one that counts it.
+    t("the extension does not count the names: only the one that hands the answer over knows that the program got it",
+      book.contains("0 by the udp road, 0 by the tcp road"))
     t("the book says the pair of the tunnel and the resolver that went over tcp",
       book.contains("127.0.0.1:\(voiced.listenPort) -> 127.0.0.1:53"))
     t("the book says that the pair was asked once and answered once",
@@ -711,8 +723,39 @@ t("the answer of the road over tcp is marked as the answer of that road",
   remoteSource.contains("road: .tcp"))
 t("the road that answered is told to the one that asked",
   remoteSource.contains("onTheRoad"))
-t("the name is counted for the road that answered it",
-  remoteSource.contains("DNSTCPBook.shared.noteName(overTCP: road == .tcp)"))
+// The counting of the names is not done by the extension.
+//
+// The extension cannot know whether the program that asked got the answer:
+// the provider waits three seconds for the extension to come back, and an
+// answer that arrives after that never reaches the program - it was given
+// the answer of the resolver of this machine, which is the leak the remote
+// mode is there to prevent.
+//
+// On the twenty fourth of November 2026, over fifteen minutes of a busy
+// machine, ninety names were counted that the program never received, and
+// twenty five of them were over tcp.
+t("the extension does not count the names for the road",
+  !remoteSource.contains("DNSTCPBook.shared.noteName"))
+t("the one that hands the answer to the program counts it",
+  providerSource.components(separatedBy: "DNSTCPBook.shared.noteName(overTCP: kind == .tcp)").count == 2)
+// The counting has to be after the answer is in hand: a name that the
+// program never got is not a name that was saved.
+let answerInHand = providerSource.range(of: "guard let answer = box.value")
+let theCounting = providerSource.range(of: "DNSTCPBook.shared.noteName")
+t("the counting is done after the answer is in hand",
+  answerInHand != nil && theCounting != nil && answerInHand!.lowerBound < theCounting!.lowerBound)
+// The counting has to be after the guard that says the answer is a response
+// at all: a message that is not a response never goes back to the program,
+// and a name counted for it is a name the program never got.
+let isAResponse = providerSource.range(of: "guard let remote = DNSParser.remoteAnswer(answer)")
+t("the counting is done after the answer is known to be a response",
+  isAResponse != nil && theCounting != nil && isAResponse!.lowerBound < theCounting!.lowerBound)
+// The line of the answer is written before the name is counted: the book and
+// the log are then never apart, and every name the book counts is a name
+// the log shows.
+let theAnswerLine = providerSource.range(of: "DNS answer from the proxy: \\(domain)")
+t("the line of the answer is written before the name is counted",
+  theAnswerLine != nil && theCounting != nil && theAnswerLine!.lowerBound < theCounting!.lowerBound)
 t("every way of not answering goes through one place",
   tcpSource.contains("private func fail(_ pair: String, _ reason: String)"))
 t("the answer that did not come in time is one of the reasons",
@@ -758,7 +801,7 @@ if slow.start() {
     slow.setAnswersUDP(true)
     var slowRoad = ""
     let slowAnswer = RemoteDNS.answer(query: question(0x4730), name: "slow.example.com", policy: policy,
-                                       onTheRoad: { slowRoad = $0 })
+                                       onTheRoad: { slowRoad = $0.label })
     t("a name that the udp road answers late is answered", slowAnswer != nil)
     t("no tunnel was opened over tcp for it", slow.tunnelCount == 0)
     t("the name is said to have come over the udp road", slowRoad == "over udp")
@@ -795,7 +838,7 @@ if mute.start() {
     let started = Date()
     var muteRoad = ""
     let muteAnswer = RemoteDNS.answer(query: question(0x4731), name: "mute.example.com", policy: policy,
-                                       onTheRoad: { muteRoad = $0 })
+                                       onTheRoad: { muteRoad = $0.label })
     let took = Date().timeIntervalSince(started)
     t("a name that the udp road does not answer is answered over tcp", muteAnswer != nil)
     t("the name is said to have come over the tcp road", muteRoad == "over tcp")
@@ -832,6 +875,68 @@ t("the wait of a round never goes past the window of the udp road",
   remoteSource.contains("RemoteDNS.pairSlice), udpDeadline"))
 t("the book says how many times the road was started",
   tcpSource.contains("the road was started \\(fallbacks) time(s)"))
+
+// MARK: - who counts the names
+
+// The names are counted by the one that hands the answer to the program.
+//
+// The extension used to count a name as soon as it had an answer in its own
+// box. The provider waits three seconds for the extension to come back, and
+// an answer that arrives after that is an answer the program never got: it
+// was given the answer of the resolver of this machine, which is the leak
+// the remote mode is there to prevent.
+//
+// Measured on the twenty fourth of November 2026, over fifteen minutes of a
+// busy machine: the book said 2244 names and the answer lines of the log
+// said 2154 - ninety names counted that the program never received, and
+// twenty five of them over tcp. The book said twenty eight names came from
+// the tcp road and the log said three.
+//
+// The check of this section is the shape of the change: the extension must
+// not count, the provider must, and the counting must be after the answer is
+// in hand.
+t("the extension does not count the names",
+  !remoteSource.contains("DNSTCPBook.shared.noteName"))
+t("the provider counts the names",
+  providerSource.components(separatedBy: "DNSTCPBook.shared.noteName(overTCP: kind == .tcp)").count == 2)
+let inHand = providerSource.range(of: "guard let answer = box.value")
+let counted = providerSource.range(of: "DNSTCPBook.shared.noteName")
+t("the counting is after the answer is in hand",
+  inHand != nil && counted != nil && inHand!.lowerBound < counted!.lowerBound)
+// The counting is after the guard that says the answer is a response at all:
+// a message that is not a response never goes back to the program.
+let knownToBeAResponse = providerSource.range(of: "guard let remote = DNSParser.remoteAnswer(answer)")
+t("the counting is after the answer is known to be a response",
+  knownToBeAResponse != nil && counted != nil && knownToBeAResponse!.lowerBound < counted!.lowerBound)
+// The line of the answer is written before the name is counted: the book and
+// the log are then never apart, and every name the book counts is a name the
+// log shows.
+let answerLine = providerSource.range(of: "DNS answer from the proxy: \\(domain)")
+t("the line of the answer is written before the name is counted",
+  answerLine != nil && counted != nil && answerLine!.lowerBound < counted!.lowerBound)
+// The name of the line falls back to the name that was asked when the answer
+// carries none: a name that is counted is a name that is in the log.
+t("the line of the answer always has a name",
+  providerSource.contains("let domain = remote.name ?? name"))
+t("the road is kept as the road and not as its name",
+  providerSource.contains("private var road: DNSRoad?"))
+t("the road is handed over as the road",
+  remoteSource.contains("onTheRoad: ((DNSRoad) -> Void)?"))
+t("the provider keeps the road of the answer",
+  providerSource.contains("onTheRoad: { road in box.setRoad(road) })"))
+
+// The book of the road still has the place for the names, and it is the
+// provider that fills it now.
+DNSTCPBook.shared.reset()
+DNSTCPBook.shared.noteName(overTCP: false)
+DNSTCPBook.shared.noteName(overTCP: false)
+DNSTCPBook.shared.noteName(overTCP: true)
+let countedBook = DNSTCPBook.shared.summary()
+t("the book counts the names that are given to it",
+  countedBook.contains("2 by the udp road, 1 by the tcp road"))
+DNSTCPBook.shared.reset()
+t("the book is empty again",
+  DNSTCPBook.shared.summary().contains("0 by the udp road, 0 by the tcp road"))
 
 if fails > 0 {
     print("socks5 dns tests: \(fails) FAILED")
