@@ -93,6 +93,12 @@ final class FakeSocks5TCPServer {
     private let refuseTunnel: Bool
     private let wrongId: Bool
     private let needsAuth: Bool
+    // whether the server opens the tunnel and then says nothing at all
+    //
+    // This is the way the road over tcp misses most often: the tunnel opens,
+    // the question goes into it, and the resolver does not answer. Before,
+    // this said nothing at all in the log.
+    private let silentTunnel: Bool
     // whether the udp road answers at all
     private var answersUDP = false
 
@@ -102,10 +108,12 @@ final class FakeSocks5TCPServer {
     private var authSeen = false
     private var askedOverTCP: [String] = []
 
-    init(refuseTunnel: Bool = false, wrongId: Bool = false, needsAuth: Bool = false) {
+    init(refuseTunnel: Bool = false, wrongId: Bool = false, needsAuth: Bool = false,
+         silentTunnel: Bool = false) {
         self.refuseTunnel = refuseTunnel
         self.wrongId = wrongId
         self.needsAuth = needsAuth
+        self.silentTunnel = silentTunnel
     }
 
     // the port the server listens on
@@ -302,6 +310,14 @@ final class FakeSocks5TCPServer {
         guard length > 0 else { Darwin.close(client); return }
         var query = [UInt8](repeating: 0, count: length)
         guard readExactly(client, &query, length) else { Darwin.close(client); return }
+
+        if silentTunnel {
+            // the tunnel is open and the resolver says nothing: the question
+            // goes into the tunnel and the answer does not come back
+            Thread.sleep(forTimeInterval: 2)
+            Darwin.close(client)
+            return
+        }
 
         let out = dnsAnswer(for: Data(query), wrongId: wrongId)
         var framed: [UInt8] = [UInt8((out.count >> 8) & 0xFF), UInt8(out.count & 0xFF)]
@@ -512,6 +528,171 @@ if gone.start(), there.start() {
 } else {
     t("the servers of the test start", false)
 }
+
+// MARK: - the road that answered
+
+// The road over tcp had no count of its own.
+//
+// In thirteen hours of the machine on the twenty fourth of November 2026 the
+// log had 1748 lines that said a question went over tcp, one line about a
+// server that did not answer the request for a tunnel, and not one line that
+// said the road had answered. The names of the other side of the world were
+// answered by the road over udp or by the road over tcp, and the log could not
+// say which of the two it was.
+//
+// So the answer carries the road it came in on, and the book of the road over
+// tcp says how many names each of the two roads answered.
+DNSTCPBook.shared.reset()
+
+let voiced = FakeSocks5TCPServer()
+if voiced.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(voiced.listenPort),
+                                "username": "",
+                                "password": ""]])
+
+    // the road over udp answers
+    voiced.setAnswersUDP(true)
+    var udpRoad = ""
+    let overUDP = RemoteDNS.answer(query: question(0x4720), name: "udp.example.com", policy: policy,
+                                    onTheRoad: { udpRoad = $0 })
+    t("a name that the udp road answers is answered", overUDP != nil)
+    t("the name is said to have come over the udp road", udpRoad == "over udp")
+
+    // the road over udp says nothing: the same question goes over tcp
+    voiced.setAnswersUDP(false)
+    var tcpRoad = ""
+    let overTCP = RemoteDNS.answer(query: question(0x4721), name: "tcp.example.com", policy: policy,
+                                    onTheRoad: { tcpRoad = $0 })
+    t("a name that the udp road does not answer is answered over tcp", overTCP != nil)
+    t("the name is said to have come over the tcp road", tcpRoad == "over tcp")
+
+    let book = DNSTCPBook.shared.summary()
+    t("the book says how many names each of the two roads answered",
+      book.contains("1 by the udp road, 1 by the tcp road"))
+    t("the book says the pair of the tunnel and the resolver that went over tcp",
+      book.contains("127.0.0.1:\(voiced.listenPort) -> 127.0.0.1:53"))
+    t("the book says that the pair was asked once and answered once",
+      book.contains("127.0.0.1:\(voiced.listenPort) -> 127.0.0.1:53 1 asked, 1 answered"))
+
+    voiced.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// MARK: - why the road did not answer
+
+// Every way of not answering is written down.
+//
+// The two ways that happen most - the question could not be written, and the
+// answer did not come in time - said nothing at all before. The extension
+// could not tell a road that is broken from a resolver that does not answer,
+// and the log could not say which of the pairs of a tunnel was the quiet one.
+DNSTCPBook.shared.reset()
+
+// a server that is not there at all
+let emptyServer = FakeSocks5TCPServer()
+var emptyPort: UInt16 = 0
+if emptyServer.start() {
+    emptyPort = emptyServer.listenPort
+    emptyServer.stop()
+}
+if emptyPort != 0 {
+    let absent = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                  port: emptyPort,
+                                                                  username: "",
+                                                                  password: ""))
+    t("a server that is not there gives no answer",
+      absent.ask(query: question(0x4722), destination: "8.8.8.8", port: 53, timeout: 2) == nil)
+} else {
+    t("the server that is not there starts", false)
+}
+
+// a server that refuses the tunnel
+let refusingServer = FakeSocks5TCPServer(refuseTunnel: true)
+if refusingServer.start() {
+    let refusing = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                    port: refusingServer.listenPort,
+                                                                    username: "",
+                                                                    password: ""))
+    t("a server that refuses the tunnel gives no answer",
+      refusing.ask(query: question(0x4723), destination: "8.8.8.8", port: 53, timeout: 2) == nil)
+    refusingServer.stop()
+} else {
+    t("the server that refuses the tunnel starts", false)
+}
+
+// a server that opens the tunnel and then says nothing
+let muteServer = FakeSocks5TCPServer(silentTunnel: true)
+if muteServer.start() {
+    let mute = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                port: muteServer.listenPort,
+                                                                username: "",
+                                                                password: ""))
+    t("a server that opens the tunnel and says nothing gives no answer",
+      mute.ask(query: question(0x4724), destination: "8.8.8.8", port: 53, timeout: 0.6) == nil)
+    muteServer.stop()
+} else {
+    t("the server that says nothing starts", false)
+}
+
+// an answer that is about another question
+let confusedServer = FakeSocks5TCPServer(wrongId: true)
+if confusedServer.start() {
+    let confused = Socks5DNSOverTCP(endpoint: Socks5RelayEndpoint(host: "127.0.0.1",
+                                                                   port: confusedServer.listenPort,
+                                                                   username: "",
+                                                                   password: ""))
+    t("an answer about another question gives no answer",
+      confused.ask(query: question(0x4725), destination: "8.8.8.8", port: 53, timeout: 2) == nil)
+    confusedServer.stop()
+} else {
+    t("the server that answers about another question starts", false)
+}
+
+let reasons = DNSTCPBook.shared.summary()
+t("the reason that the connection could not be opened is written down",
+  reasons.contains("the connection could not be opened"))
+t("the reason that the tunnel was refused is written down",
+  reasons.contains("the server refused the tunnel"))
+t("the reason that the answer did not come in time is written down",
+  reasons.contains("the answer did not come in time"))
+t("the reason that the answer was about another question is written down",
+  reasons.contains("the answer was about another question"))
+t("every pair that missed is said with the pair it belongs to",
+  reasons.contains("-> 8.8.8.8:53"))
+
+// MARK: - the shape of the change in the sources
+
+let extensionDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_EXTENSION"] ?? "")
+let remoteSource = (try? String(contentsOf: extensionDir.appendingPathComponent("RemoteDNS.swift"),
+                                 encoding: .utf8)) ?? ""
+let tcpSource = (try? String(contentsOf: extensionDir.appendingPathComponent("Socks5DNSOverTCP.swift"),
+                              encoding: .utf8)) ?? ""
+let providerSource = (try? String(contentsOf: extensionDir.appendingPathComponent("DNSProxyProvider.swift"),
+                                   encoding: .utf8)) ?? ""
+t("the source of the remote dns is there", !remoteSource.isEmpty)
+t("the source of the dns over tcp is there", !tcpSource.isEmpty)
+t("the source of the provider is there", !providerSource.isEmpty)
+t("the answer of the road over udp is marked as the answer of that road",
+  remoteSource.contains("road: .udp"))
+t("the answer of the road over tcp is marked as the answer of that road",
+  remoteSource.contains("road: .tcp"))
+t("the road that answered is told to the one that asked",
+  remoteSource.contains("onTheRoad"))
+t("the name is counted for the road that answered it",
+  remoteSource.contains("DNSTCPBook.shared.noteName(overTCP: road == .tcp)"))
+t("every way of not answering goes through one place",
+  tcpSource.contains("private func fail(_ pair: String, _ reason: String)"))
+t("the answer that did not come in time is one of the reasons",
+  tcpSource.contains("the answer did not come in time"))
+t("the book of the road over tcp is written into the status of the provider",
+  providerSource.contains("DNS road over tcp: "))
+t("the answer says which road it came in on",
+  providerSource.contains("(\\(road))"))
 
 if fails > 0 {
     print("socks5 dns tests: \(fails) FAILED")

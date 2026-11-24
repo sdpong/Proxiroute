@@ -437,6 +437,20 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // one, and which pairs answer changes with the node behind the
         // tunnel.
         ProviderDiagnostics.note("DNS tunnel pairs: \(DNSTunnelCosts.shared.pairsSummary())")
+        // what the road over tcp did
+        //
+        // The road over tcp had no count of its own: there were 1748 questions
+        // that went that way in thirteen hours of the machine on the twenty
+        // fourth of November 2026, one line about a server that did not answer
+        // the request for a tunnel, and not one line that said the road had
+        // answered. Nothing could say which of the two roads had answered a
+        // name, and nothing could say why the questions that did not answer did
+        // not answer.
+        //
+        // The book says it now: every pair of a server and a resolver is
+        // counted on its own with the reasons of the misses, and the names are
+        // counted by the road that answered them.
+        ProviderDiagnostics.note("DNS road over tcp: \(DNSTCPBook.shared.summary())")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
@@ -889,6 +903,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
     private final class AnswerBox {
         private let lock = NSLock()
         private var stored: Data?
+        // the road the answer came in on: the udp road or the tcp road
+        private var road: String?
 
         func set(_ data: Data?) {
             lock.lock()
@@ -896,10 +912,30 @@ class DNSProxyProvider: NEDNSProxyProvider {
             lock.unlock()
         }
 
+        // The road that answered is kept with the answer.
+        //
+        // The answer of the udp road and the answer of the tcp road are both
+        // an answer, and the log has to say which of the two it was: the road
+        // over tcp is the road that saves the names that the road over udp
+        // says nothing about, and there was no way to see how many of them it
+        // saved.
+        func setRoad(_ label: String) {
+            lock.lock()
+            road = label
+            lock.unlock()
+        }
+
         var value: Data? {
             lock.lock()
             defer { lock.unlock() }
             return stored
+        }
+
+        // The road the answer came in on.
+        var roadLabel: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return road
         }
     }
 
@@ -939,7 +975,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
         let box = AnswerBox()
         let group = DispatchGroup()
         DNSProxyProvider.remoteQueue.async(group: group) { [weak self] in
-            box.set(RemoteDNS.answer(query: query, name: name, policy: policy))
+            box.set(RemoteDNS.answer(query: query, name: name, policy: policy,
+                                     onTheRoad: { label in box.setRoad(label) }))
             self?.writeStatus(running: true)
         }
         // the answer is waited for with a limit: the program that asked must
@@ -982,10 +1019,18 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 DNSMapStore.shared.record(domain: domain, ips: remote.addresses)
             }
             counters.countAnswer(name: domain, addresses: remote.addresses)
+            // The road that answered is said with the answer.
+            //
+            // Before, the line said that the other side of the world had
+            // answered and did not say which of the two roads had done it. The
+            // road over tcp is the road that saves the names that the road
+            // over udp says nothing about, and there was no way to see how
+            // many names it saved.
+            let road = box.roadLabel ?? "over an unknown road"
             if remote.addresses.isEmpty {
-                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it")
+                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it (\(road))")
             } else {
-                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", "))")
+                ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", ")) (\(road))")
             }
         }
         return answer

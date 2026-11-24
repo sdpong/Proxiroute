@@ -100,6 +100,23 @@ enum DNSPairBook {
     }
 }
 
+// The road an answer came in on.
+//
+// The names of the other side of the world are answered by two roads: the udp
+// road of the relay and the tcp road of the relay. The log said only "DNS
+// answer from the proxy" and could not say which of the two roads had answered
+// the name - and there was no line anywhere that said that the tcp road had
+// answered at all.
+//
+// So the answer carries the road it came in on, and the road is said out loud
+// with the name that it answered.
+enum DNSRoad: String {
+    case udp
+    case tcp
+    // how the road is named in the log
+    var label: String { self == .udp ? "over udp" : "over tcp" }
+}
+
 // A name that the resolver of this Mac cannot answer is asked again, this time
 // from a resolver that is reached through the proxy.
 //
@@ -197,16 +214,19 @@ enum RemoteDNS {
         // it noticed it is a different moment, and the difference between the
         // two is the time the answer lay there waiting to be seen
         private var arrived: Date?
+        // the road the answer came in on
+        private var cameBy: DNSRoad?
         // the answer wakes the thread that waits for it
         let signal = DispatchSemaphore(value: 0)
 
-        func setFirst(_ data: Data, from endpoint: Socks5RelayEndpoint) {
+        func setFirst(_ data: Data, from endpoint: Socks5RelayEndpoint, road: DNSRoad) {
             lock.lock()
             let first = stored == nil
             if first {
                 stored = data
                 winner = endpoint
                 arrived = Date()
+                cameBy = road
             }
             lock.unlock()
             // the thread that waits for the answer is woken by it
@@ -230,6 +250,16 @@ enum RemoteDNS {
             lock.lock()
             defer { lock.unlock() }
             return winner
+        }
+
+        // The road the answer came in on.
+        //
+        // It is nil when there is no answer at all: a name that no road
+        // answered has no road.
+        var road: DNSRoad? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cameBy
         }
     }
 
@@ -259,7 +289,12 @@ enum RemoteDNS {
 
     // Asks the name again and returns the answer of the resolver that was
     // reached through the proxy. nil when there is no way to ask.
-    static func answer(query: Data, name: String, policy: DNSPolicy) -> Data? {
+    //
+    // The road that answered is told to the caller: the answer of the udp
+    // road and the answer of the tcp road are both an answer, and before
+    // there was no way to tell which of the two it was.
+    static func answer(query: Data, name: String, policy: DNSPolicy,
+                       onTheRoad: ((String) -> Void)? = nil) -> Data? {
         let resolvers = policy.remoteResolverAddresses
         guard !resolvers.isEmpty else {
             // A name that cannot be asked is not the same as a name that was
@@ -345,7 +380,7 @@ enum RemoteDNS {
                     DNSPairBook.note(pair, answered: result.answer != nil)
                     if result.serverIsGone { outcomes[pair.server]?.markGone() }
                     if let answer = result.answer {
-                        box.setFirst(answer, from: pair.server)
+                        box.setFirst(answer, from: pair.server, road: .udp)
                     }
                 }
             }
@@ -416,8 +451,14 @@ enum RemoteDNS {
                                  endpoints: endpoints,
                                  box: box,
                                  deadline: deadline)
+            // The tcp road may have answered in the meantime, and then the
+            // answer is an answer of the tcp road and is said so.
+            RemoteDNS.roadSaid(box: box, onTheRoad: onTheRoad)
             return box.value
         }
+        // The road that answered is said out loud, and the name is counted for
+        // the road that answered it.
+        RemoteDNS.roadSaid(box: box, onTheRoad: onTheRoad)
         // The answer was there, and the thread that waits for it did not know
         // it yet. The difference between the two moments is the time the
         // answer lay there waiting to be seen: the wait of the thread is a
@@ -436,6 +477,18 @@ enum RemoteDNS {
             RemoteDNS.forgive(server)
         }
         return answer
+    }
+
+    // The road that answered, said to the caller and written in the book.
+    //
+    // The book of the tcp road says how many names the udp road answered and
+    // how many the tcp road answered. Before, there was no way to tell how
+    // many of the names that the udp road said nothing about were saved by
+    // the tcp road - and the tcp road was the road that never wrote a line.
+    private static func roadSaid(box: AnswerBox, onTheRoad: ((String) -> Void)?) {
+        guard let road = box.road else { return }
+        DNSTCPBook.shared.noteName(overTCP: road == .tcp)
+        onTheRoad?(road.label)
     }
 
     // The order the servers are asked in, and the ones that are known to be
@@ -594,7 +647,7 @@ enum RemoteDNS {
                                                   destination: resolver.host,
                                                   port: resolver.port,
                                                   timeout: min(RemoteDNS.hedgeWait, leftForThisServer)) else { return }
-                    box.setFirst(answer, from: server)
+                    box.setFirst(answer, from: server, road: .tcp)
                 }
             }
             // the answer is waited for, but the wait ends as soon as there is one:

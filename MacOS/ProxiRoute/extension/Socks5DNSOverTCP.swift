@@ -1,5 +1,131 @@
 import Foundation
 
+// The book of the questions that went over tcp.
+//
+// The tcp road had no count of its own.
+//
+// In the log of the machine of the twenty fourth of November 2026 there were
+// 1748 questions that went over tcp, one line about a server that did not
+// answer the request for a tunnel, and not one line that said the road had
+// answered. Nothing could say whether the road was working, nothing could
+// say which of the two roads had answered a name, and nothing could say why
+// the questions that did not answer did not answer.
+//
+// The book says it now: every pair of a server and a resolver is counted on
+// its own, with the reasons of the misses, and the names are counted by the
+// road that answered them.
+final class DNSTCPBook {
+    static let shared = DNSTCPBook()
+
+    // What one pair of a server and a resolver did.
+    struct Pair {
+        var asked = 0
+        var answered = 0
+        // why the misses did not answer
+        var reasons: [String: Int] = [:]
+        // how long the answers took
+        var times: [Double] = []
+    }
+
+    private let lock = NSLock()
+    // every pair of a server and a resolver
+    private var pairs: [String: Pair] = [:]
+    // the names that the udp road of the relay answered
+    private var namesByUDP = 0
+    // the names that the tcp road answered
+    private var namesByTCP = 0
+    // how many of the last answers are kept
+    private let limit = 200
+
+    private init() {}
+
+    // One question that went over tcp.
+    //
+    // The reason is nil when the answer came; when it is nil the answer did
+    // not come and the reason says why.
+    func note(pair: String, answered: Bool, reason: String?, ms: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        var entry = pairs[pair] ?? Pair()
+        entry.asked += 1
+        if answered {
+            entry.answered += 1
+            entry.times.append(ms)
+            if entry.times.count > limit { entry.times.removeFirst() }
+        } else if let reason {
+            entry.reasons[reason] = (entry.reasons[reason] ?? 0) + 1
+        }
+        pairs[pair] = entry
+    }
+
+    // A name that the other side of the world answered, and the road it came
+    // from.
+    func noteName(overTCP: Bool) {
+        lock.lock()
+        if overTCP { namesByTCP += 1 } else { namesByUDP += 1 }
+        lock.unlock()
+    }
+
+    // The book is emptied. The tests need a book that is empty.
+    func reset() {
+        lock.lock()
+        pairs.removeAll()
+        namesByUDP = 0
+        namesByTCP = 0
+        lock.unlock()
+    }
+
+    // The middle of the times.
+    //
+    // The road over tcp is not a fast road: measured on this machine on the
+    // twenty fourth of November 2026 it answers in two hundred to nine hundred
+    // milliseconds, and the middle of it is what says how much of it the
+    // budget of the extension cuts off.
+    private func middle(of times: [Double]) -> Int {
+        guard !times.isEmpty else { return 0 }
+        let sorted = times.sorted()
+        return Int(sorted[sorted.count / 2].rounded())
+    }
+
+    // What the road did.
+    //
+    // The pairs that missed the most come first: they are the ones that are
+    // worth looking at.
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pairs.isEmpty else { return "no question yet" }
+        var asked = 0
+        var answered = 0
+        for entry in pairs.values {
+            asked += entry.asked
+            answered += entry.answered
+        }
+        var out = "\(asked) question(s), \(answered) answered, \(asked - answered) not answered"
+        out += ", the names of the other side of the world: \(namesByUDP) by the udp road, \(namesByTCP) by the tcp road"
+        let rows = pairs.sorted { lhs, rhs in
+            let left = lhs.value.asked - lhs.value.answered
+            let right = rhs.value.asked - rhs.value.answered
+            if left != right { return left > right }
+            return lhs.key < rhs.key
+        }
+        let pieces = rows.prefix(8).map { key, entry in
+            var piece = "\(key) \(entry.asked) asked, \(entry.answered) answered"
+            if entry.answered > 0 {
+                piece += ", \(middle(of: entry.times)) ms in the middle"
+            }
+            if entry.asked > entry.answered {
+                let why = entry.reasons.sorted { $0.key < $1.key }
+                    .map { "\($0.key) x\($0.value)" }.joined(separator: ", ")
+                piece += ", \(entry.asked - entry.answered) not answered" + (why.isEmpty ? "" : " (\(why))")
+            }
+            return piece
+        }
+        out += "; the pairs: " + pieces.joined(separator: "; ")
+        return out
+    }
+}
+
 // A dns question that is asked through the proxy over tcp.
 //
 // The udp road of a proxy loses packets.
@@ -49,10 +175,17 @@ final class Socks5DNSOverTCP {
     // nil when there was no answer: the resolver does not know the name, the
     // server refused the tunnel, or the answer did not come in time.
     //
+    // Every way of not answering is written down and counted, so that the
+    // road says what it did. Before, the two ways that happen most - the
+    // question could not be written, and the answer did not come in time -
+    // said nothing at all.
+    //
     // The connection is opened for this one question and closed again: a dns
     // question over tcp is a connection of its own, and there is nothing that
     // could be kept for the next question.
     func ask(query: Data, destination: String, port: UInt16, timeout: TimeInterval) -> Data? {
+        let pair = "\(endpoint.label) -> \(destination):\(port)"
+        let started = Date()
         guard let control = Socks5UDPRelay.openTCP(host: endpoint.host,
                                                    port: endpoint.port,
                                                    timeout: timeout) else {
@@ -63,7 +196,7 @@ final class Socks5DNSOverTCP {
                                      atMostEvery: 30, key: "tcpgone:\(endpoint.label)")
             // the server is not there: the caller has to know it
             onTheServerIsNotThere?()
-            return nil
+            return fail(pair, "the connection could not be opened")
         }
         defer { Darwin.close(control.socket) }
         let socket = control.socket
@@ -72,19 +205,21 @@ final class Socks5DNSOverTCP {
         // the greeting: the methods this client is able to do
         let wantsPassword = !endpoint.username.isEmpty
         var greeting: [UInt8] = wantsPassword ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]
-        guard Socks5UDPRelay.writeAll(socket, bytes: &greeting) else { return nil }
+        guard Socks5UDPRelay.writeAll(socket, bytes: &greeting) else {
+            return fail(pair, "the greeting could not be written")
+        }
         guard let methodReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
               methodReply.count == 2, methodReply[0] == 0x05 else {
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the greeting",
                                      atMostEvery: 30, key: "tcpgreet:\(endpoint.label)")
-            return nil
+            return fail(pair, "the greeting was not answered")
         }
         let method = methodReply[1]
         if method == 0xFF {
             // the server does not accept any method this client knows
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) accepts no method this client knows",
                                      atMostEvery: 30, key: "tcpmethod:\(endpoint.label)")
-            return nil
+            return fail(pair, "the server accepts no method this client knows")
         }
         if method == 0x02 {
             // the name and the password (RFC 1929)
@@ -93,12 +228,14 @@ final class Socks5DNSOverTCP {
             auth.append(contentsOf: Array(endpoint.username.utf8.prefix(255)))
             auth.append(UInt8(min(endpoint.password.utf8.count, 255)))
             auth.append(contentsOf: Array(endpoint.password.utf8.prefix(255)))
-            guard Socks5UDPRelay.writeAll(socket, bytes: &auth) else { return nil }
+            guard Socks5UDPRelay.writeAll(socket, bytes: &auth) else {
+                return fail(pair, "the name and the password could not be written")
+            }
             guard let authReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
                   authReply.count == 2, authReply[1] == 0x00 else {
                 ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the name and the password",
                                          atMostEvery: 30, key: "tcppass:\(endpoint.label)")
-                return nil
+                return fail(pair, "the name and the password were refused")
             }
         }
 
@@ -106,14 +243,16 @@ final class Socks5DNSOverTCP {
         guard var request = Socks5DNSOverTCP.connectRequest(destination: destination, port: port) else {
             ProviderDiagnostics.note("Socks5 tcp dns: cannot ask \(destination):\(port)",
                                      atMostEvery: 30, key: "tcpask:\(endpoint.label):\(destination)")
-            return nil
+            return fail(pair, "the question could not be asked")
         }
-        guard Socks5UDPRelay.writeAll(socket, bytes: &request) else { return nil }
+        guard Socks5UDPRelay.writeAll(socket, bytes: &request) else {
+            return fail(pair, "the request for the tunnel could not be written")
+        }
         guard let head = Socks5UDPRelay.readExactly(socket, count: 4, deadline: deadline),
               head.count == 4, head[0] == 0x05 else {
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the request for a tunnel",
                                      atMostEvery: 30, key: "tcpreq:\(endpoint.label)")
-            return nil
+            return fail(pair, "the request for the tunnel was not answered")
         }
         guard head[1] == 0x00 else {
             // the server refused the tunnel
@@ -124,36 +263,53 @@ final class Socks5DNSOverTCP {
             // asked there.
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the tunnel to \(destination):\(port) with \(head[1])",
                                      atMostEvery: 30, key: "tcprefuse:\(endpoint.label):\(destination)")
-            return nil
+            return fail(pair, "the server refused the tunnel")
         }
         // the address that comes with the answer is of no use here, but it has
         // to be read all the same, or the message of the resolver would be
         // read as the answer
         switch head[3] {
         case 0x01:
-            guard Socks5UDPRelay.readExactly(socket, count: 6, deadline: deadline) != nil else { return nil }
+            guard Socks5UDPRelay.readExactly(socket, count: 6, deadline: deadline) != nil else {
+                return fail(pair, "the address of the tunnel could not be read")
+            }
         case 0x03:
             guard let lengthByte = Socks5UDPRelay.readExactly(socket, count: 1, deadline: deadline),
                   lengthByte.count == 1,
-                  Socks5UDPRelay.readExactly(socket, count: Int(lengthByte[0]) + 2, deadline: deadline) != nil else { return nil }
+                  Socks5UDPRelay.readExactly(socket, count: Int(lengthByte[0]) + 2, deadline: deadline) != nil else {
+                return fail(pair, "the address of the tunnel could not be read")
+            }
         case 0x04:
-            guard Socks5UDPRelay.readExactly(socket, count: 18, deadline: deadline) != nil else { return nil }
+            guard Socks5UDPRelay.readExactly(socket, count: 18, deadline: deadline) != nil else {
+                return fail(pair, "the address of the tunnel could not be read")
+            }
         default:
-            return nil
+            return fail(pair, "the address of the tunnel is of a kind that is not known")
         }
 
         // the question, with its two byte length in front
         var message: [UInt8] = [UInt8((query.count >> 8) & 0xFF), UInt8(query.count & 0xFF)]
         message.append(contentsOf: query)
-        guard Socks5UDPRelay.writeAll(socket, bytes: &message) else { return nil }
+        guard Socks5UDPRelay.writeAll(socket, bytes: &message) else {
+            return fail(pair, "the question could not be written")
+        }
 
         // the answer
         guard let lengthBytes = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
-              lengthBytes.count == 2 else { return nil }
+              lengthBytes.count == 2 else {
+            // The answer did not come in time.
+            //
+            // This is the way the tcp road misses most often, and it said
+            // nothing at all: the question went out, the resolver did not
+            // answer, and the log had no line about it.
+            return fail(pair, "the answer did not come in time")
+        }
         let length = (Int(lengthBytes[0]) << 8) | Int(lengthBytes[1])
         guard length > 0,
               let answer = Socks5UDPRelay.readExactly(socket, count: length, deadline: deadline),
-              answer.count == length else { return nil }
+              answer.count == length else {
+            return fail(pair, "the answer was cut in half")
+        }
         // the answer has to be about the question that was asked: the id of a
         // dns message is what says so, and an answer with another id belongs
         // to another question
@@ -161,9 +317,20 @@ final class Socks5DNSOverTCP {
               answer[0] == query[0], answer[1] == query[1] else {
             ProviderDiagnostics.note("Socks5 tcp dns: the answer of \(destination):\(port) is about another question",
                                      atMostEvery: 30, key: "tcpwrong:\(endpoint.label):\(destination)")
-            return nil
+            return fail(pair, "the answer was about another question")
         }
+        DNSTCPBook.shared.note(pair: pair, answered: true, reason: nil,
+                               ms: Date().timeIntervalSince(started) * 1000)
         return answer
+    }
+
+    // The road did not answer, and the reason is written down.
+    //
+    // The reason is counted for the pair of the server and the resolver, so
+    // that the road says which of its pairs is the one that is quiet.
+    private func fail(_ pair: String, _ reason: String) -> Data? {
+        DNSTCPBook.shared.note(pair: pair, answered: false, reason: reason, ms: 0)
+        return nil
     }
 
     // The request that opens a tunnel to a place.
