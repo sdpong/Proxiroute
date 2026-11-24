@@ -89,7 +89,7 @@ runtimemode_tests.swift 9 755d54349c227f6e
 signature_tests.swift 22 a6ba5101d6d4064e
 sockettimeout_tests.swift 46 79dacb0224e01c4a
 socks4_tests.swift 28 591b66adf2eae538
-socks5dns_tests.swift 58 5b09f821726c3da2
+socks5dns_tests.swift 80 46f84731d0a927a0
 socks5relay_tests.swift 58 6b880cb6fb95e7e1
 toolrunner_tests.swift 14 11aa9de236723ddd
 trafficmerge_tests.swift 44 5dae56b5630355af

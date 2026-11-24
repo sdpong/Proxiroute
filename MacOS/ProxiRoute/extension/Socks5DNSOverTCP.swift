@@ -34,6 +34,13 @@ final class DNSTCPBook {
     private var namesByUDP = 0
     // the names that the tcp road answered
     private var namesByTCP = 0
+    // how many times the road was started as the fallback of the udp road
+    //
+    // This is not the number of the questions of the road: one fallback asks
+    // every resolver of every server, so the number of the questions is
+    // several times this one. This is the number of the names that the udp
+    // road gave up on.
+    private var fallbacks = 0
     // how many of the last answers are kept
     private let limit = 200
 
@@ -66,12 +73,22 @@ final class DNSTCPBook {
         lock.unlock()
     }
 
+    // The road is started as the fallback of the udp road.
+    //
+    // The count says how many names the udp road gave up on.
+    func noteFallback() {
+        lock.lock()
+        fallbacks += 1
+        lock.unlock()
+    }
+
     // The book is emptied. The tests need a book that is empty.
     func reset() {
         lock.lock()
         pairs.removeAll()
         namesByUDP = 0
         namesByTCP = 0
+        fallbacks = 0
         lock.unlock()
     }
 
@@ -91,17 +108,22 @@ final class DNSTCPBook {
     //
     // The pairs that missed the most come first: they are the ones that are
     // worth looking at.
+    //
+    // The count of the times the road was started comes first, so that it is
+    // there even when the road was never asked anything: "the road was not
+    // needed" is a thing that has to be said out loud too.
     func summary() -> String {
         lock.lock()
         defer { lock.unlock() }
-        guard !pairs.isEmpty else { return "no question yet" }
+        var out = "the road was started \(fallbacks) time(s) as the fallback of the udp road"
+        guard !pairs.isEmpty else { return out + ", no question yet" }
         var asked = 0
         var answered = 0
         for entry in pairs.values {
             asked += entry.asked
             answered += entry.answered
         }
-        var out = "\(asked) question(s), \(answered) answered, \(asked - answered) not answered"
+        out += ", \(asked) question(s), \(answered) answered, \(asked - answered) not answered"
         out += ", the names of the other side of the world: \(namesByUDP) by the udp road, \(namesByTCP) by the tcp road"
         let rows = pairs.sorted { lhs, rhs in
             let left = lhs.value.asked - lhs.value.answered
