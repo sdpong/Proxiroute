@@ -229,6 +229,11 @@ run_test dnsprobe_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.s
 run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$SHARED/DNSRoadBook.swift"
 run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsproviderbook_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
+# The way out of the hold of the provider book: the entry is written on again
+# from time to time, and the system is asked whether the provider answers.
+# The log of the app is in the list of the sources: the revival says in it
+# what the system answered when it would not read or write the entry.
+run_test dnsproviderrevival_tests.swift "$APP/DNSProviderRevival.swift" "$APP/AppLog.swift"
 # The resolvers of the card of the machine: the ipv6 resolver is taken away
 # while the entry of the dns proxy is on, because the questions that go to it
 # would go out in plain text.

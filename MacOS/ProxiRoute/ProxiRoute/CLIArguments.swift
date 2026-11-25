@@ -11,6 +11,7 @@ struct CLIOptions: Equatable {
     var followLog = false
     var takeTheDNSEntryAway = false
     var turnTheDNSEntryOff = false
+    var bringTheDNSProxyBack = false
     var profile: String?    // a saved profile name, or "-" for standard input
     var verbose = 0         // 0 silent, 1 log messages, 2 connections, 3 both
 }
@@ -21,7 +22,7 @@ enum CLIParseResult: Equatable {
 }
 
 enum CLIArguments {
-    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--help", "-h", "-?"]
+    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--help", "-h", "-?"]
 
     // true when the process was started for the command line. a normal launch from
     // Finder or the Dock passes none of these, so it stays the GUI
@@ -51,6 +52,7 @@ enum CLIArguments {
             case "--log": o.followLog = true
             case "--take-the-dns-entry-away": o.takeTheDNSEntryAway = true
             case "--turn-the-dns-entry-off": o.turnTheDNSEntryOff = true
+            case "--bring-the-dns-proxy-back": o.bringTheDNSProxyBack = true
             case "--profile", "--verbose":
                 let value: String
                 if let inline = inline {
@@ -75,7 +77,7 @@ enum CLIArguments {
         }
         // running needs a profile, the other options stand on their own
         if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog
-             || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff) && o.profile == nil {
+             || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff || o.bringTheDNSProxyBack) && o.profile == nil {
             return .failure("--profile is required. Use --help.")
         }
         return .run(o)
@@ -109,6 +111,15 @@ enum CLIArguments {
                          entry on again when it comes up. It is what the launch agent
                          does when the app is not there, because the entry of the dns
                          proxy must not be left on with nobody watching it.
+      --bring-the-dns-proxy-back
+                         Give the provider of the dns proxy another chance: the entry is
+                         written on again and the system is asked whether the provider
+                         answers. It is the way out of a machine whose provider is not
+                         called any more - the entry says on, the system does not call
+                         the provider, and the names of the machine go nowhere. The app
+                         does this by itself every few minutes; the command does it now.
+                         The tunnel is not touched, so the app may be running at the same
+                         time.
       --verbose <0-3>    Logging: 0 silent (default), 1 log messages, 2 connections, 3 both
       --update           Check for updates
       --version          Show the version

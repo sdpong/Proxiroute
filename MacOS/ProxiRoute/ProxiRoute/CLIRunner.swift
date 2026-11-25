@@ -145,6 +145,22 @@ enum CLI {
             exit(1)
         }
 
+        // The provider of the dns proxy is not called by the system any more,
+        // and the entry of the dns proxy is off because of it: the entry says
+        // on, the system does not call the provider, and the names of the
+        // machine go nowhere.
+        //
+        // This is the way out of it by hand. The app does the same thing by
+        // itself every few minutes, and this command does it now, and says
+        // what it tried and what came of it.
+        if options.bringTheDNSProxyBack {
+            bringTheDNSProxyBack()
+            // The run loop has to keep going: the system answers in its own
+            // time, and the work is done in the answer.
+            RunLoop.main.run(until: Date().addingTimeInterval(150))
+            exit(0)
+        }
+
         // the log view only reads: it does not control the extension, so it does
         // not have to wait for the app to be closed
         if options.followLog {
@@ -247,6 +263,51 @@ enum CLI {
             }
             exit(0)
         }
+    }
+
+    // Gives the provider of the dns proxy another chance, and says what
+    // happened.
+    //
+    // The steps are tried one after the other: the entry is written on, the
+    // entry is written off and on again, and the entry is taken out of the
+    // system and written into it again. The first one that brings the
+    // provider back is the end of it.
+    private static func bringTheDNSProxyBack() {
+        DNSProviderRevival.bringItBack(
+            extensionIdentifier: extensionIdentifier,
+            buildTheProtocol: { nil },
+            waitForTheProvider: { DNSProxyProbe.waitForTheProvider(timeout: DNSProviderRevival.waitForTheProvider) },
+            writeOff: {
+                // The provider is not there: the entry goes off again, and
+                // the machine asks the resolver of the network.
+                let manager = NEDNSProxyManager.shared()
+                manager.loadFromPreferences { _ in
+                    manager.isEnabled = false
+                    manager.saveToPreferences { _ in }
+                }
+            },
+            done: { results, refused in
+                if refused {
+                    say("The system would not read or write the entry of the DNS proxy: nothing was tried.")
+                }
+                for step in [DNSProviderRevival.Step.writeTheEntryOn,
+                             .turnItOffAndOn,
+                             .takeItOutAndPutItBack] {
+                    guard let result = results[step] else { continue }
+                    switch result {
+                    case .theProviderIsBack:
+                        say("The step \"\(step)\" brought the provider of the dns proxy back.")
+                    case .theProviderIsNotBack:
+                        say("The step \"\(step)\" did not bring the provider of the dns proxy back.")
+                    case .theSystemRefused:
+                        say("The step \"\(step)\" was refused by the system: the entry was not written.")
+                    }
+                }
+                if results.isEmpty {
+                    say("The entry of the dns proxy could not be read from the system.")
+                }
+                exit(0)
+            })
     }
 
     private static func listProfiles() {

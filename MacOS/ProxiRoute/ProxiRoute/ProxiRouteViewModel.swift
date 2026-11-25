@@ -2530,6 +2530,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             case .leaveItOff:
                 // The entry is off because the hold wants it off. Nothing is
                 // written, and nothing is said about it.
+                //
+                // The hold of the provider book is the one that has no way
+                // out: it ends when the provider answers, and the provider
+                // is only called when the entry is on. So the app gives the
+                // provider another chance from time to time, and the chance
+                // is the entry being written on again.
+                self.giveTheProviderAnotherChanceIfItIsDue()
                 break
             case .writeItOn:
                 DispatchQueue.main.async {
@@ -2629,6 +2636,104 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                                                                      machineHasAName: !dark))
             }
         }
+    }
+
+    // When the provider of the dns proxy was given another chance the last
+    // time.
+    private var lastProviderChanceAt: Date?
+
+    // How many chances in a row did not bring the provider back.
+    //
+    // The wait between two chances grows with it, so that a machine whose
+    // provider is not coming back does not pay the price every five minutes
+    // for ever.
+    private var providerChancesThatFailed = 0
+
+    // How many chances the app has given the provider in all.
+    //
+    // It says which step the next chance tries: the steps are tried one
+    // after the other, and then the first one is tried again.
+    private var providerChances = 0
+
+    // Is it time to give the provider of the dns proxy another chance?
+    //
+    // The hold of the provider book is the one that has no way out: it ends
+    // when the provider answers, and the provider is only called when the
+    // entry is on - and the entry is on only when the hold is not there.
+    //
+    // So the app gives the provider another chance: the entry is written on
+    // again, the system is asked whether the provider answers, and when it
+    // does the hold is let go and the names go to the provider again. When
+    // it does not, the entry goes off again and the machine asks the
+    // resolver of the network.
+    private func giveTheProviderAnotherChanceIfItIsDue() {
+        guard isDNSEnabled else { return }
+        // The chance is only for the hold of the provider book: the hold of
+        // the fallback is about the names of the machine, and that one has
+        // its own way out (the try of the way out).
+        guard providerBook.isHolding() else { return }
+        let interval = DNSProviderRevival.interval(afterFailures: providerChancesThatFailed)
+        guard DNSProviderRevival.isDue(lastAttempt: lastProviderChanceAt,
+                                       now: Date(),
+                                       interval: interval) else { return }
+        giveTheProviderAnotherChance()
+    }
+
+    // Gives the provider of the dns proxy another chance.
+    //
+    // One step per chance: a chance that tried all three of them would keep
+    // the machine without its names three times as long.
+    private func giveTheProviderAnotherChance() {
+        lastProviderChanceAt = Date()
+        let step = DNSProviderRevival.step(forChance: providerChances)
+        AppLog.write("the provider of the dns proxy is not there: the entry is written on again (\(step))")
+        addLog("WARN", L10n.t("The provider of the DNS proxy is not there. The entry is written on again, so the system can call it."))
+        DNSProviderRevival.bringItBack(
+            extensionIdentifier: extensionIdentifier,
+            buildTheProtocol: { [weak self] in self?.dnsProxyProtocol() },
+            steps: [step],
+            waitForTheProvider: { DNSProxyProbe.waitForTheProvider(timeout: DNSProviderRevival.waitForTheProvider) },
+            done: { [weak self] results, refused in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if refused {
+                        // The system would not read or write the entry:
+                        // nothing was tried, the entry was not touched, and
+                        // this is not a failed chance. The wait does not grow
+                        // and the step does not change - the chance comes
+                        // again at the next look of the entry.
+                        AppLog.write("the system would not let the entry of the dns proxy be written on again: the chance comes again at the next look", level: "WARN")
+                        self.addLog("WARN", L10n.t("The system would not let the entry of the DNS proxy be written on again. The chance comes again."))
+                        self.lastProviderChanceAt = nil
+                        return
+                    }
+                    self.providerChances += 1
+                    if results[step] == .theProviderIsBack {
+                        // The provider is there. But the provider being there
+                        // is not enough: the machine has to be able to get an
+                        // answer for a name as well, or the entry goes off
+                        // again and the machine asks the resolver of the
+                        // network. This is the rule of the book, and the chance
+                        // does not make an exception of it.
+                        self.providerChancesThatFailed = 0
+                        AppLog.write("the provider of the dns proxy is back: the machine is asked whether it can get a name")
+                        self.addLog("INFO", L10n.t("The provider of the DNS proxy is back. The entry is on, and the machine is asked whether it can get a name."))
+                        self.askTheMachine { dark in
+                            self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
+                                                                                 machineHasAName: !dark))
+                        }
+                    } else {
+                        // The provider is still not there: the entry goes off
+                        // again, and the machine asks the resolver of the
+                        // network. The next chance comes later, and it tries
+                        // the next step.
+                        self.providerChancesThatFailed += 1
+                        AppLog.write("the provider of the dns proxy did not come back: the entry goes off again", level: "WARN")
+                        self.addLog("WARN", L10n.t("The provider of the DNS proxy did not come back. The entry stays off until it does."))
+                        self.applyDNSProxy()
+                    }
+                }
+            })
     }
 
     // The provider of the dns proxy is answering.
