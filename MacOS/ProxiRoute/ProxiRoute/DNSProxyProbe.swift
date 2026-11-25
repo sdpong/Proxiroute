@@ -25,7 +25,23 @@ import Darwin
 // the mark of who answered.
 enum DNSProxyProbe {
     // The name that is not a name. A resolver never asks anybody about it.
-    static let probeName = "alive?probe.proxiroute"
+    //
+    // It is a new name every time.
+    //
+    // The resolver of the machine keeps the answers it has, and a name that is
+    // asked again is answered from that memory: the road is not asked at all,
+    // and the answer says nothing about the road. The name that was asked
+    // before this round was one name for days - "alive?probe.proxiroute" -
+    // and there was no way to tell an answer that came now from an answer
+    // that was remembered. It is a new name every time now.
+    //
+    // The "?" is what makes it a thing that is not a name. This dns proxy
+    // refuses a thing that is not a name at once, and the answer it makes
+    // carries no record at all - that refusal is the mark of the provider of
+    // this app.
+    static func probeName(now: Date = Date(), serial: Int = nextSerial()) -> String {
+        return "alive?\(Int(now.timeIntervalSince1970))-\(serial).probe.proxiroute"
+    }
 
     // How many steps the wait between two questions of the try has.
     //
@@ -36,8 +52,32 @@ enum DNSProxyProbe {
     static let waitSteps = 15
 
     // Is the dns proxy answering the dns of this machine?
-    static func isAnswering(timeout: TimeInterval = 2) -> Bool {
-        guard let answer = ask(timeout: timeout) else { return false }
+    //
+    // The question is a name that is not a name, and it is a new one every
+    // time. The answer that counts is the one that says "no such name" and
+    // has nothing in it - that is the refusal this dns proxy makes of a
+    // thing that is not a name.
+    //
+    // It was measured on this machine on the twenty fifth of November 2026
+    // that the router of the network does not answer the very same question
+    // in the very same way: it answers a name that is not a name with "no
+    // such name" and the record of the zone in it, in nine to seventeen
+    // milliseconds, and the provider answers it with nothing in it, in no
+    // time at all.
+    //
+    // The two were once thought to be the same because the provider takes
+    // every packet that goes to port 53 while it is in use - the ones that
+    // were aimed at the router of the network and at the resolvers of the
+    // other side of the world as well. A question that was aimed at another
+    // address was answered by the provider all the same, and the two answers
+    // were one answer.
+    //
+    // And for a name under .test the router answers clean as well, so the
+    // question has to be a thing that is not a name: the "?" is what makes
+    // it one.
+    static func isAnswering(timeout: TimeInterval = 2,
+                             ask: (TimeInterval, String) -> [UInt8]? = { DNSProxyProbe.ask(timeout: $0, name: $1) }) -> Bool {
+        guard let answer = ask(timeout, probeName()) else { return false }
         return isOurAnswer(answer)
     }
 
@@ -271,7 +311,7 @@ enum DNSProxyProbe {
 
     // Sends the question to the resolver of this machine and waits for the
     // answer.
-    private static func ask(timeout: TimeInterval, name: String = probeName) -> [UInt8]? {
+    static func ask(timeout: TimeInterval, name: String = probeName()) -> [UInt8]? {
         let query = makeQuery(name: name)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }

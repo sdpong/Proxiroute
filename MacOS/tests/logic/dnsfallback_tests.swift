@@ -144,7 +144,7 @@ t("an empty answer is dark", DNSProxyProbe.answerIsDark([]))
 // that memory - the road is not asked at all, and the answer says nothing
 // about the road.
 t("the name of the road is not the name of the probe",
-  DNSProxyProbe.roadName() != DNSProxyProbe.probeName)
+  DNSProxyProbe.roadName() != DNSProxyProbe.probeName())
 t("the name of the road is a new one every time",
   DNSProxyProbe.roadName() != DNSProxyProbe.roadName())
 t("the name of the road is under the .test domain",

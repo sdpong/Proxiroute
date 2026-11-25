@@ -14,6 +14,21 @@
 // the machine get a name? When the answer is no, the entry goes off and the
 // machine is asked through the resolver of the network again.
 //
+// The question that was asked here before this round was a name under .test,
+// and it measured the queue of the provider and the mood of the resolvers and
+// not the machine: it cost four hundred and twenty milliseconds in the middle
+// and six thousand three hundred and fifty three at the most on this machine
+// on the twenty fifth of November 2026, and four questions of thirty were not
+// answered at all. The name of the probe was one name for days as well, so
+// that an answer that came now could not be told from an answer that was
+// remembered.
+//
+// The question now is a name that is not a name, and it is a new one every
+// time, and the answer that counts is the one that says "no such name" with
+// nothing in it. The provider of this app refuses such a thing at once, and
+// the refusal does not go through the queue of the provider nor out to the
+// resolvers of the other side of the world.
+//
 // Compiled as main.swift by run.sh.
 
 import Foundation
@@ -39,27 +54,16 @@ let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRout
 
 let start = Date(timeIntervalSince1970: 1_700_000_000)
 
-// The machine has its name and the provider is there: nothing is to be done.
-t("the machine has its name: the entry is left on",
-  DNSFirstAnswerWatch.decide(providerIsThere: true, theMachineAnswered: true) == .none)
+// The provider answered the machine: nothing is to be done, and the entry is
+// left on.
+t("the provider answered the machine: the entry is left on",
+  DNSFirstAnswerWatch.decide(theProviderAnswered: true) == .none)
 
-// The provider is there and the machine has no name: this is the case the
-// watch is for. The entry goes off, and the machine is asked through the
-// resolver of the network until the way out works.
-t("the provider is there and the machine has no name: the entry goes off",
-  DNSFirstAnswerWatch.decide(providerIsThere: true, theMachineAnswered: false) == .hold)
-
-// The provider is not there: the machine has no name either, and the entry
-// goes off.
-t("the provider is not there: the entry goes off",
-  DNSFirstAnswerWatch.decide(providerIsThere: false, theMachineAnswered: false) == .hold)
-
-// The machine answered although the provider is not there: the names came
-// from somewhere else, and the entry goes off all the same - the machine
-// keeps its names through the resolver of the network, and the provider that
-// is not there is not a way out.
-t("the provider is not there and the machine answered: the entry goes off",
-  DNSFirstAnswerWatch.decide(providerIsThere: false, theMachineAnswered: true) == .hold)
+// The provider did not come back: the machine has no way to the names at all,
+// and the entry goes off, so that the machine is asked through the resolver
+// of the network until the way out works.
+t("the provider did not come back: the entry goes off",
+  DNSFirstAnswerWatch.decide(theProviderAnswered: false) == .hold)
 
 // How long the provider is given to come back.
 //
@@ -69,17 +73,79 @@ t("the provider is not there and the machine answered: the entry goes off",
 t("the provider is given thirty seconds to come back",
   DNSFirstAnswerWatch.providerWait == 30)
 
-// How long the machine is given to answer, once the provider is there.
+// How long one question of the watch is given.
 //
-// Four seconds, and not two: the road of the other side of the world was
-// measured at three thousand milliseconds in the middle on this machine on the
-// twenty fifth of November 2026, and a question that is given two seconds
-// would call a road that is working a dark one.
-t("the machine is given four seconds to answer", DNSFirstAnswerWatch.answerWait == 4)
-t("the wait of the machine is longer than the road of the other side of the world",
-  DNSFirstAnswerWatch.answerWait > 3)
-t("the wait of the machine is not longer than the wait of the provider",
+// The question is a name that is not a name, and the provider of this app
+// refuses it at once: it was measured at no time at all on this machine on
+// the twenty fifth of November 2026. The four seconds are not a wait - they
+// are the ceiling of a question that nobody answers.
+t("one question of the watch is given four seconds",
+  DNSFirstAnswerWatch.answerWait == 4)
+t("one question of the watch is given less than the wait of the provider",
   DNSFirstAnswerWatch.answerWait <= DNSFirstAnswerWatch.providerWait)
+
+// MARK: - the name that is asked
+
+// The name of the probe is a new one every time.
+//
+// The resolver of the machine keeps the answers it has, and a name that is
+// asked again is answered from that memory: the road is not asked at all,
+// and the answer says nothing about the road. The name that was asked before
+// this round was the same for days - "alive?probe.proxiroute" - and there
+// was no way to tell an answer that came now from an answer that was
+// remembered.
+t("the name of the probe is a new one every time",
+  DNSProxyProbe.probeName() != DNSProxyProbe.probeName())
+t("the name of the probe is not the fixed name of the round before",
+  DNSProxyProbe.probeName() != "alive?probe.proxiroute")
+t("the name of the probe is a thing that is not a name",
+  DNSProxyProbe.probeName().contains("?"))
+
+// The answer that counts is the one that says "no such name" with nothing
+// in it.
+func cleanAnswer() -> [UInt8] {
+    var out: [UInt8] = []
+    out += [0x12, 0x34]   // the id
+    out += [0x81, 0x83]   // a response, and "no such name"
+    out += [0x00, 0x01]   // one question
+    out += [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]  // nothing in it
+    return out
+}
+func dirtyAnswer() -> [UInt8] {
+    var out = cleanAnswer()
+    out[8] = 0x01         // a record in the authority part
+    return out
+}
+
+// The provider answers: the answer of the provider is the one that says "no
+// such name" and has nothing in it.
+t("the provider answered: the probe says yes",
+  DNSProxyProbe.isAnswering(timeout: 1, ask: { _, _ in cleanAnswer() }))
+// The resolver of the network answers the same question with the very same
+// bytes, so this answer does not say that it was the provider - but the
+// entry of the dns proxy is on while it is asked, and then there is nobody
+// else to ask.
+t("an answer with a record in it is not the answer of the provider",
+  DNSProxyProbe.isAnswering(timeout: 1, ask: { _, _ in dirtyAnswer() }) == false)
+t("a failure is not the answer of the provider",
+  DNSProxyProbe.isAnswering(timeout: 1, ask: { _, _ in
+      [0x81, 0x82, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+  }) == false)
+t("nobody answered: the probe says no",
+  DNSProxyProbe.isAnswering(timeout: 1, ask: { _, _ in nil }) == false)
+
+// The question that is asked is a new one every time.
+var askedNames: [String] = []
+_ = DNSProxyProbe.isAnswering(timeout: 1, ask: { _, name in
+    askedNames.append(name)
+    return cleanAnswer()
+})
+_ = DNSProxyProbe.isAnswering(timeout: 1, ask: { _, name in
+    askedNames.append(name)
+    return cleanAnswer()
+})
+t("the probe asks a new name every time", askedNames.count == 2)
+t("the two names of the probe are not the same", askedNames.first != askedNames.last)
 
 // MARK: - the book of the darkness, and the write
 
@@ -164,23 +230,27 @@ t("the watch is started only when the entry is turned on",
   viewModelSource.contains("if enable {")
   && viewModelSource.contains("self.watchTheFirstAnswer()"))
 
-// The watch waits for the provider before it asks the machine.
+// The watch waits for the provider, and the question it asks is the question
+// of the provider.
 let watchBody = body(viewModelSource, from: "private func watchTheFirstAnswer()", to: "\n    }")
 t("the body of the watch is there", !watchBody.isEmpty)
 t("the watch waits for the provider",
   watchBody.contains("DNSProxyProbe.waitForTheProvider("))
 t("the wait of the provider is the one of the watch",
   watchBody.contains("timeout: DNSFirstAnswerWatch.providerWait"))
-t("the machine is asked with the wait of the watch",
-  watchBody.contains("DNSProxyProbe.isDark(timeout: DNSFirstAnswerWatch.answerWait)"))
-t("the machine is not asked when the provider is not there",
-  watchBody.contains("providerIsThere") && watchBody.contains(": false"))
+t("the question of the watch is given the wait of the watch",
+  watchBody.contains("DNSProxyProbe.isAnswering(timeout: DNSFirstAnswerWatch.answerWait)"))
+// The question that was asked here before this round was a name under .test:
+// it measured the queue of the provider and the mood of the resolvers, and
+// not the machine. It is gone.
+t("the watch does not ask the machine a name under .test",
+  !watchBody.contains("isDark("))
+t("the watch asks the question of the provider once",
+  watchBody.components(separatedBy: "DNSProxyProbe.isAnswering(").count == 2)
 t("the watch turns the entry off through the book",
   watchBody.contains("noteTheWriteLeftTheMachineInTheDark(now: Date())"))
 t("the watch turns the entry off",
   watchBody.contains("case .hold:"))
-t("the machine is asked only once by the watch",
-  watchBody.components(separatedBy: "DNSProxyProbe.isDark(").count == 2)
 
 // One watch at a time.
 t("there is one watch at a time",
@@ -198,6 +268,17 @@ t("the wait of the provider is a second at a time",
   probeSource.contains("Thread.sleep(forTimeInterval: 1)"))
 t("the wait of the provider is not a variable",
   !probeSource.contains("Thread.sleep(forTimeInterval: gap)"))
+
+// The probe asks a new name every time, and the answer that counts is the
+// clean one.
+t("the name of the probe is made by a function",
+  probeSource.contains("static func probeName("))
+t("the name of the probe is not a constant any more",
+  !probeSource.contains("static let probeName"))
+t("the question of the probe is asked with a new name",
+  probeSource.contains("ask(timeout, probeName())"))
+t("the answer that counts is the clean one",
+  probeSource.contains("return isOurAnswer(answer)"))
 
 if fails == 0 {
     print("dns first answer tests: ALL PASS")

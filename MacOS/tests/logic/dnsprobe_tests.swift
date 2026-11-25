@@ -67,7 +67,21 @@ t("nothing is not the answer of the proxy", !DNSProxyProbe.isOurAnswer([]))
 
 // The name that is asked about is not a name, so that no resolver goes and
 // asks anybody about it.
-t("the name of the probe is not a name", DNSProxyProbe.probeName.contains("?"))
+t("the name of the probe is not a name", DNSProxyProbe.probeName().contains("?"))
+
+// The name of the probe is a new one every time.
+//
+// The resolver of the machine keeps the answers it has, and a name that is
+// asked again is answered from that memory: the road is not asked at all,
+// and the answer says nothing about the road. It was measured on this
+// machine on the twenty fifth of November 2026 that the name that was asked
+// before this round was the same for days - "alive?probe.proxiroute".
+t("the name of the probe is a new one every time",
+  DNSProxyProbe.probeName() != DNSProxyProbe.probeName())
+t("the name of the probe is not the fixed name of the round before",
+  DNSProxyProbe.probeName() != "alive?probe.proxiroute")
+t("the name of the probe is under the name of this app",
+  DNSProxyProbe.probeName().hasSuffix(".probe.proxiroute"))
 
 // The app has to ask.
 let appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PROXIRoute_APP"] ?? "")

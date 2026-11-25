@@ -47,33 +47,50 @@ enum DNSFirstAnswerWatch {
     // coming, and the machine is sent to the resolver of the network.
     static let providerWait: TimeInterval = 30
 
-    // How long the machine is given to answer, once the provider is there.
+    // How long one question of the watch is given.
     //
-    // Four seconds, and not two: the road of the resolvers that speak tls
-    // answers in a tenth of a second, but the road of the other side of the
-    // world was measured at three thousand milliseconds in the middle on this
-    // machine on the twenty fifth of November 2026 (3000 ms in the middle,
-    // 3035 ms at the most). A question that is given two seconds would call a
-    // road that is working a dark one, and the machine would be sent to the
-    // resolver of the network for nothing.
+    // The question is a name that is not a name, and the provider of this app
+    // refuses such a thing at once: it was measured at no time at all on this
+    // machine on the twenty fifth of November 2026. The four seconds are not
+    // a wait - they are the ceiling of a question that nobody answers.
     static let answerWait: TimeInterval = 4
 
     // What is to be done.
     //
-    // providerIsThere: is the provider of this app running? The question that
-    // is not a name is asked of the machine, and this dns proxy refuses a
-    // thing that is not a name at once - that refusal is the mark of the
-    // provider of this app.
+    // theProviderAnswered: did the provider of this app answer the machine?
     //
-    // theMachineAnswered: did the machine get an answer for a name? "No such
-    // name" is an answer, and the failure means that the machine has no name
-    // for anything.
+    // The question is a name that is not a name, and it is a new one every
+    // time, and the answer that counts is the answer that says "no such
+    // name" and has nothing in it. That is the refusal this dns proxy makes
+    // of a thing that is not a name, and it is made at once: it does not go
+    // through the queue of the provider and it does not go out to the
+    // resolvers of the other side of the world.
     //
-    // The provider that is not there is a machine with no name as well, so
-    // both of them end in the same place: the entry goes off, and the machine
-    // is asked through the resolver of the network.
-    static func decide(providerIsThere: Bool, theMachineAnswered: Bool) -> Decision {
-        if providerIsThere && theMachineAnswered { return .none }
+    // The question that was asked here before this round was a name under
+    // .test, and that question went out to the resolvers of the other side of
+    // the world. It cost four hundred and twenty milliseconds in the middle
+    // and six thousand three hundred and fifty three at the most on this
+    // machine on the twenty fifth of November 2026, and four questions of
+    // thirty were not answered at all. The queue of the provider was the
+    // reason, and it said so itself: a hundred thousand questions
+    // had gone out, they had waited nine hundred and sixty seven
+    // milliseconds in the middle and three thousand seven hundred and eighty
+    // three at the most, and twenty three thousand six hundred and fifty one
+    // of them had been too late already.
+    //
+    // So that question was not about the machine. It was about the queue of
+    // the provider and the mood of the resolvers - and the entry of the dns
+    // proxy was turned off because of it while the provider was answering
+    // the names of the machine.
+    //
+    // The provider that is not there is the one case in which the entry has
+    // to go off: the machine has no way to the names at all then, and the
+    // resolver of the network is the only way out it has. The road of the
+    // resolvers of the other side of the world is another matter, and the
+    // watch of the machine (the timer of the book) is the one that looks at
+    // it.
+    static func decide(theProviderAnswered: Bool) -> Decision {
+        if theProviderAnswered { return .none }
         return .hold
     }
 }

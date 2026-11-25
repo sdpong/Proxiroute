@@ -19,12 +19,12 @@ cli_tests.swift 115 64aff2de9f432ec0
 diagnostics_tests.swift 7 d5e786b25e42c07c
 dnscache_tests.swift 26 7e9566c5e88992bf
 dnsfallback_tests.swift 136 2768183c21f07c73
-dnsfirstanswer_tests.swift 42 fc2ef39aa4ad4cd9
+dnsfirstanswer_tests.swift 52 c75592385b6fbfc2
 dnsmap_tests.swift 39 323cda12901a091c
 dnspairbook_tests.swift 33 a7effcba8d50c209
 dnsparser_tests.swift 87 e724d5ac16e67e67
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
-dnsprobe_tests.swift 15 4f0f16262309ecc1
+dnsprobe_tests.swift 18 f1e07e337fff2577
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
 dnsremoteanswer_tests.swift 40 58c972bc404faf3e

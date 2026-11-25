@@ -2684,10 +2684,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The first answer after the entry of the dns proxy was written.
     //
     // The entry is on, and the names of the machine go to the provider of
-    // this app from that moment on. If the provider cannot give the machine a
-    // name, the machine has no name for anything - and the entry is turned
-    // off, so that the machine is asked through the resolver of the network
-    // again.
+    // this app from that moment on. If the provider does not answer the
+    // machine at all, the machine has no name for anything - and the entry is
+    // turned off, so that the machine is asked through the resolver of the
+    // network again.
     //
     // It was measured on this machine on the twenty fifth of November 2026:
     // the app wrote the entry at 14:43:32 and the tunnel was up at 14:44:11,
@@ -2700,33 +2700,33 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The provider is waited for first: it starts because the entry was
     // written, and a question that is asked before the provider is back says
     // that the machine is in the dark when the system is the one that is late.
+    //
+    // The question is a name that is not a name, and it is a new one every
+    // time. It was measured on this machine on the twenty fifth of November
+    // 2026 that the answer of the provider comes back in no time at all,
+    // while the question that was asked here before this round - a name under
+    // .test, which goes out to the resolvers of the other side of the world -
+    // cost four hundred and twenty milliseconds in the middle and six
+    // thousand three hundred and fifty three at the most, and was not
+    // answered at all four times out of thirty. The queue of the provider was
+    // the reason, and it said so itself: twenty three thousand six hundred
+    // and fifty one questions were too late already.
     private func watchTheFirstAnswer() {
         guard !theFirstAnswerIsBeingWatched else { return }
         theFirstAnswerIsBeingWatched = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let providerIsThere = DNSProxyProbe.waitForTheProvider(
-                timeout: DNSFirstAnswerWatch.providerWait)
-            // The machine is asked only when the provider is there: the
-            // question is about the provider, and a question that is asked
-            // before the provider is back says nothing about it.
-            let theMachineAnswered = providerIsThere
-                ? !DNSProxyProbe.isDark(timeout: DNSFirstAnswerWatch.answerWait)
-                : false
+            let theProviderAnswered = DNSProxyProbe.waitForTheProvider(
+                timeout: DNSFirstAnswerWatch.providerWait,
+                isAnswering: { DNSProxyProbe.isAnswering(timeout: DNSFirstAnswerWatch.answerWait) })
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theFirstAnswerIsBeingWatched = false
-                let decision = DNSFirstAnswerWatch.decide(
-                    providerIsThere: providerIsThere,
-                    theMachineAnswered: theMachineAnswered)
+                let decision = DNSFirstAnswerWatch.decide(theProviderAnswered: theProviderAnswered)
                 switch decision {
                 case .none:
-                    AppLog.write("the machine has its name: the dns proxy is left on")
+                    AppLog.write("the dns proxy is answering the machine: the entry is left on")
                 case .hold:
-                    if providerIsThere {
-                        AppLog.write("the dns proxy was written and the machine had no name for it: the entry is turned off", level: "ERROR")
-                    } else {
-                        AppLog.write("the dns proxy was written and its provider did not come back: the entry is turned off", level: "ERROR")
-                    }
+                    AppLog.write("the DNS proxy was written and its provider did not come back: the entry is turned off", level: "ERROR")
                     let book = self.dnsFallback.noteTheWriteLeftTheMachineInTheDark(now: Date())
                     self.applyTheDecision(book)
                 }
