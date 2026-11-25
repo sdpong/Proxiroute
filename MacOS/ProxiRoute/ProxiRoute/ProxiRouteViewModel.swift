@@ -2282,6 +2282,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     AppLog.write("the DNS proxy is written")
                     if enable {
                         self.addLog("INFO", L10n.t("DNS proxy enabled"))
+                        // The machine has no name from the moment the entry is
+                        // on, and the provider is the one that has to give it
+                        // back. So the write is followed by a short question.
+                        self.watchTheFirstAnswer()
                     } else {
                         self.addLog("INFO", L10n.t("The DNS proxy entry was written again and it is off: the machine is asked through the resolver of the network until the way out works again."))
                     }
@@ -2677,6 +2681,59 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         AppLog.write("the dns proxy is on again", level: "INFO")
     }
 
+    // The first answer after the entry of the dns proxy was written.
+    //
+    // The entry is on, and the names of the machine go to the provider of
+    // this app from that moment on. If the provider cannot give the machine a
+    // name, the machine has no name for anything - and the entry is turned
+    // off, so that the machine is asked through the resolver of the network
+    // again.
+    //
+    // It was measured on this machine on the twenty fifth of November 2026:
+    // the app wrote the entry at 14:43:32 and the tunnel was up at 14:44:11,
+    // and the machine had no name for those thirty eight seconds. The way out
+    // of that is not to wait longer - the old way out was the try, six
+    // questions fifteen seconds apart, and a minute and three quarters of
+    // darkness after every write - but to let the machine go back to the
+    // resolver of the network while the way out is being built.
+    //
+    // The provider is waited for first: it starts because the entry was
+    // written, and a question that is asked before the provider is back says
+    // that the machine is in the dark when the system is the one that is late.
+    private func watchTheFirstAnswer() {
+        guard !theFirstAnswerIsBeingWatched else { return }
+        theFirstAnswerIsBeingWatched = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let providerIsThere = DNSProxyProbe.waitForTheProvider(
+                timeout: DNSFirstAnswerWatch.providerWait)
+            // The machine is asked only when the provider is there: the
+            // question is about the provider, and a question that is asked
+            // before the provider is back says nothing about it.
+            let theMachineAnswered = providerIsThere
+                ? !DNSProxyProbe.isDark(timeout: DNSFirstAnswerWatch.answerWait)
+                : false
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.theFirstAnswerIsBeingWatched = false
+                let decision = DNSFirstAnswerWatch.decide(
+                    providerIsThere: providerIsThere,
+                    theMachineAnswered: theMachineAnswered)
+                switch decision {
+                case .none:
+                    AppLog.write("the machine has its name: the dns proxy is left on")
+                case .hold:
+                    if providerIsThere {
+                        AppLog.write("the dns proxy was written and the machine had no name for it: the entry is turned off", level: "ERROR")
+                    } else {
+                        AppLog.write("the dns proxy was written and its provider did not come back: the entry is turned off", level: "ERROR")
+                    }
+                    let book = self.dnsFallback.noteTheWriteLeftTheMachineInTheDark(now: Date())
+                    self.applyTheDecision(book)
+                }
+            }
+        }
+    }
+
     // the book of the darkness
     private var dnsFallback = DNSFallbackBook.Book()
     // when the road of the extension opened the last time
@@ -2691,6 +2748,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private var lastTheMachineWasDark = false
     // is a question on its way
     private var theMachineIsBeingAsked = false
+    // is the first answer after a write being waited for
+    //
+    // One at a time: the watch asks the machine about the write, and a second
+    // watch would ask it about another write while the first one is still
+    // waiting.
+    private var theFirstAnswerIsBeingWatched = false
 
     // How often the machine is asked when everything is fine.
     //

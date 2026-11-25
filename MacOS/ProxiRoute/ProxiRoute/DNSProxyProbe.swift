@@ -86,6 +86,29 @@ enum DNSProxyProbe {
         return answerIsDark(ask(timeout: timeout, name: roadName()))
     }
 
+    // Waits for the dns proxy of this app to be there.
+    //
+    // The provider starts because the entry of the dns proxy was written, and
+    // the system needs a moment to bring it back. The question that is asked
+    // is the one that is not a name: this dns proxy refuses a thing that is
+    // not a name at once, and the answer it makes carries no record at all -
+    // that refusal is the mark of the provider of this app.
+    //
+    // The wait is given up after a while: a provider that does not come back
+    // is a provider that is not there, and the machine is in the dark either
+    // way. It was measured to take twenty two seconds on this machine on the
+    // twenty second of November 2026, and the wait is given up after thirty.
+    static func waitForTheProvider(timeout: TimeInterval = 30,
+                                    sleepOneStep: () -> Void = { Thread.sleep(forTimeInterval: 1) },
+                                    isAnswering: () -> Bool = { DNSProxyProbe.isAnswering() }) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if isAnswering() { return true }
+            sleepOneStep()
+        }
+        return false
+    }
+
     // Is the machine in the dark, and is it only asked after the dns proxy of
     // this app has answered?
     //

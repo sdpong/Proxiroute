@@ -123,6 +123,27 @@ enum DNSFallbackBook {
             return .hold
         }
 
+        // The machine had no name right after the entry was written.
+        //
+        // This is the same as two dark answers in a row - the machine is in
+        // the dark and the entry goes off - but it is said in one go, because
+        // the question and the write belong together: the question was asked
+        // because of the write, and its answer is the answer of the write.
+        //
+        // It was measured on this machine on the twenty fifth of November
+        // 2026: the app wrote the entry at 14:43:32 and the tunnel was up at
+        // 14:44:11, and the machine had no name for those thirty eight
+        // seconds. The old way out of that was the try: six questions, fifteen
+        // seconds apart, a minute and three quarters of darkness after every
+        // write.
+        mutating func noteTheWriteLeftTheMachineInTheDark(now: Date) -> Decision {
+            darks = 0
+            holding = true
+            trialWait = Book.firstTrialWait
+            nextTryAt = now.addingTimeInterval(trialWait)
+            return .hold
+        }
+
         // May the way out be tried again now?
         func mayTry(now: Date) -> Bool {
             return holding && now >= nextTryAt

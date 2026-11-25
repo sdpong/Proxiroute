@@ -227,6 +227,7 @@ run_test dnspairbook_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/P
 run_shared_test dnsmap_tests.swift
 run_test dnsprobe_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$SHARED/DNSRoadBook.swift"
+run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsroadprobe_tests.swift "$APP/ExtensionRoadState.swift"
 run_test dnsroad_tests.swift
 run_test dnsroad_tls_tests.swift

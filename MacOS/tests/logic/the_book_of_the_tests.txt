@@ -19,6 +19,7 @@ cli_tests.swift 115 64aff2de9f432ec0
 diagnostics_tests.swift 7 d5e786b25e42c07c
 dnscache_tests.swift 26 7e9566c5e88992bf
 dnsfallback_tests.swift 136 2768183c21f07c73
+dnsfirstanswer_tests.swift 42 fc2ef39aa4ad4cd9
 dnsmap_tests.swift 39 323cda12901a091c
 dnspairbook_tests.swift 33 a7effcba8d50c209
 dnsparser_tests.swift 87 e724d5ac16e67e67
