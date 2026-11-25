@@ -451,6 +451,16 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // counted on its own with the reasons of the misses, and the names are
         // counted by the road that answered them.
         ProviderDiagnostics.note("DNS road over tcp: \(DNSTCPBook.shared.summary())")
+        // how long the questions waited before they were really asked
+        //
+        // The wait is the reason a name does not answer: the provider waits
+        // three seconds for a question, and a question that has waited longer
+        // than that in a queue is a question whose answer nobody will get.
+        // The wait used to be measured from the log of the machine after the
+        // fact, which meant the numbers were only there when somebody looked
+        // for them - and the machine that needed them most was the one that
+        // was busiest.
+        ProviderDiagnostics.note("DNS queue of the questions: \(DNSQueueBook.shared.summary())")
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
@@ -879,7 +889,11 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                                    attributes: .concurrent)
 
     // How long the answer of the other side of the world is waited for.
-    private static let remoteWait: TimeInterval = 3
+    //
+    // It is the budget of the book of the wait of the questions, so that the
+    // two are the same number: a question that has waited longer than this is
+    // already too late to be of any use, and the extension does not ask it.
+    private static let remoteWait: TimeInterval = DNSQueueBook.budget
 
     // How long a resolver that speaks tls is given to answer.
     //
@@ -985,8 +999,16 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                  atMostEvery: DNSProxyProvider.sayInterval, key: "again:\(name)")
         let box = AnswerBox()
         let group = DispatchGroup()
+        // The moment the question was handed out.
+        //
+        // The three seconds the provider waits are counted from here, and so
+        // is the wait of the question: a question that has waited longer than
+        // those three seconds is already too late to be of any use, and the
+        // extension does not ask it. See DNSQueueBook.
+        let dispatchedAt = Date()
         DNSProxyProvider.remoteQueue.async(group: group) { [weak self] in
             box.set(RemoteDNS.answer(query: query, name: name, policy: policy,
+                                     dispatchedAt: dispatchedAt,
                                      onTheRoad: { road in box.setRoad(road) }))
             self?.writeStatus(running: true)
         }

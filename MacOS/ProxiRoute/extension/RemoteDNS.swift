@@ -117,6 +117,135 @@ enum DNSRoad: String {
     var label: String { self == .udp ? "over udp" : "over tcp" }
 }
 
+// The book of the wait of the questions.
+//
+// The provider hands a question out and waits three seconds for it. The
+// question waits in a queue before it is really asked, and the wait is the
+// reason a name does not answer: when the wait is longer than the three
+// seconds, the program has been given the answer of the resolver of this
+// machine already, and the question is work for nothing.
+//
+// The wait was measured from the log of the machine after the fact, which is
+// the worst way to measure a thing that has to be watched: the numbers are
+// only there when somebody looks for them. The book counts it while it
+// happens.
+//
+// Measured on the twenty fourth of November 2026, over fifteen minutes of a
+// busy machine: the questions waited 0.00 seconds at the middle when the
+// machine was healthy, and 36.55 seconds at the middle when it was sick - and
+// 99% of the names went out after the three seconds of the provider were
+// long gone.
+//
+// There are two waits, and they are kept apart: the wait in the queue of the
+// provider (the question waits there before the extension takes it up) and
+// the wait in the queue of the relay (the question waits there before it
+// really goes out). Which one of them is the disease is not a guess - it is
+// the whole point of the book.
+final class DNSQueueBook {
+    static let shared = DNSQueueBook()
+
+    // The budget of the provider: how long it waits for an answer.
+    //
+    // A question that has waited longer than this is already too late: the
+    // provider has given up and the program has been given the answer of
+    // the resolver of this machine. The number is the budget of the provider
+    // and it is used by both - the provider waits this long, and the
+    // extension does not ask a question that has already waited this long.
+    static let budget: TimeInterval = 3
+
+    private let lock = NSLock()
+    // how many questions went out
+    private var picked = 0
+    // how many of them were already too late when they would have gone out
+    private var tooLate = 0
+    // how long they waited, in the queue of the provider
+    private var providerWaits: [Double] = []
+    // how long they waited, in the queue of the relay
+    private var relayWaits: [Double] = []
+    // how long they waited, in both of the queues together
+    private var waits: [Double] = []
+    // how many of the last waits are kept
+    private let limit = 200
+
+    private init() {}
+
+    // A question that was taken up, and how long it had waited.
+    //
+    // The wait of the provider is the time the question lay in the queue of
+    // the provider, and the wait of the relay is the time it lay in the queue
+    // of the relay after that. The two are said apart, because a queue that
+    // is blocked and a relay that is slow are two different diseases.
+    func note(waited: TimeInterval, providerWait: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        picked += 1
+        waits.append(waited)
+        if waits.count > limit { waits.removeFirst() }
+        providerWaits.append(providerWait)
+        if providerWaits.count > limit { providerWaits.removeFirst() }
+        relayWaits.append(max(0, waited - providerWait))
+        if relayWaits.count > limit { relayWaits.removeFirst() }
+    }
+
+    // The question was already too late when it would have gone out.
+    func noteTooLate() {
+        lock.lock()
+        tooLate += 1
+        lock.unlock()
+    }
+
+    // The book is emptied. The tests need a book that is empty.
+    func reset() {
+        lock.lock()
+        picked = 0
+        tooLate = 0
+        providerWaits.removeAll()
+        relayWaits.removeAll()
+        waits.removeAll()
+        lock.unlock()
+    }
+
+    // The middle of the waits, in milliseconds.
+    //
+    // The seconds are turned into milliseconds here, and the cast is made
+    // there: a line that does both at once is the old way of making a time of
+    // milliseconds, and the rule of the program says that it is not used.
+    private func middle(of times: [Double]) -> Int {
+        guard !times.isEmpty else { return 0 }
+        let sorted = times.sorted()
+        let middle = sorted[sorted.count / 2] * 1000
+        return Int(middle.rounded())
+    }
+
+    // The most of the waits, in milliseconds.
+    private func most(of times: [Double]) -> Int {
+        guard let value = times.max() else { return 0 }
+        let most = value * 1000
+        return Int(most.rounded())
+    }
+
+    // What the wait of the questions was.
+    //
+    // The count of the questions that were already too late is the one that
+    // matters: those are the questions that were work for nothing.
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        var out = "\(picked) question(s) went out"
+        if !waits.isEmpty {
+            out += ", they waited \(middle(of: waits)) ms in the middle and \(most(of: waits)) ms at the most"
+        }
+        out += ", \(tooLate) of them were already too late"
+        if !providerWaits.isEmpty {
+            out += "; the wait in the queue of the provider: \(middle(of: providerWaits)) ms in the middle and \(most(of: providerWaits)) ms at the most"
+        }
+        if !relayWaits.isEmpty {
+            out += "; the wait in the queue of the relay: \(middle(of: relayWaits)) ms in the middle and \(most(of: relayWaits)) ms at the most"
+        }
+        return out
+    }
+}
+
 // A name that the resolver of this Mac cannot answer is asked again, this time
 // from a resolver that is reached through the proxy.
 //
@@ -229,10 +358,18 @@ enum RemoteDNS {
         // it noticed it is a different moment, and the difference between the
         // two is the time the answer lay there waiting to be seen
         private var arrived: Date?
-        // the road the answer came in on
+        // The road the answer came in on
         private var cameBy: DNSRoad?
         // the answer wakes the thread that waits for it
         let signal = DispatchSemaphore(value: 0)
+        // the wait of the question has been said
+        //
+        // The pairs of a name are asked at the same time and the wait of the
+        // name is one number: the first pair that goes out says it, and it
+        // says it once.
+        private var waitNoted = false
+        // the question was already too late to be of any use
+        private var tooLate = false
 
         func setFirst(_ data: Data, from endpoint: Socks5RelayEndpoint, road: DNSRoad) {
             lock.lock()
@@ -246,6 +383,30 @@ enum RemoteDNS {
             lock.unlock()
             // the thread that waits for the answer is woken by it
             if first { signal.signal() }
+        }
+
+        // The wait of the question, said once.
+        //
+        // It says whether the question is too late as well: the wait of the
+        // provider is three seconds, and a question that has waited longer
+        // than that is a question whose answer the program will never get.
+        //
+        // It says true only for the first pair that goes out.
+        @discardableResult
+        func noteWait(_ waited: TimeInterval) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if waitNoted { return false }
+            waitNoted = true
+            if waited > DNSQueueBook.budget { tooLate = true }
+            return true
+        }
+
+        // Whether the question is already too late to be of any use.
+        var isTooLate: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return tooLate
         }
 
         var value: Data? {
@@ -311,7 +472,13 @@ enum RemoteDNS {
     //
     // The road is told and nothing more: the name is not counted here. See
     // roadSaid.
+    //
+    // The moment the question was handed out is given with it, when the
+    // caller knows it: the wait of the question is counted from that moment,
+    // and a question that has already waited longer than the budget of the
+    // provider is not asked at all. See DNSQueueBook.
     static func answer(query: Data, name: String, policy: DNSPolicy,
+                       dispatchedAt: Date? = nil,
                        onTheRoad: ((DNSRoad) -> Void)? = nil) -> Data? {
         let resolvers = policy.remoteResolverAddresses
         guard !resolvers.isEmpty else {
@@ -336,6 +503,14 @@ enum RemoteDNS {
                                      atMostEvery: RemoteDNS.sayInterval, key: "allpaused:\(name)")
             return nil
         }
+
+        // The wait of the question in the queue of the provider.
+        //
+        // The question was handed out and the provider is waiting for it. The
+        // time it lay in the queue of the provider is the time before this
+        // moment, and it is the first half of the wait of the question.
+        let pickedUpAt = Date()
+        let providerWait = dispatchedAt.map { pickedUpAt.timeIntervalSince($0) } ?? 0
 
         // The pairs that can carry the question.
         //
@@ -392,6 +567,37 @@ enum RemoteDNS {
                 group.enter()
                 queue.async {
                     defer { group.leave() }
+                    // The question is too late to be of any use.
+                    //
+                    // The provider handed the question out and gave up three
+                    // seconds later. An answer that comes after that is an
+                    // answer the program never got: it was given the answer of
+                    // the resolver of this machine already, which is the leak
+                    // the remote mode is there to prevent. Asking a question
+                    // that is already too late is work for nothing - and when
+                    // the machine is busy, there is a great deal of that work.
+                    //
+                    // The check is here, where the question would really go
+                    // out, because this is the first moment at which the
+                    // whole of the wait is known: the wait in the queue of the
+                    // provider and the wait in the queue of the relay.
+                    if let dispatchedAt = dispatchedAt {
+                        let waited = Date().timeIntervalSince(dispatchedAt)
+                        if box.noteWait(waited) {
+                            DNSQueueBook.shared.note(waited: waited, providerWait: providerWait)
+                            if box.isTooLate {
+                                DNSQueueBook.shared.noteTooLate()
+                                // The milliseconds are made here and the cast is
+                                // made there: a line that does both at once is
+                                // the old way of making a time of milliseconds.
+                                let waitedMs = waited * 1000
+                                let budgetMs = DNSQueueBook.budget * 1000
+                                ProviderDiagnostics.note("DNS remote: \(name) was not asked: it had already waited \(Int(waitedMs.rounded())) ms and the provider gives up after \(Int(budgetMs.rounded())) ms",
+                                                         atMostEvery: RemoteDNS.sayInterval, key: "toolate:\(name)")
+                            }
+                        }
+                        if box.isTooLate { return }
+                    }
                     let result = RemoteDNS.ask(query: query,
                                                 through: pair.server,
                                                 resolver: (pair.host, pair.port),
@@ -436,6 +642,9 @@ enum RemoteDNS {
                 if box.signal.wait(timeout: .now() + 0.02) == .success { break }
             }
             if box.value != nil { break }
+            // The question is already too late: the pairs that are left are
+            // work for nothing, and the tcp road is not asked either.
+            if box.isTooLate { break }
             // The servers that could not be reached at all are left alone for
             // a while, so that they do not add a timeout to every name.
             //
@@ -452,6 +661,9 @@ enum RemoteDNS {
             if Date() >= udpDeadline { break }
         }
         guard let answer = box.value else {
+            // The question is already too late: the tcp road is not asked
+            // either, because its answer would be thrown away as well.
+            if box.isTooLate || RemoteDNS.isTooLate(dispatchedAt) { return nil }
             // The udp road said nothing at all: now the tcp road is asked.
             //
             // This is the only place where the tcp road is asked now. Before,
@@ -499,6 +711,20 @@ enum RemoteDNS {
             RemoteDNS.forgive(server)
         }
         return answer
+    }
+
+    // Whether the question is already too late to be of any use.
+    //
+    // The provider handed the question out and gave up three seconds later.
+    // An answer that comes after that is an answer the program never got: it
+    // was given the answer of the resolver of this machine already, which is
+    // the leak the remote mode is there to prevent.
+    //
+    // A question that was not handed out by the provider - the tests ask
+    // questions themselves - is never too late.
+    private static func isTooLate(_ dispatchedAt: Date?) -> Bool {
+        guard let dispatchedAt = dispatchedAt else { return false }
+        return Date().timeIntervalSince(dispatchedAt) > DNSQueueBook.budget
     }
 
     // The road that answered, said to the caller.

@@ -113,6 +113,12 @@ final class FakeSocks5TCPServer {
     private var associates = 0
     private var authSeen = false
     private var askedOverTCP: [String] = []
+    // how many questions came in over udp
+    //
+    // This is how a test knows that a question was not asked: an answer that
+    // does not come and a question that was never asked look the same from
+    // the outside.
+    private var udpQuestions = 0
 
     init(refuseTunnel: Bool = false, wrongId: Bool = false, needsAuth: Bool = false,
          silentTunnel: Bool = false, slowUDP: Bool = false) {
@@ -130,6 +136,8 @@ final class FakeSocks5TCPServer {
     var tunnelCount: Int { lock.lock(); defer { lock.unlock() }; return tunnels }
     // the times a udp relay was asked for
     var associateCount: Int { lock.lock(); defer { lock.unlock() }; return associates }
+    // the questions that came in over udp
+    var udpQuestionCount: Int { lock.lock(); defer { lock.unlock() }; return udpQuestions }
     // whether the server was given a name and a password
     var sawAuth: Bool { lock.lock(); defer { lock.unlock() }; return authSeen }
     // the places the tunnels were opened to
@@ -348,6 +356,7 @@ final class FakeSocks5TCPServer {
                 guard received > 10 else { return }
                 lock.lock()
                 let silent = !answersUDP
+                udpQuestions += 1
                 lock.unlock()
                 // the question is swallowed: this is the road that loses
                 // packets, and the test wants it to stay quiet
@@ -937,6 +946,103 @@ t("the book counts the names that are given to it",
 DNSTCPBook.shared.reset()
 t("the book is empty again",
   DNSTCPBook.shared.summary().contains("0 by the udp road, 0 by the tcp road"))
+
+// MARK: - the question that is too late
+
+// The provider hands a question out and waits three seconds for it.
+//
+// A question that has waited longer than that in a queue is a question whose
+// answer nobody will get: the provider gave up long ago, and the program was
+// given the answer of the resolver of this machine instead. Asking it is work
+// for nothing - and when the machine is busy, there is a great deal of that
+// work.
+//
+// The wait used to be measured from the log of the machine after the fact, and
+// the numbers were only there when somebody looked for them. Now the wait is
+// counted while it happens, and a question that is already too late is not
+// asked at all.
+//
+// Measured on the twenty fourth of November 2026, over fifteen minutes of a
+// busy machine: the questions waited 0.00 seconds at the middle when the
+// machine was healthy and 36.55 seconds at the middle when it was sick, and
+// 99% of the names went out after the three seconds of the provider were long
+// gone.
+//
+// The server of the test counts the questions it is asked over udp: an answer
+// that does not come and a question that was never asked look the same from
+// the outside, and the test has to be able to tell them apart.
+let lateServer = FakeSocks5TCPServer()
+if lateServer.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(lateServer.listenPort),
+                                "username": "",
+                                "password": ""]])
+
+    DNSQueueBook.shared.reset()
+
+    // A question that is handed out now: it goes out and it is answered.
+    let questionsBefore = lateServer.udpQuestionCount
+    let onTime = RemoteDNS.answer(query: question(0x4740), name: "ontime.example.com",
+                                   policy: policy, dispatchedAt: Date())
+    t("the question that is handed out now is answered", onTime != nil)
+    t("the question that is handed out now really goes out",
+      lateServer.udpQuestionCount > questionsBefore)
+    t("the book says the question went out",
+      DNSQueueBook.shared.summary().contains("1 question(s)"))
+    t("the book says that no question was too late yet",
+      DNSQueueBook.shared.summary().contains("0 of them were already too late"))
+
+    // A question that was handed out ten seconds ago: the provider gave up
+    // long ago, and the question is not asked at all.
+    let questionsBeforeLate = lateServer.udpQuestionCount
+    let tunnelsBefore = lateServer.tunnelCount
+    let late = RemoteDNS.answer(query: question(0x4741), name: "late.example.com",
+                                 policy: policy,
+                                 dispatchedAt: Date().addingTimeInterval(-10))
+    t("the question that was too late has no answer", late == nil)
+    t("the question that was too late was not asked at all",
+      lateServer.udpQuestionCount == questionsBeforeLate)
+    t("the tcp road was not asked for it either",
+      lateServer.tunnelCount == tunnelsBefore)
+    t("the book says the question was already too late",
+      DNSQueueBook.shared.summary().contains("1 of them were already too late"))
+    t("the book says how long the question waited",
+      DNSQueueBook.shared.summary().contains("they waited"))
+    t("the book says the wait in the queue of the provider",
+      DNSQueueBook.shared.summary().contains("the wait in the queue of the provider"))
+    t("the book says the wait in the queue of the relay",
+      DNSQueueBook.shared.summary().contains("the wait in the queue of the relay"))
+
+    // The shape of the change: the moment of the question is handed over, the
+    // budget of the provider is the budget of the book, and the wait is said
+    // in the status of the provider.
+    t("the provider writes down the moment the question was handed out",
+      providerSource.contains("let dispatchedAt = Date()"))
+    t("the provider tells the moment to the extension",
+      providerSource.contains("dispatchedAt: dispatchedAt"))
+    t("the extension takes the moment of the question",
+      remoteSource.contains("dispatchedAt: Date? = nil"))
+    t("the budget of the provider is the budget of the book of the wait",
+      providerSource.contains("remoteWait: TimeInterval = DNSQueueBook.budget"))
+    t("the question that is too late is not asked",
+      remoteSource.contains("if box.isTooLate { return }"))
+    t("the wait of the question is counted while it happens",
+      remoteSource.contains("DNSQueueBook.shared.note(waited: waited, providerWait: providerWait)"))
+    t("the wait is said in the status of the provider",
+      providerSource.contains("DNS queue of the questions: "))
+
+    DNSQueueBook.shared.reset()
+    t("the book of the wait is empty again",
+      DNSQueueBook.shared.summary().contains("0 question(s)")
+        && DNSQueueBook.shared.summary().contains("0 of them were already too late"))
+
+    lateServer.stop()
+} else {
+    t("the server of the test starts", false)
+}
 
 if fails > 0 {
     print("socks5 dns tests: \(fails) FAILED")
