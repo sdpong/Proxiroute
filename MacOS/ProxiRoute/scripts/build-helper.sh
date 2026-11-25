@@ -46,6 +46,7 @@ SWIFT_SOURCES=(
     "$HELPER_DIR/GatewayFilter.swift"
     "$HELPER_DIR/GatewayAnchor.swift"
     "$HELPER_DIR/GatewayNetwork.swift"
+    "$HELPER_DIR/DNSResolvers.swift"
     "$HELPER_DIR/GatewayRulesKeeper.swift"
     "$HELPER_DIR/GatewayRulesPlan.swift"
     "$HELPER_DIR/GatewayEnablePlan.swift"

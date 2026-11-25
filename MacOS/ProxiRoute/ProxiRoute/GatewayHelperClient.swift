@@ -22,6 +22,13 @@ enum GatewayHelperClient {
         // did it work
         var ok: Bool { response.ok && failure == nil }
 
+        // Whether the helper is not there at all.
+        //
+        // It is a different thing from a helper that is there and could not
+        // do what it was asked: the card of the machine is left alone, and
+        // the window says that the names go out in plain text over ipv6.
+        var helperIsNotThere: Bool { failure == GatewayHelperClient.notInstalledMessage }
+
         // the words to show the person in front of the window
         var message: String {
             if let failure { return failure }
@@ -122,6 +129,15 @@ enum GatewayHelperClient {
                            transport: transport))
     }
 
+    // The resolvers of the card of the machine.
+    //
+    // The mode says what the entry of the dns proxy is: "entry-on" takes the
+    // ipv6 resolver of the card away, "entry-off" puts it back, and "state"
+    // only asks what the card is given.
+    static func resolvers(mode: String) -> Result {
+        return ask(.resolvers(mode: mode))
+    }
+
     // The words for a helper that is not there.
     //
     // The helper is installed by the package of ProxiRoute, or by the button
@@ -129,8 +145,10 @@ enum GatewayHelperClient {
     // privilege and puts it in place by itself. A build that is only the app
     // bundle - the one that is unpacked from a zip - has the helper in it as
     // well, so the button works there too.
+    static let notInstalledMessage = "The helper of the gateway mode is not installed. Install it with the button in the settings of the gateway mode, or install ProxiRoute with its package."
+
     private static func notInstalled() -> String {
-        return "The helper of the gateway mode is not installed. Install it with the button in the settings of the gateway mode, or install ProxiRoute with its package."
+        return notInstalledMessage
     }
 
     // Writes everything.

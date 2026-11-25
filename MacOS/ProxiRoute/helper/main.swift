@@ -13,6 +13,28 @@ import Foundation
 // The C file of the ioctl is linked into it, because the ioctl needs a
 // pointer and Swift cannot give one to Darwin's ioctl.
 
+// The one thing that is done without the socket.
+//
+// The card of the machine is given the resolvers it had, and the helper is
+// the one that takes the ipv6 resolver of the card away. So the helper puts
+// the resolvers back before it goes away - and the installer asks it to, on
+// the way out, so that a machine whose helper is taken away is not left with
+// a card that has no ipv6 resolver.
+if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "restore-resolvers" {
+    if let memory = DNSResolvers.readMemory() {
+        let servers = memory.fromDHCP ? [] : memory.original
+        if DNSResolvers.setResolvers(servers, of: memory.service) {
+            DNSResolvers.forgetMemory()
+            print("The resolvers of \(memory.service) were put back.")
+        } else {
+            print("The resolvers of \(memory.service) could not be put back.")
+        }
+    } else {
+        print("The card of the machine was not given other resolvers.")
+    }
+    exit(0)
+}
+
 // The pool of what the system hands over.
 //
 // The helper is a program that runs for days, and it waits on its socket on

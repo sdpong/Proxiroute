@@ -30,6 +30,7 @@ dnsproviderbook_tests.swift 31 98c390ac8f0967d5
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
 dnsremoteanswer_tests.swift 40 58c972bc404faf3e
+dnsresolvers_tests.swift 55 acbeaf5a159c7ca8
 dnsroad_tests.swift 43 5b7539bb26f44eb4
 dnsroad_tls_tests.swift 28 9f17994dfe90aa1d
 dnsroadprobe_tests.swift 24 f898ab418677049f
@@ -67,7 +68,7 @@ handshake_tests.swift 9 8d979e3056699b7c
 installedextension_tests.swift 39 a636a0a1b01a279a
 interfacelist_tests.swift 11 f2f9fcf063589d19
 ipv6_tests.swift 25 28a2ce91092d971f
-l10n_tests.swift 15 b2b4e239877248be
+l10n_tests.swift 15 8623e72458b17d97
 liveflow_tests.swift 30 2d6895590768b3bd
 liveflowrows_tests.swift 20 84f7b7283d36fa0a
 localaddress_tests.swift 46 83fa4e64165587ff

@@ -224,6 +224,25 @@ struct DNSSettingsView: View {
                     .font(.caption)
                     .foregroundColor(entryState == .silent ? .secondary : .orange)
             }
+            // The card of the machine and the resolvers it is given.
+            //
+            // The questions of the machine that go to an ipv4 resolver are
+            // taken into the tunnel by the provider of the dns proxy, and the
+            // ones that go to an ipv6 resolver are not taken: they go out of
+            // the machine in plain text, with the names in them. The card is
+            // not given the ipv6 resolver while the entry of the dns proxy is
+            // on, and the window says whether that is the case.
+            HStack(spacing: 6) {
+                Image(systemName: viewModel.resolverState.leaksOverIPv6
+                      ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .foregroundColor(viewModel.resolverState.leaksOverIPv6 ? .orange : .green)
+                Text(viewModel.resolverState.title)
+                    .fontWeight(.medium)
+                Spacer()
+            }
+            Text(viewModel.resolverState.detail)
+                .font(.caption)
+                .foregroundColor(.secondary)
         }
     }
 

@@ -182,6 +182,16 @@ enum GatewayInstaller {
         fi
 
         mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
+        # The helper that is in the machine is asked to put the resolvers of
+        # the card back before it goes: the card must not be left with the
+        # ipv6 resolver taken away when nothing is there to put it back.
+        #
+        # It is asked only when it is a helper that knows the way: a helper of
+        # an earlier version would take the socket of the machine for itself
+        # and wait on it for ever, and the installer would wait with it.
+        if [ -x "$TOOLS" ] && /usr/bin/strings -a "$TOOLS" 2>/dev/null | /usr/bin/grep -q "restore-resolvers"; then
+            "$TOOLS" restore-resolvers >/dev/null 2>&1 || true
+        fi
         cp -f "$SRC_TOOLS" "$TOOLS" || { echo "The helper could not be copied."; exit 1; }
         chown root:wheel "$TOOLS" || { echo "The ownership of the helper could not be set."; exit 1; }
         chmod 755 "$TOOLS"
@@ -260,6 +270,18 @@ enum GatewayInstaller {
         /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null 2>&1 || true
         rm -f /var/run/com.sdpong.proxiroute.pf.rules /var/run/com.sdpong.proxiroute.pf.anchor \\
             /etc/pf.anchors/com.sdpong.proxiroute
+
+        # The helper is asked to put the resolvers of the card back before it
+        # goes: it is the one that takes the ipv6 resolver of the card away,
+        # and a machine whose helper is gone is a machine that has no way to
+        # put it back.
+        #
+        # It is asked only when it is a helper that knows the way: a helper of
+        # an earlier version would take the socket of the machine for itself
+        # and wait on it for ever, and the installer would wait with it.
+        if [ -x "$TOOLS" ] && /usr/bin/strings -a "$TOOLS" 2>/dev/null | /usr/bin/grep -q "restore-resolvers"; then
+            "$TOOLS" restore-resolvers >/dev/null 2>&1 || true
+        fi
 
         rm -f "$TOOLS"
         rm -f "$DAEMON"

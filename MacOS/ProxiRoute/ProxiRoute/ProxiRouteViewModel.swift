@@ -42,6 +42,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // touched - the program turned the dns proxy off for a while, and it will
     // turn it on again by itself. The window says so while it is so.
     @Published private(set) var dnsOnHold = false
+    // What the card of this machine is given as resolvers.
+    //
+    // The provider of the dns proxy takes the questions of the machine that go
+    // to an ipv4 resolver into the tunnel, and the ones that go to an ipv6
+    // resolver are not taken: they go out in plain text, with the names in
+    // them. So the ipv6 resolver of the card is taken away while the entry of
+    // the dns proxy is on, and it is put back when the entry goes off.
+    //
+    // The helper of the gateway mode does the work, because the resolvers of a
+    // card are a thing of the system. When the helper is not there, the window
+    // says that the names go out in plain text over ipv6.
+    @Published private(set) var resolverState: DNSResolverState = .unknown
     // set once the extension is installed, the DNS entry is only touched after that
     private var extensionReady = false
     // the tunnel start is watched: macOS can stop it again at once without saying why (#282)
@@ -2229,6 +2241,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
                     } else {
                         self.addLog("INFO", note)
+                        // The card of the machine is given the resolvers it
+                        // had: the entry is off, and the questions that go to
+                        // an ipv6 resolver may go out in plain text now.
+                        self.keepTheResolversOfTheCard(alongWithTheEntry: false)
                     }
                 }
             }
@@ -2302,6 +2318,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     } else {
                         self.addLog("INFO", L10n.t("The DNS proxy entry was written again and it is off: the machine is asked through the resolver of the network until the way out works again."))
                     }
+                    // The card of the machine is given the resolvers that go
+                    // with the entry.
+                    //
+                    // The questions of the machine that go to an ipv4 resolver
+                    // are taken into the tunnel by the provider, and the ones
+                    // that go to an ipv6 resolver are not: they go out in plain
+                    // text, with the names in them. So the ipv6 resolver of the
+                    // card is taken away while the entry is on, and it is put
+                    // back when the entry goes off.
+                    //
+                    // It is done after the write and not before: the entry is
+                    // what decides, and the card of the machine must not be
+                    // changed for an entry that was not written.
+                    self.keepTheResolversOfTheCard(alongWithTheEntry: enable)
                     // Writing the entry can take the tunnel down with it.
                     //
                     // The entry names the extension, and the system stops
@@ -2318,6 +2348,51 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     // The keeper watches the tunnel and starts it again
                     // when it is down and nobody asked for it.
                 }
+            }
+        }
+    }
+
+    // The card of the machine is given the resolvers that go with the entry.
+    //
+    // The questions of the machine that go to an ipv4 resolver are taken into
+    // the tunnel by the provider of the dns proxy, and the ones that go to an
+    // ipv6 resolver are not taken: they go out of the machine in plain text,
+    // with the names in them. It was measured on the twenty sixth of November
+    // 2026 on this machine - the capture of the round has the names of the
+    // machine in it, on the wire, next to the questions that never left.
+    //
+    // So the ipv6 resolver of the card is taken away while the entry of the
+    // dns proxy is on, and it is put back when the entry goes off. The helper
+    // of the gateway mode does it, because the resolvers of a card are a
+    // thing of the system and the app is a program of the person in front of
+    // the machine.
+    //
+    // When the helper is not there, the window says that the names go out in
+    // plain text over ipv6. The app does not say that they do not.
+    func keepTheResolversOfTheCard(alongWithTheEntry entryIsOn: Bool) {
+        let result = GatewayHelperClient.resolvers(mode: entryIsOn ? "entry-on" : "entry-off")
+        // A helper that is not there at all is a different thing from a
+        // helper that could not do what it was asked: the card of the machine
+        // is left alone, and the window says that the names go out in plain
+        // text over ipv6.
+        let state: DNSResolverState = result.helperIsNotThere
+            ? .noHelper
+            : DNSResolverState.from(result.response)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.resolverState != state else { return }
+            self.resolverState = state
+            switch state {
+            case .takenAway:
+                AppLog.write("the ipv6 resolver of the card was taken away: the names of the machine go to the ipv4 resolver only")
+                self.addLog("INFO", L10n.t("The IPv6 resolver of the router is not offered to this Mac while the DNS proxy is on."))
+            case .inPlace:
+                AppLog.write("the resolvers of the card were put back")
+                self.addLog("INFO", L10n.t("The IPv6 resolver of the router is offered to this Mac again."))
+            case .noHelper:
+                AppLog.write("the helper of the gateway mode is not there: the names of the machine go out in plain text over ipv6", level: "WARN")
+            case .unknown:
+                break
             }
         }
     }
@@ -2431,6 +2506,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             guard error == nil else { return }
             let manager = NEDNSProxyManager.shared()
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+            // The card of the machine is given the resolvers that go with the
+            // entry as it is in the system right now.
+            //
+            // The entry is turned on and off by more than one way: the app
+            // writes it, the system takes it away, the hold of the fallback
+            // keeps it off, and the agent of the app turns it off when the app
+            // is gone. So the state of the entry is read here, and the card is
+            // made to follow it: the card must not be left with the ipv6
+            // resolver taken away while the entry is off, and it must not be
+            // given it back while the entry is on.
+            //
+            // The entry of another app is not ours, and the card of the
+            // machine is not touched for it.
+            self.keepTheResolversOfTheCard(alongWithTheEntry: manager.isEnabled && ours)
             switch DNSFallbackBook.decide(entryIsThere: ours,
                                           entryIsOn: manager.isEnabled,
                                           hold: self.dnsOnHold || self.providerBook.isHolding()) {

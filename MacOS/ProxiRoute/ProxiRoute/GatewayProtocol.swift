@@ -99,6 +99,15 @@ enum GatewayProtocol {
         case disable
         // Where was this connection going before it was redirected?
         case lookup
+        // Take the ipv6 resolver of the card of the machine away, or put it
+        // back.
+        //
+        // The questions of the machine that go to an ipv4 resolver are taken
+        // into the tunnel by the provider of the dns proxy, and the ones that
+        // go to an ipv6 resolver are not: they go out in plain text, with the
+        // names in them. So the card must not be given the ipv6 resolver
+        // while the entry of the dns proxy is on.
+        case resolvers
     }
 
     // What the app asks.
@@ -132,6 +141,13 @@ enum GatewayProtocol {
         var destinationPort: Int?
         // the protocol of the flow: "TCP" or "UDP"
         var transport: String?
+        // what to do with the resolvers of the card of the machine
+        //
+        // "entry-on" - the entry of the dns proxy is on: the ipv6 resolver is
+        // taken away. "entry-off" - the entry is off: the card is given the
+        // resolvers it had. "state" - nothing is to be done, the helper is
+        // asked what it knows.
+        var resolverMode: String?
 
         // the question of where a connection was going
         static func lookup(clientAddress: String, clientPort: Int,
@@ -161,6 +177,11 @@ enum GatewayProtocol {
         // the question of whether the helper is there
         static func status() -> Request {
             return Request(command: .status)
+        }
+
+        // the question of the resolvers of the card of the machine
+        static func resolvers(mode: String) -> Request {
+            return Request(command: .resolvers, resolverMode: mode)
         }
     }
 
@@ -202,6 +223,17 @@ enum GatewayProtocol {
         var originalAddress: String?
         // the port the connection was going to before it was redirected
         var originalPort: Int?
+        // whether the ipv6 resolver of the card of the machine is taken away
+        //
+        // It is taken away while the entry of the dns proxy is on: the
+        // questions that go to it would go out in plain text, with the names
+        // in them, and the provider of the dns proxy does not take them into
+        // the tunnel.
+        var resolversHidden: Bool?
+        // the resolvers the card of the machine is given now
+        var resolvers: [String]?
+        // the service of the card whose resolvers they are
+        var resolverService: String?
 
         // an answer that says it worked
         static func success(message: String? = nil, version: String? = nil) -> Response {

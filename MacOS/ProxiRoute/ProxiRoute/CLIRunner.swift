@@ -227,6 +227,19 @@ enum CLI {
     // loop wait for it.
     private static func turnTheDNSEntryOff() {
         DNSExitBook.turnItOff(extensionIdentifier: extensionIdentifier) { turnedOff in
+            // The card of the machine is given the resolvers it had.
+            //
+            // The ipv6 resolver of the card is taken away while the entry of
+            // the dns proxy is on: the questions that go to it would go out
+            // in plain text, with the names in them. The entry goes off here
+            // - the agent of the app does it when the app is gone - so the
+            // resolvers go back with it. A machine that is left without its
+            // ipv6 resolver is a machine that asks its names over ipv4 only,
+            // and the person in front of it did not ask for that.
+            let result = GatewayHelperClient.resolvers(mode: "entry-off")
+            if result.ok {
+                say("The IPv6 resolver of the router is offered to this Mac again.")
+            }
             if turnedOff {
                 say("The DNS proxy entry was turned off. The app turns it on again when it comes up.")
             } else {

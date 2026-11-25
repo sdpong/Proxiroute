@@ -355,6 +355,8 @@ final class GatewayHelper {
             return disable()
         case .lookup:
             return lookup(request)
+        case .resolvers:
+            return resolvers(request)
         }
     }
 
@@ -722,6 +724,91 @@ final class GatewayHelper {
         answer.originalAddress = GatewayNetwork.text(result.address)
         answer.originalPort = Int(UInt16(bigEndian: result.port))
         return answer
+    }
+
+    // The resolvers of the card of the machine.
+    //
+    // The provider of the dns proxy takes the questions of the machine that
+    // go to an ipv4 resolver into the tunnel, and the ones that go to an
+    // ipv6 resolver are not taken: they go out in plain text, with the names
+    // in them. So the card must not be given the ipv6 resolver while the
+    // entry of the dns proxy is on.
+    //
+    // The app says when the entry is on and when it is off - it is the one
+    // that writes the entry - and the helper does the work of the system.
+    // The helper remembers what it took away, so that the card of the machine
+    // is put back the way it was when the entry goes off.
+    private func resolvers(_ request: GatewayProtocol.Request) -> GatewayProtocol.Response {
+        let mode = request.resolverMode ?? "state"
+        let card = DNSResolvers.theCard()
+        let memory = DNSResolvers.readMemory()
+
+        var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
+        answer.resolverService = card?.service
+        answer.resolvers = card?.servers
+        answer.resolversHidden = memory != nil
+
+        switch mode {
+        case "entry-on", "entry-off":
+            let plan = DNSResolvers.plan(entryIsOn: mode == "entry-on", card: card, memory: memory)
+            answer = applyThePlan(plan)
+            // The card is read again when it was changed: the answer says
+            // what the card is given now, and not what it was given a moment
+            // ago.
+            if plan != .nothing {
+                let cardNow = DNSResolvers.theCard()
+                answer.resolverService = cardNow?.service
+                answer.resolvers = cardNow?.servers
+            }
+            answer.resolversHidden = DNSResolvers.readMemory() != nil
+        case "state":
+            // nothing is to be done: the app only wants to know
+            break
+        default:
+            return GatewayProtocol.Response.failure(message: "The mode \(mode) is not known.")
+        }
+        return answer
+    }
+
+    // Does what the plan of the resolvers says.
+    private func applyThePlan(_ plan: DNSResolvers.Plan) -> GatewayProtocol.Response {
+        var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
+        switch plan {
+        case .nothing:
+            answer.message = "The resolvers of the card are the way they should be."
+            return answer
+        case .hide(let keep, let memory):
+            // The memory is written down before the card is changed: a helper
+            // that dies between the two would take the resolvers of the
+            // machine away and forget what they were.
+            guard DNSResolvers.writeMemory(memory) else {
+                return GatewayProtocol.Response.failure(message: "The resolvers of the card could not be remembered.")
+            }
+            guard DNSResolvers.setResolvers(keep, of: memory.service) else {
+                DNSResolvers.forgetMemory()
+                return GatewayProtocol.Response.failure(message: "The resolvers of the card could not be set.")
+            }
+            log("the ipv6 resolver of \(memory.service) was taken away: the card is given \(keep.joined(separator: ", "))")
+            answer.message = "The ipv6 resolver of the card was taken away."
+            return answer
+        case .restore(let memory):
+            // The card is given the resolvers it had: the ones the network
+            // gives it, when it had none of its own.
+            let servers = memory.fromDHCP ? [] : memory.original
+            guard DNSResolvers.setResolvers(servers, of: memory.service) else {
+                return GatewayProtocol.Response.failure(message: "The resolvers of the card could not be put back.")
+            }
+            DNSResolvers.forgetMemory()
+            log("the resolvers of \(memory.service) were put back")
+            answer.message = "The resolvers of the card were put back."
+            return answer
+        case .forget:
+            // The card is not the one the helper set any more: there is
+            // nothing of the helper in it to put back.
+            DNSResolvers.forgetMemory()
+            answer.message = "The resolvers of the card are not the ones of the helper."
+            return answer
+        }
     }
 
     // MARK: - the watchdog of the gateway
