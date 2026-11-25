@@ -672,6 +672,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             AppDelegate.startHidden = true
             NSApp.setActivationPolicy(.accessory)
         }
+        // The app can be told to go away by a signal, and the entry of the dns
+        // proxy must not be left on when it goes.
+        //
+        // The signal that macOS uses when it reclaims a menu bar app that has
+        // no window is SIGKILL, and nothing can catch that one - the launch
+        // agent of the app is the one that turns the entry off in that case.
+        // The signals that a person sends by hand are caught here.
+        AppExit.catchTheSignals(extensionIdentifier: NetworkConfigOwner.extensionIdentifier)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1043,12 +1051,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Clear extension memory before app quits
-        AppDelegate.viewModel?.stopProxy()
+        // The entry of the dns proxy goes off before the app goes.
+        //
+        // The entry is a thing of the system, and the system keeps it when the
+        // app that wrote it is gone: the names of this machine would go to the
+        // provider of this app with nobody watching, and nobody would ask
+        // whether the provider can answer. The entry of another app is left
+        // alone - macOS has one slot for the dns proxy.
+        //
+        // The wait is bounded - the system does not always answer about the
+        // entry - and the app goes when the wait is over.
+        DNSExitBook.turnItOff(extensionIdentifier: NetworkConfigOwner.extensionIdentifier) { _ in
+            DispatchQueue.main.async {
+                // Clear extension memory before app quits
+                AppDelegate.viewModel?.stopProxy()
 
-        // Give time for memory clearing to complete
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            NSApp.reply(toApplicationShouldTerminate: true)
+                // Give time for memory clearing to complete
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+            }
         }
 
         return .terminateLater

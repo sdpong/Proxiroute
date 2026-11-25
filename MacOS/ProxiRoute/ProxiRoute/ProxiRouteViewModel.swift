@@ -202,7 +202,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // that is not signed follows the unified log instead.
     private let logPollingInterval = 1.0
     private let flowPollingInterval = 1.0
-    private let extensionIdentifier = "com.sdpong.proxiroute.extension"
+    private let extensionIdentifier = NetworkConfigOwner.extensionIdentifier
     private let timestampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"

@@ -8,7 +8,7 @@ import SystemExtensions
 // activate the system extension, set up the tunnel, send the profile, and clean up on exit.
 enum CLI {
     static let bundleIdentifier = "com.sdpong.ProxiRoute"
-    static let extensionIdentifier = "com.sdpong.proxiroute.extension"
+    static let extensionIdentifier = NetworkConfigOwner.extensionIdentifier
     static let maxProfileBytes = 4 * 1024 * 1024
     static var runner: CLIRunner?
     private static var lockDescriptor: Int32 = -1
@@ -124,6 +124,27 @@ enum CLI {
             exit(1)
         }
 
+        // The entry of the dns proxy is turned off and stays in the system.
+        //
+        // This is what the launch agent of the app does when the app is not
+        // there: macOS reclaims a menu bar app that has no window, and it
+        // does that with a signal that nothing can catch, so the app cannot
+        // turn the entry off by itself when it goes. The entry must not be
+        // left on with nobody watching - the names of this machine would go
+        // to the provider of this app, and nobody would ask whether the
+        // provider can answer.
+        //
+        // The app turns the entry on again when it comes up.
+        if options.turnTheDNSEntryOff {
+            turnTheDNSEntryOff()
+            // The wait has a limit: the system does not always answer about
+            // the entry, and a command that hangs is worse than a command that
+            // says that it could not do it.
+            RunLoop.main.run(until: Date().addingTimeInterval(10))
+            say("The system did not answer about the DNS proxy entry in ten seconds.")
+            exit(1)
+        }
+
         // the log view only reads: it does not control the extension, so it does
         // not have to wait for the app to be closed
         if options.followLog {
@@ -191,6 +212,27 @@ enum CLI {
                 say("The DNS proxy entry was taken away. The app writes it again by itself.")
                 exit(0)
             }
+        }
+    }
+
+    // Turns the entry of the dns proxy off, and says what happened.
+    //
+    // The entry stays in the system - only the switch of it goes off - so
+    // that the app can turn it on again by itself when it comes up. Only the
+    // entry of this app is ever touched: the entry of another app carries
+    // another provider bundle id.
+    //
+    // The work is done in the answer of the system, and the answer comes in
+    // its own time: the command leaves the answer alone and lets the run
+    // loop wait for it.
+    private static func turnTheDNSEntryOff() {
+        DNSExitBook.turnItOff(extensionIdentifier: extensionIdentifier) { turnedOff in
+            if turnedOff {
+                say("The DNS proxy entry was turned off. The app turns it on again when it comes up.")
+            } else {
+                say("The DNS proxy entry of ProxiRoute is not on, or it is not in the system.")
+            }
+            exit(0)
         }
     }
 

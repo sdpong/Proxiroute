@@ -444,6 +444,36 @@ enum UpstreamWait {
             echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG" 2>/dev/null
         }
 
+        # Watches the app, and turns the entry of the dns proxy off when the
+        # app is gone.
+        #
+        # The entry of the dns proxy is a thing of the system, and the system
+        # keeps it when the app that wrote it is gone. The names of this
+        # machine go to the provider of this app while the entry is on, and
+        # the app is the one that knows whether the provider can answer.
+        #
+        # macOS takes a menu bar app away with a signal that nothing can
+        # catch - it was measured on this machine on the twenty fifth of
+        # November 2026 that the MenuBarAgent kills it with SIGKILL - so the
+        # app cannot turn the entry off when it goes. The agent can: it is the
+        # only part of the app that is still there.
+        #
+        # The app may come back by itself: macOS brings a menu bar app back
+        # when it has taken it away, and it was measured to take two seconds
+        # and a bit on this machine. So the app is looked for once more before
+        # the entry is turned off, and the entry of a running app is left
+        # alone.
+        watch_the_app() {
+            while pgrep -x "\(processName)" > /dev/null 2>&1; do
+                /bin/sleep 1
+            done
+            if pgrep -x "\(processName)" > /dev/null 2>&1; then
+                return 0
+            fi
+            say "the app is gone: the dns proxy entry is turned off"
+            "$APP_BINARY" --turn-the-dns-entry-off >> "$LOG" 2>&1
+        }
+
         # Does the app want to start at all? The switch in the window of the
         # person says it, and the file is written by the app.
         #
@@ -466,11 +496,19 @@ enum UpstreamWait {
         # It is handed over to the app, which writes it into the marker.
         SESSION=$(/usr/bin/who 2>/dev/null | /usr/bin/awk '$2 == "console" { print $3, $4, $5; exit }')
 
-        # The app is already running. There is nothing to start, and there is
-        # nothing to say about it either: the agent comes back every 20
-        # seconds, and a line every 20 seconds would bury the order that the
-        # person wants to see afterwards.
+        # The app is already running. The agent watches it instead of going
+        # away.
+        #
+        # There is nothing to start, and there is nothing to say about it
+        # either: the agent comes back every 20 seconds, and a line every 20
+        # seconds would bury the order that the person wants to see
+        # afterwards.
+        #
+        # But the agent stays, because it is the only part of the app that is
+        # still there when macOS takes the app away - and the entry of the dns
+        # proxy must not be left on then. See watch_the_app.
         if pgrep -x "\(processName)" > /dev/null 2>&1; then
+            watch_the_app
             exit 0
         fi
 
@@ -491,6 +529,26 @@ enum UpstreamWait {
         # There is something to do now. This is where the log starts: what
         # the person sees in it afterwards is the order of the start.
         say "the agent started"
+
+        # The app is not there, and the person did not close it: it was taken
+        # away.
+        #
+        # The entry of the dns proxy is a thing of the system, and the system
+        # keeps it when the app that wrote it is gone. So the entry is on
+        # while nobody is watching, and the names of this machine go to the
+        # provider of this app without anybody asking whether the provider can
+        # answer.
+        #
+        # The entry goes off before the app is started again. The command line
+        # of the app does it - it is the same program, with the same rights -
+        # and the app turns the entry on again when it comes up.
+        #
+        # This is the way out of the one thing the app cannot do by itself:
+        # macOS reclaims a menu bar app that has no window with a signal that
+        # nothing can catch, and the app is gone before it could turn the
+        # entry off.
+        say "the dns proxy entry is turned off before the app comes back"
+        "$APP_BINARY" --turn-the-dns-entry-off >> "$LOG" 2>&1
 
         # The network of the machine has to be there before the app is
         # started.
@@ -525,6 +583,7 @@ enum UpstreamWait {
         # The app may have come up while we were waiting for the network.
         if pgrep -x "\(processName)" > /dev/null 2>&1; then
             say "the app is running now"
+            watch_the_app
             exit 0
         fi
 
@@ -560,6 +619,9 @@ enum UpstreamWait {
                 /bin/sleep 2
             done
             say "the app is gone"
+            # The entry of the dns proxy must not be left on: the app is not
+            # there to watch it. See watch_the_app.
+            watch_the_app
             exit 0
         fi
 

@@ -10,6 +10,7 @@ struct CLIOptions: Equatable {
     var diagnose = false
     var followLog = false
     var takeTheDNSEntryAway = false
+    var turnTheDNSEntryOff = false
     var profile: String?    // a saved profile name, or "-" for standard input
     var verbose = 0         // 0 silent, 1 log messages, 2 connections, 3 both
 }
@@ -20,7 +21,7 @@ enum CLIParseResult: Equatable {
 }
 
 enum CLIArguments {
-    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--help", "-h", "-?"]
+    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--help", "-h", "-?"]
 
     // true when the process was started for the command line. a normal launch from
     // Finder or the Dock passes none of these, so it stays the GUI
@@ -49,6 +50,7 @@ enum CLIArguments {
             case "--diagnose": o.diagnose = true
             case "--log": o.followLog = true
             case "--take-the-dns-entry-away": o.takeTheDNSEntryAway = true
+            case "--turn-the-dns-entry-off": o.turnTheDNSEntryOff = true
             case "--profile", "--verbose":
                 let value: String
                 if let inline = inline {
@@ -73,7 +75,7 @@ enum CLIArguments {
         }
         // running needs a profile, the other options stand on their own
         if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog
-             || o.takeTheDNSEntryAway) && o.profile == nil {
+             || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff) && o.profile == nil {
             return .failure("--profile is required. Use --help.")
         }
         return .run(o)
@@ -100,6 +102,13 @@ enum CLIArguments {
                          happens when the system takes the entry away, and the way
                          out of a machine whose entry is broken. The tunnel is not
                          touched, so the app may be running at the same time.
+      --turn-the-dns-entry-off
+                         Turn the entry of the dns proxy off and exit. The entry stays
+                         in the system, it is only switched off: the machine asks the
+                         resolver of the network for its names again. The app turns the
+                         entry on again when it comes up. It is what the launch agent
+                         does when the app is not there, because the entry of the dns
+                         proxy must not be left on with nobody watching it.
       --verbose <0-3>    Logging: 0 silent (default), 1 log messages, 2 connections, 3 both
       --update           Check for updates
       --version          Show the version

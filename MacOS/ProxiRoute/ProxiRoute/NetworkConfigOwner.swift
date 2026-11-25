@@ -17,6 +17,14 @@ import NetworkExtension
 enum NetworkConfigOwner {
     static let key = "owner"
     static let value = "sdpong.ProxiRoute.fork"
+
+    // The bundle id of the extension of this app.
+    //
+    // The entry of the dns proxy of the system carries it, and it is how the
+    // entry of this app is told apart from the entry of another app: macOS
+    // has one slot for the dns proxy, and the entry of another app must
+    // never be touched.
+    static let extensionIdentifier = "com.sdpong.proxiroute.extension"
     // The markers of the builds that wrote a configuration before the rename.
     // A configuration that the old build wrote still belongs to this app: it is
     // found, updated in place and not written a second time. Without them the
