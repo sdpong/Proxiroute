@@ -79,6 +79,29 @@ if systemResolvers.isEmpty {
           "every resolver of the machine is one the app can ask")
 }
 
+// the file of this machine, really read
+//
+// The test above asks the file of the system through the app, and it was said
+// in the round 64 that this test does not read the file of the machine. That
+// was half of the truth: the file was read, but nothing that was in it was
+// ever said - a machine whose file is empty, or unreadable, or written in a
+// way the app does not understand, would still pass every check above.
+//
+// So the file of the machine is read here as well, and the list that the app
+// uses is tied to it: what the app asks is what the file of the machine says.
+// The file of this machine is a symlink to the file that the system writes,
+// and on the twenty fifth of November 2026 it named two resolvers: the
+// address of the router of the network, and the address of the same router
+// in the other family of addresses.
+print("the file of the machine, really read:")
+let machineText = (try? String(contentsOfFile: GatewayDNS.resolvConfPath, encoding: .utf8)) ?? ""
+check(GatewayDNS.resolvers(in: machineText) == systemResolvers,
+      "the list of the app is the list of the file of the machine")
+check(machineText.isEmpty == systemResolvers.isEmpty,
+      "the file of the machine says what the list of the app says about it")
+check(systemResolvers.allSatisfy { GatewayDNS.resolverIsUsable($0) },
+      "every nameserver of the machine is one the app can ask")
+
 // ---------------------------------------------------------------- the note about a resolver
 
 // The line that says a resolver is not asked.

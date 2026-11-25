@@ -1,0 +1,162 @@
+import Foundation
+
+// The book of the provider that is not there.
+//
+// The round 87 found the state that the round 86 did not cover: the app was
+// there, the entry said "on", and the provider was gone. The machine asked
+// for a name and nobody answered it - the question did not come back in
+// eight seconds and not one packet left the machine.
+//
+// This book is the answer of the app to that state: the entry goes off, so
+// that the machine asks the resolver of the network again.
+//
+// The rules that are checked here:
+//   - a provider that answers and a machine that has a name: nothing to do
+//   - a provider that does not answer and a machine that has a name: nothing
+//     to do either - the machine is not in the dark, and the silence of the
+//     provider is a provider that is busy
+//   - a provider that does not answer and a machine without a name: the entry
+//     goes off
+//   - the way back: the provider answers and the machine has a name again -
+//     the entry goes on
+//   - the way back is not taken on the provider alone: a provider that
+//     answers while the machine is still in the dark does not open the entry
+//   - the entry that is off stays off: a second silence does not turn it off
+//     again, and the silence is counted
+//   - the choice of the person forgets everything
+
+func check(_ condition: Bool, _ what: String) {
+    if condition {
+        print("  ok   \(what)")
+    } else {
+        print("  FAIL \(what)")
+        exit(1)
+    }
+}
+
+setvbuf(stdout, nil, _IONBF, 0)
+
+print("dns provider book tests:")
+
+// ---------------------------------------------------------------- the silence of a healthy provider
+
+var book = DNSProviderBook.Book()
+
+check(book.note(providerAnswers: true, machineHasAName: true) == .none,
+      "a provider that answers and a machine with a name: nothing is to be done")
+check(book.note(providerAnswers: true, machineHasAName: false) == .none,
+      "a provider that answers and a machine without a name: nothing is to be done")
+check(!book.isHolding(), "the entry is not held")
+check(book.silences == 0, "no silence was counted")
+
+// ---------------------------------------------------------------- the silence of a busy provider
+
+// The queue of the provider was measured to stand for ninety two seconds: a
+// provider that is busy answers late, and a silence on its own is not enough.
+check(book.note(providerAnswers: false, machineHasAName: true) == .none,
+      "a provider that does not answer and a machine with a name: nothing is to be done")
+check(!book.isHolding(), "the entry is not held by one silence")
+check(book.silences == 1, "the silence was counted")
+
+// ---------------------------------------------------------------- the provider that is gone
+
+check(book.note(providerAnswers: false, machineHasAName: false) == .turnItOff,
+      "a provider that does not answer and a machine without a name: the entry goes off")
+check(book.isHolding(), "the entry is held")
+check(book.silences == 0, "the silences are counted again after the entry went off")
+
+// the entry that is off stays off: a second silence does not turn it off again
+check(book.note(providerAnswers: false, machineHasAName: false) == .none,
+      "the entry that is off is not turned off again")
+check(book.isHolding(), "the entry is still held")
+
+// ---------------------------------------------------------------- the way back
+
+// the provider is there but cannot answer a real name yet: the entry stays
+// off, because a machine that is in the dark is what is being prevented
+check(book.note(providerAnswers: true, machineHasAName: false) == .none,
+      "a provider that answers while the machine is in the dark does not open the entry")
+check(book.isHolding(), "the entry is still held")
+
+// the provider is there and the machine has a name: the entry goes on
+check(book.note(providerAnswers: true, machineHasAName: true) == .turnItOn,
+      "a provider that answers and a machine with a name again: the entry goes on")
+check(!book.isHolding(), "the entry is not held any more")
+check(book.silences == 0, "the silences are forgotten")
+
+// the entry is on and everything is well: nothing is to be done
+check(book.note(providerAnswers: true, machineHasAName: true) == .none,
+      "everything is well: nothing is to be done")
+
+// ---------------------------------------------------------------- the choice of the person
+
+// the person turns the dns off and on: everything is forgotten, and the entry
+// is not held behind their back
+var second = DNSProviderBook.Book()
+_ = second.note(providerAnswers: false, machineHasAName: false)
+check(second.isHolding(), "the entry is held")
+second.forget()
+check(!second.isHolding(), "the choice of the person forgets the hold")
+check(second.silences == 0, "the choice of the person forgets the silences")
+check(second.note(providerAnswers: false, machineHasAName: true) == .none,
+      "after the forget, one silence is not enough")
+
+// ---------------------------------------------------------------- the decision is a value
+
+// the decisions have to be told apart by the program that acts on them
+check(DNSProviderBook.Decision.none != DNSProviderBook.Decision.turnItOff,
+      "nothing and turning it off are two things")
+check(DNSProviderBook.Decision.turnItOff != DNSProviderBook.Decision.turnItOn,
+      "turning it off and turning it on are two things")
+
+// ---------------------------------------------------------------- the book is in the app
+
+// A book that nobody asks is a book that does nothing.
+//
+// The shapes of the app are read from the sources: the book has to be asked
+// in the two places it has to be asked, the entry has to be held when the
+// book says so, the window has to tell the four states apart, and the app
+// has to say that macOS must not take it away.
+//
+// The sources are found through the place the test was run from.
+print("the book is in the app:")
+let appDir: URL
+if let tests = ProcessInfo.processInfo.environment["PROXIRoute_TESTS"] {
+    appDir = URL(fileURLWithPath: tests)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("ProxiRoute/ProxiRoute")
+} else {
+    appDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("ProxiRoute/ProxiRoute")
+}
+func source(_ name: String) -> String {
+    let path = appDir.appendingPathComponent(name)
+    return (try? String(contentsOf: path, encoding: .utf8)) ?? ""
+}
+let viewModel = source("ProxiRouteViewModel.swift")
+let gui = source("ProxiRouteGUI.swift")
+let settings = source("DNSSettingsView.swift")
+let owner = source("NetworkConfigOwner.swift")
+
+check(viewModel.contains("providerBook.note(providerAnswers: false"),
+      "the app asks the book when the provider does not answer")
+check(viewModel.contains("providerBook.note(providerAnswers: true"),
+      "the app asks the book when the provider answers")
+check(viewModel.contains("!providerBook.isHolding()"),
+      "the entry is not written while the book holds it off")
+check(viewModel.contains("self?.checkTheDNSProxyAnswers()"),
+      "the provider is asked even when the entry is off")
+check(gui.contains("processInfo.disableAutomaticTermination("),
+      "the app says that macOS must not take it away on its own")
+check(settings.contains("case .absent") && settings.contains("case .silent")
+      && settings.contains("case .on") && settings.contains("case .off"),
+      "the window tells the four states of the entry apart")
+check(owner.contains("enum DNSProxyEntryState"),
+      "the four states of the entry are a thing of their own")
+
+print("dns provider book tests: ok")

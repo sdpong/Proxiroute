@@ -680,6 +680,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // agent of the app is the one that turns the entry off in that case.
         // The signals that a person sends by hand are caught here.
         AppExit.catchTheSignals(extensionIdentifier: NetworkConfigOwner.extensionIdentifier)
+        // The app says that it does not want to be taken away.
+        //
+        // macOS reclaims a menu bar app that has no window, and it was
+        // measured on this machine on the twenty fifth of November 2026 that
+        // the MenuBarAgent does it with SIGKILL and brings the app back two
+        // seconds and a bit later. The two seconds are the window in which
+        // the entry of the dns proxy is on and nobody is watching it - the
+        // round 86 put the entry off in that window, but the window itself is
+        // better not to be there.
+        //
+        // This is the long way out that the round 64 asked for. It is asked
+        // of the system every time the app comes up, and it is said so in the
+        // log, because a system that does not listen is a system that does
+        // not listen.
+        ProcessInfo.processInfo.disableAutomaticTermination("ProxiRoute is the way out of this machine to the names")
+        AppLog.write("the app says that macOS must not take it away on its own", level: "INFO")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

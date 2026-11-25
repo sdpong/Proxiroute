@@ -79,3 +79,24 @@ enum NetworkConfigOwner {
         group.notify(queue: .main) { completion() }
     }
 }
+
+// What the system says about the entry of the dns proxy of this app.
+//
+// There are four things and not two: the entry can be there and on, it can be
+// there and off, it can be gone, and the system can refuse to say. The
+// window has to tell them apart - a person who sees "off" knows that the
+// names are plain text until the tunnel runs, and a person who sees "gone"
+// knows that the system took the whole configuration away.
+//
+// It was said in the round 65 that the state of the entry is only in the log.
+// The round 87 put it in the window.
+enum DNSProxyEntryState: Equatable {
+    // the entry is there and it is on
+    case on
+    // the entry is there and it is off
+    case off
+    // the entry is not there at all
+    case absent
+    // the system would not say
+    case silent
+}

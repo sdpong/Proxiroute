@@ -228,6 +228,7 @@ run_shared_test dnsmap_tests.swift
 run_test dnsprobe_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$SHARED/DNSRoadBook.swift"
 run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
+run_test dnsproviderbook_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
 run_test dnsexit_tests.swift "$APP/DNSExitBook.swift" "$APP/AppLog.swift" "$APP/CLIArguments.swift" "$APP/NetworkConfigOwner.swift" "$APP/UpstreamWait.swift" "$APP/ToolRunner.swift" "$APP/InstanceLock.swift" "$APP/NetworkReadiness.swift" "$APP/LaunchOrigin.swift"
 run_test dnsroadprobe_tests.swift "$APP/ExtensionRoadState.swift"
 run_test dnsroad_tests.swift

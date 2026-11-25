@@ -590,6 +590,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // take it back either.
         dnsOnHold = false
         dnsFallback.forget()
+        providerBook.forget()
         applyDNSProxy()
     }
 
@@ -705,18 +706,30 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
     }
 
-    // whether the system has the DNS proxy entry turned on. nil means the
-    // system would not say.
-    func readDNSProxyEntry(completion: @escaping (Bool?) -> Void) {
+    // What the system says about the entry of the dns proxy.
+    //
+    // Four things and not two: the entry can be there and on, it can be there
+    // and off, it can be gone, and the system can refuse to say. The window
+    // tells them apart, because they mean different things to the person who
+    // reads them.
+    func readDNSProxyEntry(completion: @escaping (DNSProxyEntryState) -> Void) {
         let manager = NEDNSProxyManager.shared()
         let startedAt = Date()
         manager.loadFromPreferences { error in
             self.noteTheTimeOfTheEntry(from: "the window", startedAt: startedAt, error: error)
             guard error == nil else {
-                completion(nil)
+                completion(.silent)
                 return
             }
-            completion(manager.isEnabled)
+            // The entry of this app and the entry of another app look the
+            // same to the system, and macOS has one slot for the dns proxy:
+            // only ours is ever spoken about.
+            let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+            guard ours else {
+                completion(.absent)
+                return
+            }
+            completion(manager.isEnabled ? .on : .off)
         }
     }
 
@@ -2138,7 +2151,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the switch of the person says that the dns is wanted - the program
         // turned the entry off for a moment, and it turns it on again by
         // itself.
-        let enable = isDNSEnabled && !dnsOnHold
+        let enable = isDNSEnabled && !dnsOnHold && !providerBook.isHolding()
         // The entry can be turned off by the system at any time, and it is
         // watched for as long as the person wants it.
         //
@@ -2420,7 +2433,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
             switch DNSFallbackBook.decide(entryIsThere: ours,
                                           entryIsOn: manager.isEnabled,
-                                          hold: self.dnsOnHold) {
+                                          hold: self.dnsOnHold || self.providerBook.isHolding()) {
             case .checkTheProvider:
                 // The entry is there. That is not the same as the provider
                 // running, and the difference is asked about further down.
@@ -2476,7 +2489,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             let answering = DNSProxyProbe.isAnswering()
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard !answering else { return }
+                guard !answering else {
+                    // The provider is there. If the entry was turned off
+                    // because the provider was not there, the way back is
+                    // asked about - and the way back is the machine having a
+                    // name, not the provider being there.
+                    self.theProviderIsThere()
+                    return
+                }
+                // The provider does not answer. The machine is asked as well:
+                // a provider that is busy answers late, and only a machine
+                // without a name says that the provider is really gone.
+                self.theProviderIsNotThere()
                 // The entry is not written again on every question: the
                 // system refuses the configuration while the extension is
                 // waiting for its approval, and that is a state that passes.
@@ -2487,6 +2511,76 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.addLog("INFO", L10n.t("The DNS proxy was not called by the system. It is being written again, so host names are known again."))
                 self.applyDNSProxy()
             }
+        }
+    }
+
+    // The provider of the dns proxy is not answering.
+    //
+    // It was measured on this machine on the twenty fifth of November 2026
+    // that the provider can be taken away under the feet of the app: it was
+    // taken away at 23:57:27 and the system brought it back at 23:57:33, and
+    // in between the machine asked for a name and nobody answered it - the
+    // question did not come back in eight seconds and not one packet left the
+    // machine. The entry said "on" the whole time and the app was there the
+    // whole time.
+    //
+    // So the machine is asked as well. The provider that is busy answers
+    // late, and a silence on its own is not enough; a machine without a name
+    // is enough, and the entry goes off so that the machine asks the resolver
+    // of the network again.
+    private func theProviderIsNotThere() {
+        guard !theMachineIsBeingAsked else { return }
+        theMachineIsBeingAsked = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let dark = DNSProxyProbe.isDark()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.theMachineIsBeingAsked = false
+                self.applyTheProviderDecision(self.providerBook.note(providerAnswers: false,
+                                                                     machineHasAName: !dark))
+            }
+        }
+    }
+
+    // The provider of the dns proxy is answering.
+    //
+    // The provider that came back at 23:57:33 answered the question that is
+    // not a name at once, and it still answered a real name with "the server
+    // failed" twelve seconds later. So the entry is opened again only when
+    // the machine itself can get an answer.
+    private func theProviderIsThere() {
+        guard providerBook.isHolding() else { return }
+        guard !theMachineIsBeingAsked else { return }
+        theMachineIsBeingAsked = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let dark = DNSProxyProbe.isDark()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.theMachineIsBeingAsked = false
+                self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
+                                                                     machineHasAName: !dark))
+            }
+        }
+    }
+
+    // What the book of the provider says.
+    private func applyTheProviderDecision(_ decision: DNSProviderBook.Decision) {
+        switch decision {
+        case .none:
+            return
+        case .turnItOff:
+            // The provider is not there and the machine has no name. The
+            // entry goes off: the machine asks the resolver of the network
+            // again, and it walks in plain text - but it has a name.
+            dnsOnHold = true
+            addLog("INFO", L10n.t("The DNS proxy did not answer and this machine has no name. The entry is turned off, so the names come from the network again."))
+            AppLog.write("the dns proxy did not answer and the machine had no name: the entry is turned off", level: "ERROR")
+            applyDNSProxy()
+        case .turnItOn:
+            dnsOnHold = false
+            addLog("INFO", L10n.t("The DNS proxy is answering again: the entry is turned on."))
+            AppLog.write("the dns proxy is answering again: the entry is turned on", level: "INFO")
+            applyDNSProxy()
         }
     }
 
@@ -2508,6 +2602,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             guard self.dnsCheckTimer == nil else { return }
             self.dnsCheckTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
                 self?.ensureDNSProxyEntry()
+                // The provider is asked whether it is answering, whatever the
+                // entry says. The entry can be off because the provider was
+                // not there, and the way back is the provider answering again
+                // - so the question has to be asked even when the entry is
+                // off and nothing is written.
+                self?.checkTheDNSProxyAnswers()
             }
         }
     }
@@ -2736,6 +2836,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     // the book of the darkness
     private var dnsFallback = DNSFallbackBook.Book()
+    // the book of the provider that is not there
+    //
+    // It is a book of its own and not a part of the book of the darkness: the
+    // provider being gone is a fault of the extension, and the roads being
+    // dark is a fault of the network. The two are told apart, so that the one
+    // that is not the network can be put right without waiting for the tries
+    // of the other.
+    private var providerBook = DNSProviderBook.Book()
     // when the road of the extension opened the last time
     //
     // The extension says it in the unified log, and the try of the way out

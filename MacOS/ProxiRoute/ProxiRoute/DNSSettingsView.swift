@@ -25,7 +25,7 @@ struct DNSSettingsView: View {
     @State private var autoDetect = true
     @State private var leakProtection = false
     @State private var status: DNSStatus?
-    @State private var entryEnabled: Bool?
+    @State private var entryState: DNSProxyEntryState = .silent
     @State private var savedNote: String?
 
     var body: some View {
@@ -219,11 +219,29 @@ struct DNSSettingsView: View {
             Text(statusDetail)
                 .font(.caption)
                 .foregroundColor(.secondary)
-            if let entryEnabled, !entryEnabled {
-                Text(L10n.t("The DNS proxy entry is off in the system. ProxiRoute writes it again while the tunnel runs, but the names of the addresses are unknown until then."))
+            if entryState != .on {
+                Text(entryStateText)
                     .font(.caption)
-                    .foregroundColor(.orange)
+                    .foregroundColor(entryState == .silent ? .secondary : .orange)
             }
+        }
+    }
+
+    // What the system says about the entry of the dns proxy, in words.
+    //
+    // It was said in the round 65 that this is only in the log, and a person
+    // who cannot see the state of the entry cannot tell whether the names of
+    // this machine are in plain text or not.
+    private var entryStateText: String {
+        switch entryState {
+        case .on:
+            return L10n.t("The DNS proxy entry is on in the system.")
+        case .off:
+            return L10n.t("The DNS proxy entry is off in the system. ProxiRoute writes it again while the tunnel runs, but the names of the addresses are unknown until then.")
+        case .absent:
+            return L10n.t("The DNS proxy entry is not in the system at all. ProxiRoute writes it again while the tunnel runs.")
+        case .silent:
+            return L10n.t("The system would not say whether the DNS proxy entry is on.")
         }
     }
 
@@ -314,8 +332,8 @@ struct DNSSettingsView: View {
         viewModel.readDNSStatus { status in
             DispatchQueue.main.async { self.status = status }
         }
-        viewModel.readDNSProxyEntry { enabled in
-            DispatchQueue.main.async { self.entryEnabled = enabled }
+        viewModel.readDNSProxyEntry { state in
+            DispatchQueue.main.async { self.entryState = state }
         }
     }
 

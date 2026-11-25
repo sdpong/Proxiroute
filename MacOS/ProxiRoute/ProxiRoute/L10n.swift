@@ -584,6 +584,11 @@ enum L10n {
         "With this off and no resolver listed above, the resolver of this Mac answers. With this on, the resolver of this Mac is used when the list above is empty. It does not decide whether DNS is watched: the DNS proxy always takes the queries, so that the names of the addresses are known.": "关闭且上面没有列解析器时，由本机解析器回答。打开时，上面列表为空则使用本机解析器。它并不决定是否监视 DNS：DNS 代理总是接管查询，这样才能知道地址对应的域名。",
         "The proxy server is always given the host name, whatever its own setting says. The address this Mac resolved can then never be the address the proxy connects to. The query itself still goes to the resolver of this Mac, so this is not a way to hide the names that are looked up.": "无论代理服务器自身怎么设置，它拿到的永远是主机名。这样本机解析出来的地址就不可能是代理去连的地址。查询本身仍然发给本机的解析器，所以这不是隐藏所查询域名的办法。",
         "The DNS proxy entry is off in the system. ProxiRoute writes it again while the tunnel runs, but the names of the addresses are unknown until then.": "系统里的 DNS 代理项被关掉了。ProxiRoute 会在隧道运行时重新写入，但在那之前地址对应的域名是未知的。",
+        "The DNS proxy entry is on in the system.": "系统里的 DNS 代理项是开着的。",
+        "The DNS proxy entry is not in the system at all. ProxiRoute writes it again while the tunnel runs.": "系统里根本没有 DNS 代理项。ProxiRoute 会在隧道运行时重新写入。",
+        "The system would not say whether the DNS proxy entry is on.": "系统没有回答 DNS 代理项是开是关。",
+        "The DNS proxy did not answer and this machine has no name. The entry is turned off, so the names come from the network again.": "DNS 代理没有应答，而且这台机器没有域名。条目被关掉，域名重新走网络来拿。",
+        "The DNS proxy is answering again: the entry is turned on.": "DNS 代理又在应答了：条目被打开。",
 
         // the tabs and the notices of the main window
         "Statistics": "统计",
