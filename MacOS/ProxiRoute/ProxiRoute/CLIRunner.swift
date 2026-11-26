@@ -166,12 +166,12 @@ enum CLI {
         // halves of one comparison: the copy that is held, and the copy that
         // is read again just before the write.
         if options.writeTheDNSEntryWithTheOldCopy > 0 {
-            writeTheDNSEntryAfter(seconds: options.writeTheDNSEntryWithTheOldCopy, fresh: false)
+            writeTheDNSEntryAfter(seconds: options.writeTheDNSEntryWithTheOldCopy, fresh: false, every: options.writeEvery)
             RunLoop.main.run(until: Date().addingTimeInterval(650))
             exit(0)
         }
         if options.writeTheDNSEntryWithAFreshCopy > 0 {
-            writeTheDNSEntryAfter(seconds: options.writeTheDNSEntryWithAFreshCopy, fresh: true)
+            writeTheDNSEntryAfter(seconds: options.writeTheDNSEntryWithAFreshCopy, fresh: true, every: options.writeEvery)
             RunLoop.main.run(until: Date().addingTimeInterval(650))
             exit(0)
         }
@@ -353,9 +353,8 @@ enum CLI {
     // It was measured on the twenty sixth of November 2026 on this machine:
     // the old copy was refused, the fresh copy was taken, in the same
     // seconds, with the network of the machine changed in between.
-    private static func writeTheDNSEntryAfter(seconds: Int, fresh: Bool) {
+    private static func writeTheDNSEntryAfter(seconds: Int, fresh: Bool, every: Double = 5) {
         let manager = NEDNSProxyManager.shared()
-        let every = 5
         let deadline = Date().addingTimeInterval(TimeInterval(seconds))
         var attempts = 0
         var accepted = 0
@@ -363,6 +362,10 @@ enum CLI {
         // written again and again; in the second one it is only the copy that
         // says what the system had at the beginning.
         var heldCopy: NEDNSProxyProviderProtocol?
+        // When the copy that is held was read. The age of the copy that is
+        // written is said with every write: it is the number that says
+        // whether the copy that is written is the one the system has now.
+        var heldAt = Date()
 
         func stamp() -> String {
             let f = DateFormatter()
@@ -377,10 +380,10 @@ enum CLI {
                 say("Done: \(attempts) write(s), \(accepted) taken, \(attempts - accepted) refused.")
                 exit(0)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(every)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + every) {
                 attempts += 1
                 let moment = stamp()
-                let write = { (proto: NEDNSProxyProviderProtocol?) in
+                let write: (NEDNSProxyProviderProtocol?, TimeInterval) -> Void = { proto, age in
                     guard let proto else {
                         say("  [\(moment)] There is no protocol to write.")
                         exit(1)
@@ -389,11 +392,12 @@ enum CLI {
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
                         DispatchQueue.main.async {
+                            let old = String(format: "%.0f", age * 1000)
                             if let error {
-                                say("  [\(moment)] The system refused the write: \(DNSProviderRevival.whatTheSystemSaid(error))")
+                                say("  [\(moment)] the copy was \(old) ms old: the system refused the write: \(DNSProviderRevival.whatTheSystemSaid(error))")
                             } else {
                                 accepted += 1
-                                say("  [\(moment)] The system took the write.")
+                                say("  [\(moment)] the copy was \(old) ms old: the system took the write.")
                             }
                             step()
                         }
@@ -402,16 +406,21 @@ enum CLI {
                 if fresh {
                     manager.loadFromPreferences { error in
                         DispatchQueue.main.async {
+                            let readAt = Date()
                             if let error {
                                 say("  [\(moment)] The entry could not be read again: \(DNSProviderRevival.whatTheSystemSaid(error))")
                                 step()
                                 return
                             }
-                            write(manager.providerProtocol)
+                            // The copy that is written is the one that was
+                            // read a moment ago: how old it is when it is
+                            // written is the gap between the read and the
+                            // write, and the gap is what the app has too.
+                            write(manager.providerProtocol, Date().timeIntervalSince(readAt))
                         }
                     }
                 } else {
-                    write(heldCopy)
+                    write(heldCopy, Date().timeIntervalSince(heldAt))
                 }
             }
         }
@@ -423,7 +432,9 @@ enum CLI {
                     exit(1)
                 }
                 heldCopy = manager.providerProtocol
+                heldAt = Date()
                 say("The entry of the DNS proxy was read at \(stamp()). The copy is held for \(seconds) second(s).")
+                say("The writes are \(every) second(s) apart.")
                 say(fresh
                     ? "The entry is read again before every write."
                     : "The copy that was read is written again and again.")

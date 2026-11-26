@@ -266,6 +266,22 @@ enum DNSProviderRevival {
         }
 
         func tryStep(_ step: Step, and then: @escaping () -> Void) {
+            tryStep(step, mayTryAgain: true, and: then)
+        }
+
+        // The step is tried, and it is tried again once when the system
+        // refuses it.
+        //
+        // The refusal "configuration is stale" is one write wide: the
+        // configuration of the system was replaced between the read and the
+        // write, and the write after it - with the copy that is read again -
+        // goes through. It was measured on the twenty sixth of November 2026
+        // on this machine: of ninety-nine writes of a copy that was five
+        // seconds old, one was refused, and the write after it was taken.
+        // So the chance does not wait for the next look of the app (up to
+        // fifteen seconds) with a step that the system would take the second
+        // time.
+        func tryStep(_ step: Step, mayTryAgain: Bool, and then: @escaping () -> Void) {
             // The entry is read again before the step is tried. The copy
             // that was read before is thrown away: the system can have
             // replaced its configuration while the chance was waiting, and a
@@ -283,19 +299,42 @@ enum DNSProviderRevival {
                     then()
                     return
                 }
+                // When the copy was read. The gap between this moment and the
+                // moment the write is taken is how long the copy that is
+                // written is in flight, and it is the number that says whether
+                // the copy that is written is still the one the system has:
+                // the refusal "configuration is stale" is not about the age
+                // of the copy - it is about another writer having changed
+                // the configuration in between.
+                let readAt = Date()
                 // The protocol that is written into the system is the one the
                 // app has now, or the one that was just read: the copy that
                 // was read before the network changed is not the current one
                 // any more.
                 let proto = buildTheProtocol() ?? copy
                 act(step, proto) { written, words in
+                    // The gap is said out loud: it is the one number of this
+                    // place that the person in front of the machine can check
+                    // against the window of the system.
+                    let gap = Date().timeIntervalSince(readAt) * 1000
+                    AppLog.write("the entry of the dns proxy was read and written in \(Int(gap)) ms: the copy that was written is the one that was read")
                     // The words of the system are kept whatever came of the
                     // step: a step can work and still have been refused in
                     // its first half, and that refusal has to be said.
                     if let words { theWords = words }
                     guard written else {
-                        // The system would not write the entry: nothing was
+                        // The system would not write the entry.
+                        //
+                        // The step is tried once more right now, with the
+                        // entry read again: the refusal is one write wide,
+                        // and the write after it goes through. When the
+                        // system refuses that one as well, nothing was
                         // tried, and the next step would be refused as well.
+                        if mayTryAgain {
+                            AppLog.write("the system refused the write for the chance: the entry is read again and the step is tried once more")
+                            tryStep(step, mayTryAgain: false, and: then)
+                            return
+                        }
                         results[step] = .theSystemRefused
                         refused = true
                         then()

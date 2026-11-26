@@ -226,7 +226,8 @@ DNSProviderRevival.bringItBack(
 check(triedSteps.count == 1,
       "a chance that names one step tries one step only")
 
-// The system that refuses: nothing is tried, and the chance says so.
+// The system that refuses: the step is tried again once, and the chance
+// says so when the second one is refused as well.
 triedSteps = []
 toldRefused = nil
 DNSProviderRevival.bringItBack(
@@ -240,10 +241,64 @@ DNSProviderRevival.bringItBack(
         then(false, "the system said no")
     },
     done: { _, refused, _ in toldRefused = refused })
-check(triedSteps == [.writeTheEntryOn],
-      "a step that the system refuses is still the step that was tried")
+check(triedSteps == [.writeTheEntryOn, .writeTheEntryOn],
+      "a step that the system refuses is tried again once")
 check(toldRefused == true,
       "a step that the system refuses is a refusal of the system and not a failure of the provider")
+
+// The system that refuses the first write and takes the second one.
+//
+// The refusal "configuration is stale" is one write wide: the configuration
+// of the system was replaced between the read and the write, and the write
+// after it - with the copy that is read again - goes through. So the chance
+// is not lost when the system refuses it once: it is tried again with the
+// entry read again, and it does not wait for the next look of the app.
+var theReads = 0
+var theTries = 0
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { true },
+    readTheEntry: { then in
+        theReads += 1
+        then(nil, nil)
+    },
+    doTheStep: { _, _, then in
+        theTries += 1
+        then(theTries > 1, theTries > 1 ? nil : "configuration is stale [domain: NEDNSProxyErrorDomain, code: 3]")
+    },
+    done: { _, refused, _ in toldRefused = refused })
+check(theReads == 2,
+      "the entry is read again when the system refused the write")
+check(theTries == 2,
+      "the step is tried again when the system refused the write")
+check(toldRefused == false,
+      "a chance that the system takes the second time is not a refusal")
+
+// The system that refuses every time: the step is not tried for ever.
+theReads = 0
+theTries = 0
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in
+        theReads += 1
+        then(nil, nil)
+    },
+    doTheStep: { _, _, then in
+        theTries += 1
+        then(false, "configuration is stale [domain: NEDNSProxyErrorDomain, code: 3]")
+    },
+    done: { _, refused, _ in toldRefused = refused })
+check(theTries == 2,
+      "the step is tried twice and not for ever when the system refuses it")
+check(toldRefused == true,
+      "a chance that the system refuses twice is a refusal of the system")
 
 // The entry that cannot be read: nothing is tried at all.
 triedSteps = []
@@ -596,5 +651,27 @@ check(cliArguments.contains("--dns-proxy-write-with-a-fresh-copy"),
       "the command line can write the entry with a copy that is read again")
 check(cliRunner.contains("writeTheDNSEntryAfter(seconds:"),
       "the command line does both of them")
+check(cliArguments.contains("--dns-proxy-write-every"),
+      "the command line can write at an interval that is not five seconds")
+check(cliRunner.contains("every: options.writeEvery"),
+      "the command line writes at the interval that is asked for")
+
+// ---------------------------------------------------------------- the gap of the app
+//
+// The copy that is written is the one that was read a moment ago, and the
+// gap between the read and the write is the number that says whether the
+// copy that is written is still the one the system has. The app says that
+// number out loud, so that it can be put against the window of the system.
+let revivalSource = source("DNSProviderRevival.swift")
+check(revivalSource.contains("let readAt = Date()"),
+      "the app knows when the copy was read")
+check(revivalSource.contains("was read and written in"),
+      "the app says how long the copy was in flight")
+check(revivalSource.contains("let gap = Date().timeIntervalSince(readAt)"),
+      "the gap of the app is the time between the read and the write")
+check(revivalSource.contains("tryStep(step, mayTryAgain: false, and: then)"),
+      "the step is not tried for ever when the system refuses it")
+check(revivalSource.contains("the entry is read again and the step is tried once more"),
+      "the app says that it tries the step once more when the system refuses it")
 
 print("dns provider revival tests: ok")

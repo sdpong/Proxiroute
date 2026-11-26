@@ -14,6 +14,16 @@ struct CLIOptions: Equatable {
     var bringTheDNSProxyBack = false
     var writeTheDNSEntryWithTheOldCopy = 0
     var writeTheDNSEntryWithAFreshCopy = 0
+    // How many seconds between two writes of the two commands above.
+    //
+    // It is five seconds by default, and it was measured to be too coarse for
+    // the question "where is the edge of the refusal": the refusal
+    // "configuration is stale" is one write wide - the write that lands while
+    // another writer changes the configuration is refused, and the write
+    // after it is taken - and the window that the round 91 measured (5.18
+    // seconds) was that step and not the system. The number is a number of
+    // seconds and it may be a fraction of one.
+    var writeEvery = 5.0
     var profile: String?    // a saved profile name, or "-" for standard input
     var verbose = 0         // 0 silent, 1 log messages, 2 connections, 3 both
 }
@@ -24,18 +34,20 @@ enum CLIParseResult: Equatable {
 }
 
 enum CLIArguments {
-    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--dns-proxy-write-with-the-old-copy", "--dns-proxy-write-with-a-fresh-copy", "--help", "-h", "-?"]
+    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--dns-proxy-write-with-the-old-copy", "--dns-proxy-write-with-a-fresh-copy", "--dns-proxy-write-every", "--help", "-h", "-?"]
 
     // true when the process was started for the command line. a normal launch from
     // Finder or the Dock passes none of these, so it stays the GUI
     static func isCLI(_ args: [String]) -> Bool {
         return args.dropFirst().contains { arg in
             triggers.contains(arg) || arg.hasPrefix("--profile=") || arg.hasPrefix("--verbose=")
+                || arg.hasPrefix("--dns-proxy-write-every=")
         }
     }
 
     static func parse(_ args: [String]) -> CLIParseResult {
         var o = CLIOptions()
+        var writeEveryGiven = false
         var i = 1
         while i < args.count {
             var arg = args[i]
@@ -73,6 +85,24 @@ enum CLIArguments {
                 } else {
                     o.writeTheDNSEntryWithAFreshCopy = seconds
                 }
+            case "--dns-proxy-write-every":
+                let value: String
+                if let inline = inline {
+                    value = inline
+                } else if i + 1 < args.count, !(args[i + 1].hasPrefix("--")) {
+                    i += 1
+                    value = args[i]
+                } else {
+                    return .failure("\(arg) requires a value: the number of seconds. Use --help.")
+                }
+                // A fraction of a second is allowed: the refusal is one
+                // write wide, and the question where its edge is cannot be
+                // answered with a step of five seconds.
+                guard let every = Double(value), every >= 0.05, every <= 60 else {
+                    return .failure("\(arg) needs a number of seconds between 0.05 and 60.")
+                }
+                o.writeEvery = every
+                writeEveryGiven = true
             case "--profile", "--verbose":
                 let value: String
                 if let inline = inline {
@@ -98,7 +128,8 @@ enum CLIArguments {
         // running needs a profile, the other options stand on their own
         if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog
              || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff || o.bringTheDNSProxyBack
-             || o.writeTheDNSEntryWithTheOldCopy > 0 || o.writeTheDNSEntryWithAFreshCopy > 0) && o.profile == nil {
+             || o.writeTheDNSEntryWithTheOldCopy > 0 || o.writeTheDNSEntryWithAFreshCopy > 0
+             || writeEveryGiven) && o.profile == nil {
             return .failure("--profile is required. Use --help.")
         }
         return .run(o)
@@ -156,6 +187,14 @@ enum CLIArguments {
                          The two commands are the two halves of one comparison: what the
                          system says to the copy that is not the current one, and what it
                          says to the one that is.
+      --dns-proxy-write-every <seconds>
+                         How many seconds between two writes of the two commands above.
+                         It is five seconds by default, and it may be a fraction of one:
+                         the refusal "configuration is stale" is one write wide - the
+                         write that lands while another writer changes the configuration
+                         is refused, and the write after it is taken - and the question
+                         where its edge is cannot be answered with a step of five
+                         seconds. No profile is needed.
       --verbose <0-3>    Logging: 0 silent (default), 1 log messages, 2 connections, 3 both
       --update           Check for updates
       --version          Show the version

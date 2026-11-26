@@ -15,7 +15,7 @@ applog_tests.swift 1 23bbc8ed4415a90b
 chain_tests.swift 26 03050919b1891f35
 chainhealth_tests.swift 15 840f9815374e3328
 chainstorage_tests.swift 16 7e8da7980629e295
-cli_tests.swift 115 64aff2de9f432ec0
+cli_tests.swift 127 0f27e4cf382fec04
 diagnostics_tests.swift 7 d5e786b25e42c07c
 dnscache_tests.swift 26 7e9566c5e88992bf
 dnsexit_tests.swift 34 67f89cd2e82a1654
@@ -27,7 +27,7 @@ dnsparser_tests.swift 87 e724d5ac16e67e67
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
 dnsprobe_tests.swift 18 f1e07e337fff2577
 dnsproviderbook_tests.swift 31 98c390ac8f0967d5
-dnsproviderrevival_tests.swift 94 4a07a5595b5e37e3
+dnsproviderrevival_tests.swift 106 5ab810f9b79d0517
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
 dnsremoteanswer_tests.swift 40 58c972bc404faf3e

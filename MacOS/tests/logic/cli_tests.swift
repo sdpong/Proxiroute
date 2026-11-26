@@ -45,6 +45,25 @@ t("verbose abc is rejected", err(["--profile", "w", "--verbose", "abc"])?.contai
 t("unknown option", err(["--profile", "w", "--nope"])?.contains("Unknown option '--nope'") == true)
 t("usage documents every option", ["--profile", "--list-profiles", "--verbose", "--update", "--version", "--help", "Ctrl+C", "--profile -"].allSatisfy { CLIArguments.usage.contains($0) })
 
+// ---- the interval between two writes of the two commands of the round 91
+//
+// The window that the refusal "configuration is stale" opens is a few
+// seconds wide, and the question where its edge is cannot be answered with
+// a step of five seconds. The interval is a number of seconds and it may be
+// a fraction of one.
+t("the write interval is five seconds by default", opts(["--dns-proxy-write-with-a-fresh-copy", "70"])?.writeEvery == 5)
+t("the write interval is taken", opts(["--dns-proxy-write-with-a-fresh-copy", "70", "--dns-proxy-write-every", "0.2"])?.writeEvery == 0.2)
+t("the write interval with =", opts(["--dns-proxy-write-every=0.5"])?.writeEvery == 0.5)
+t("the write interval alone needs no profile", opts(["--dns-proxy-write-every", "0.2"]) != nil)
+t("the write interval means the command line", CLIArguments.isCLI(["ProxiRoute", "--dns-proxy-write-every", "0.2"]))
+t("the write interval with = means the command line", CLIArguments.isCLI(["ProxiRoute", "--dns-proxy-write-every=0.5"]))
+t("the write interval needs a value", err(["--dns-proxy-write-every"])?.contains("requires a value") == true)
+t("the write interval followed by another option has no value", err(["--dns-proxy-write-every", "--verbose", "2"])?.contains("requires a value") == true)
+t("a write interval below 0.05 is rejected", err(["--dns-proxy-write-every", "0.01"])?.contains("between 0.05 and 60") == true)
+t("a write interval above 60 is rejected", err(["--dns-proxy-write-every", "90"])?.contains("between 0.05 and 60") == true)
+t("a write interval that is not a number is rejected", err(["--dns-proxy-write-every", "abc"])?.contains("between 0.05 and 60") == true)
+t("the usage documents the write interval", CLIArguments.usage.contains("--dns-proxy-write-every"))
+
 // ---- profiles
 func json(_ o: Any) -> Data { try! JSONSerialization.data(withJSONObject: o) }
 let proxyA: [String: Any] = ["id": "p1", "name": "a", "type": "socks5", "host": "127.0.0.1", "port": 1080, "sendDomain": false]
