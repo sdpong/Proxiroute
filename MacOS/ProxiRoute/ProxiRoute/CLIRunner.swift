@@ -286,9 +286,12 @@ enum CLI {
                     manager.saveToPreferences { _ in }
                 }
             },
-            done: { results, refused in
+            done: { results, refused, words in
                 if refused {
                     say("The system would not read or write the entry of the DNS proxy: nothing was tried.")
+                    if let words {
+                        say("  what the system said: \(words)")
+                    }
                 }
                 for step in [DNSProviderRevival.Step.writeTheEntryOn,
                              .turnItOffAndOn,

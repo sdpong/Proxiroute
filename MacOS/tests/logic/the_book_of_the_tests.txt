@@ -27,7 +27,7 @@ dnsparser_tests.swift 87 e724d5ac16e67e67
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
 dnsprobe_tests.swift 18 f1e07e337fff2577
 dnsproviderbook_tests.swift 31 98c390ac8f0967d5
-dnsproviderrevival_tests.swift 56 d7f9cfdf15edc740
+dnsproviderrevival_tests.swift 77 38857b85beb8736b
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
 dnsremoteanswer_tests.swift 40 58c972bc404faf3e

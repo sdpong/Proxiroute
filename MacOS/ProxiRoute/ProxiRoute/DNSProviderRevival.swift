@@ -113,12 +113,49 @@ enum DNSProviderRevival {
     // the step that does both.
     static let waitBetweenTheTwoWrites: TimeInterval = 2
 
+    // What the system said, in its own words and with the numbers that go
+    // with them.
+    //
+    // "permission denied" on its own does not say who refused and why: every
+    // refusal of the system of the network extensions says that. The domain
+    // and the code say which refusal it was, and the error that is under it
+    // says what the system was doing when it refused.
+    //
+    // It was measured on the twenty sixth of November 2026 on this machine:
+    // the system refused the write of the entry of the dns proxy with
+    // "permission denied", for four seconds, right after the network of the
+    // machine came back.
+    static func whatTheSystemSaid(_ error: Error?) -> String {
+        guard let error else { return "the system did not say why" }
+        let ns = error as NSError
+        var text = "\(error.localizedDescription) [domain: \(ns.domain), code: \(ns.code)"
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            text += ", under: \(underlying.domain) \(underlying.code) \"\(underlying.localizedDescription)\""
+        }
+        text += "]"
+        return text
+    }
+
     // Which step comes next when the steps are tried one after the other.
     //
-    // The steps are tried in the order they are written down, and a step
-    // that was tried is not tried again.
-    static func nextStep(after results: [Step: Result]) -> Step? {
-        for step in allSteps {
+    // The steps that are given are tried in the order they are given. That is
+    // the whole point of the parameter: a chance that names one step has to
+    // try that step, and not the first step of the list of all of them.
+    //
+    // It was not so, and the chance of the app named the step it wanted to
+    // try: the app gives one step at a time (the first chance writes the
+    // entry on again, the second one turns it off and on, the third one takes
+    // it out and puts it back), and the walk of the steps started at the first
+    // of the list every time. So the second and the third chance tried
+    // nothing at all: the walk found the first step of the list, that step was
+    // not the one that was asked for, and the chance said "the provider did
+    // not come back" without asking anybody anything. The app said it as a
+    // failure of the provider, and it was a failure of the program.
+    //
+    // A step that was tried is not tried again.
+    static func nextStep(after results: [Step: Result],
+                          among steps: [Step] = DNSProviderRevival.allSteps) -> Step? {
+        for step in steps {
             if results[step] == nil { return step }
         }
         return nil
@@ -169,21 +206,31 @@ enum DNSProviderRevival {
     // refused: true when the system would not read or write the entry.
     // Nothing was tried then, the entry was not touched, and the chance is
     // not a failed chance - the app gives it again at the next look.
+    //
+    // readTheEntry and doTheStep are the two doors into the system. They are
+    // given here so that the walk of the steps can be looked at without a
+    // machine: the question "does a chance try the step it names" is the
+    // question that was answered wrong for two rounds, and it has to be
+    // answerable without one.
     static func bringItBack(extensionIdentifier: String,
                              buildTheProtocol: @escaping () -> NEDNSProxyProviderProtocol?,
                              steps: [Step] = DNSProviderRevival.allSteps,
                              waitForTheProvider: @escaping () -> Bool,
                              writeOff: (() -> Void)? = nil,
-                             done: @escaping ([Step: Result], Bool) -> Void) {
+                             readTheEntry: (@escaping (Error?) -> Void) -> Void = { then in
+                                 NEDNSProxyManager.shared().loadFromPreferences { error in then(error) }
+                             },
+                             doTheStep: ((Step, @escaping (Bool, String?) -> Void) -> Void)? = nil,
+                             done: @escaping ([Step: Result], Bool, String?) -> Void) {
         let manager = NEDNSProxyManager.shared()
-        manager.loadFromPreferences { error in
+        readTheEntry { error in
             guard error == nil else {
                 // The system would not let the entry be read: the
                 // configuration of the network extensions is in the hands of
                 // somebody else right now.
-                let message = error?.localizedDescription ?? "the system did not say why"
+                let message = whatTheSystemSaid(error)
                 AppLog.write("the entry of the dns proxy could not be read for the chance: \(message)", level: "WARN")
-                done([:], true)
+                done([:], true, message)
                 return
             }
             // The protocol that is written into the system is the one the
@@ -193,17 +240,24 @@ enum DNSProviderRevival {
             let protocolToWrite = buildTheProtocol() ?? manager.providerProtocol
             var results: [Step: Result] = [:]
             var refused = false
+            // What the system said when it refused, if it refused.
+            var theWords: String?
 
-            func tryStep(_ step: Step, and then: @escaping () -> Void) {
+            let act: (Step, @escaping (Bool, String?) -> Void) -> Void = doTheStep ?? { step, then in
                 perform(step: step,
                         manager: manager,
                         protocolToWrite: protocolToWrite,
-                        extensionIdentifier: extensionIdentifier) { written in
+                        extensionIdentifier: extensionIdentifier, done: then)
+            }
+
+            func tryStep(_ step: Step, and then: @escaping () -> Void) {
+                act(step) { written, words in
                     guard written else {
                         // The system would not write the entry: nothing was
                         // tried, and the next step would be refused as well.
                         results[step] = .theSystemRefused
                         refused = true
+                        theWords = words
                         then()
                         return
                     }
@@ -217,24 +271,26 @@ enum DNSProviderRevival {
                 guard !refused else {
                     // The entry was not touched, and the machine is where it
                     // was: the chance comes again at the next look.
-                    done(results, true)
+                    done(results, true, theWords)
                     return
                 }
-                guard let step = nextStep(after: results), steps.contains(step) else {
+                // The steps that are given are the steps that are tried, and
+                // they are tried in the order they are given.
+                guard let step = nextStep(after: results, among: steps) else {
                     // The provider is not there and the steps did not bring it
                     // back: the entry goes off again, and the machine asks
                     // the resolver of the network.
                     writeOff?()
-                    done(results, false)
+                    done(results, false, theWords)
                     return
                 }
                 tryStep(step) {
                     if refused {
-                        done(results, true)
+                        done(results, true, theWords)
                         return
                     }
                     if results[step] == .theProviderIsBack {
-                        done(results, false)
+                        done(results, false, theWords)
                         return
                     }
                     stepByStep()
@@ -250,51 +306,54 @@ enum DNSProviderRevival {
                                 manager: NEDNSProxyManager,
                                 protocolToWrite: NEDNSProxyProviderProtocol?,
                                 extensionIdentifier: String,
-                                done: @escaping (Bool) -> Void) {
+                                done: @escaping (Bool, String?) -> Void) {
         switch step {
         case .writeTheEntryOn:
-            guard let proto = protocolToWrite else { done(false); return }
+            guard let proto = protocolToWrite else { done(false, nil); return }
             manager.providerProtocol = proto
             manager.isEnabled = true
             manager.saveToPreferences { error in
+                let words = error.map { whatTheSystemSaid($0) }
                 if let error {
-                    AppLog.write("the entry of the dns proxy could not be written on again: \(error.localizedDescription)", level: "WARN")
+                    AppLog.write("the entry of the dns proxy could not be written on again: \(words ?? "")", level: "WARN")
                 }
-                done(error == nil)
+                done(error == nil, words)
             }
         case .turnItOffAndOn:
-            guard let proto = protocolToWrite else { done(false); return }
+            guard let proto = protocolToWrite else { done(false, nil); return }
             manager.isEnabled = false
             manager.saveToPreferences { error in
                 if let error {
-                    AppLog.write("the entry of the dns proxy could not be turned off for the chance: \(error.localizedDescription)", level: "WARN")
+                    AppLog.write("the entry of the dns proxy could not be turned off for the chance: \(whatTheSystemSaid(error))", level: "WARN")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitBetweenTheTwoWrites) {
                     manager.providerProtocol = proto
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
+                        let words = error.map { whatTheSystemSaid($0) }
                         if let error {
-                            AppLog.write("the entry of the dns proxy could not be written on again: \(error.localizedDescription)", level: "WARN")
+                            AppLog.write("the entry of the dns proxy could not be written on again: \(words ?? "")", level: "WARN")
                         }
-                        done(error == nil)
+                        done(error == nil, words)
                     }
                 }
             }
         case .takeItOutAndPutItBack:
             manager.removeFromPreferences { error in
                 if let error {
-                    AppLog.write("the entry of the dns proxy could not be taken out for the chance: \(error.localizedDescription)", level: "WARN")
+                    AppLog.write("the entry of the dns proxy could not be taken out for the chance: \(whatTheSystemSaid(error))", level: "WARN")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitBetweenTheTwoWrites) {
-                    guard let proto = protocolToWrite else { done(false); return }
+                    guard let proto = protocolToWrite else { done(false, nil); return }
                     manager.providerProtocol = proto
                     manager.localizedDescription = "ProxiRoute DNS"
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
+                        let words = error.map { whatTheSystemSaid($0) }
                         if let error {
-                            AppLog.write("the entry of the dns proxy could not be written into the system again: \(error.localizedDescription)", level: "WARN")
+                            AppLog.write("the entry of the dns proxy could not be written into the system again: \(words ?? "")", level: "WARN")
                         }
-                        done(error == nil)
+                        done(error == nil, words)
                     }
                 }
             }

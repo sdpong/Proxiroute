@@ -107,6 +107,162 @@ check(DNSProviderRevival.step(forChance: 7) == .turnItOffAndOn,
 check(DNSProviderRevival.step(forChance: 0) != DNSProviderRevival.step(forChance: 1),
       "two chances in a row do not try the same step")
 
+// ---------------------------------------------------------------- the step that is named is the step that is tried
+
+// The chance of the app names the step it wants to try, and that step has to
+// be the one that is tried. The walk of the steps used to start at the first
+// step of the list of all of them every time, so the second and the third
+// chance of the app tried nothing at all and said "the provider did not come
+// back" without asking anybody anything.
+check(DNSProviderRevival.nextStep(after: [:], among: [.turnItOffAndOn]) == .turnItOffAndOn,
+      "a chance that names the second step tries the second step")
+check(DNSProviderRevival.nextStep(after: [:], among: [.takeItOutAndPutItBack]) == .takeItOutAndPutItBack,
+      "a chance that names the third step tries the third step")
+check(DNSProviderRevival.nextStep(after: [:], among: [.takeItOutAndPutItBack, .writeTheEntryOn]) == .takeItOutAndPutItBack,
+      "the steps that are given are tried in the order they are given")
+check(DNSProviderRevival.nextStep(after: [.turnItOffAndOn: .theProviderIsNotBack],
+                                  among: [.turnItOffAndOn, .writeTheEntryOn]) == .writeTheEntryOn,
+      "a step that was tried is not tried again, and the next one of the list comes")
+check(DNSProviderRevival.nextStep(after: [.turnItOffAndOn: .theProviderIsNotBack],
+                                  among: [.turnItOffAndOn]) == nil,
+      "one step that was tried: there is nothing left to try")
+
+// The chance itself, without a machine: the step that is named has to be the
+// step that is acted upon.
+//
+// This is the test that would have found the mistake of the two rounds before:
+// the chance named the second step, nothing was tried, and the app said "the
+// provider did not come back".
+var triedSteps: [DNSProviderRevival.Step] = []
+var toldResults: [DNSProviderRevival.Result] = []
+var toldRefused: Bool?
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.turnItOffAndOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(true, nil)
+    },
+    done: { results, refused, _ in
+        toldResults = Array(results.values)
+        toldRefused = refused
+    })
+check(triedSteps == [.turnItOffAndOn],
+      "a chance that names the second step acts on the second step")
+check(toldResults == [.theProviderIsNotBack],
+      "the step that was tried is the one that is told about")
+check(toldRefused == false,
+      "a step that was tried and did not work is not a refusal of the system")
+
+// The same chance with the third step.
+triedSteps = []
+toldResults = []
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.takeItOutAndPutItBack],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(true, nil)
+    },
+    done: { results, refused, _ in
+        toldResults = Array(results.values)
+        toldRefused = refused
+    })
+check(triedSteps == [.takeItOutAndPutItBack],
+      "a chance that names the third step acts on the third step")
+
+// The chance that names the first step acts on the first step.
+triedSteps = []
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { true },
+    readTheEntry: { then in then(nil) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(true, nil)
+    },
+    done: { _, _, _ in })
+check(triedSteps == [.writeTheEntryOn],
+      "a chance that names the first step acts on the first step")
+
+// A chance with all three steps tries them one after the other.
+triedSteps = []
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(true, nil)
+    },
+    done: { _, _, _ in })
+check(triedSteps == [.writeTheEntryOn, .turnItOffAndOn, .takeItOutAndPutItBack],
+      "a chance with all three steps tries all three of them, one after the other")
+
+// A chance that names one step does not try the other two.
+triedSteps = []
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.turnItOffAndOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(true, nil)
+    },
+    done: { _, _, _ in })
+check(triedSteps.count == 1,
+      "a chance that names one step tries one step only")
+
+// The system that refuses: nothing is tried, and the chance says so.
+triedSteps = []
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(false, "the system said no")
+    },
+    done: { _, refused, _ in toldRefused = refused })
+check(triedSteps == [.writeTheEntryOn],
+      "a step that the system refuses is still the step that was tried")
+check(toldRefused == true,
+      "a step that the system refuses is a refusal of the system and not a failure of the provider")
+
+// The entry that cannot be read: nothing is tried at all.
+triedSteps = []
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(NSError(domain: "the test", code: 1)) },
+    doTheStep: { step, then in
+        triedSteps.append(step)
+        then(true, nil)
+    },
+    done: { _, refused, _ in toldRefused = refused })
+check(triedSteps.isEmpty,
+      "an entry that cannot be read is not tried at all")
+check(toldRefused == true,
+      "an entry that cannot be read is a refusal of the system")
+
 // ---------------------------------------------------------------- when a chance is due
 
 let now = Date()
@@ -249,6 +405,25 @@ check(revival.contains("could not be written on again"),
       "the revival says what the system answered when it would not write the entry")
 check(revival.contains("theSystemRefused"),
       "the refusal of the system is an answer of its own")
+// The walk of the steps is over the steps that are given: that is the line
+// that was wrong for two rounds.
+check(revival.contains("nextStep(after: results, among: steps)"),
+      "the walk of the steps is over the steps that are given")
+check(!revival.contains("nextStep(after: results), steps.contains(step)"),
+      "the walk of the steps does not start at the first step of the list of all of them")
+
+// ---------------------------------------------------------------- the words of the system
+
+// What the system said, in its own words and with the numbers that go with
+// them. "permission denied" alone does not say who refused.
+let refusedByTheSystem = NSError(domain: NSPOSIXErrorDomain, code: 13, userInfo: [:])
+let said = DNSProviderRevival.whatTheSystemSaid(refusedByTheSystem)
+check(said.contains("Permission denied"),
+      "the words of the system are said as the system said them")
+check(said.contains("NSPOSIXErrorDomain") && said.contains("code: 13"),
+      "the words of the system come with the numbers that go with them")
+check(DNSProviderRevival.whatTheSystemSaid(nil).contains("did not say why"),
+      "a system that did not say why is said so")
 
 // ---------------------------------------------------------------- the way out is on the command line too
 

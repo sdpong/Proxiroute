@@ -2693,7 +2693,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             buildTheProtocol: { [weak self] in self?.dnsProxyProtocol() },
             steps: [step],
             waitForTheProvider: { DNSProxyProbe.waitForTheProvider(timeout: DNSProviderRevival.waitForTheProvider) },
-            done: { [weak self] results, refused in
+            done: { [weak self] results, refused, words in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     if refused {
@@ -2702,7 +2702,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         // this is not a failed chance. The wait does not grow
                         // and the step does not change - the chance comes
                         // again at the next look of the entry.
-                        AppLog.write("the system would not let the entry of the dns proxy be written on again: the chance comes again at the next look", level: "WARN")
+                        let said = words.map { " (the system said: \($0))" } ?? ""
+                        AppLog.write("the system would not let the entry of the dns proxy be written on again: the chance comes again at the next look\(said)", level: "WARN")
                         self.addLog("WARN", L10n.t("The system would not let the entry of the DNS proxy be written on again. The chance comes again."))
                         self.lastProviderChanceAt = nil
                         return
