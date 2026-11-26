@@ -1,4 +1,5 @@
 import Foundation
+import NetworkExtension
 
 // The way out of a hold that has no way out.
 //
@@ -141,8 +142,8 @@ DNSProviderRevival.bringItBack(
     buildTheProtocol: { nil },
     steps: [.turnItOffAndOn],
     waitForTheProvider: { false },
-    readTheEntry: { then in then(nil) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(true, nil)
     },
@@ -166,8 +167,8 @@ DNSProviderRevival.bringItBack(
     buildTheProtocol: { nil },
     steps: [.takeItOutAndPutItBack],
     waitForTheProvider: { false },
-    readTheEntry: { then in then(nil) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(true, nil)
     },
@@ -185,8 +186,8 @@ DNSProviderRevival.bringItBack(
     buildTheProtocol: { nil },
     steps: [.writeTheEntryOn],
     waitForTheProvider: { true },
-    readTheEntry: { then in then(nil) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(true, nil)
     },
@@ -200,8 +201,8 @@ DNSProviderRevival.bringItBack(
     extensionIdentifier: "com.sdpong.proxiroute.extension",
     buildTheProtocol: { nil },
     waitForTheProvider: { false },
-    readTheEntry: { then in then(nil) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(true, nil)
     },
@@ -216,8 +217,8 @@ DNSProviderRevival.bringItBack(
     buildTheProtocol: { nil },
     steps: [.turnItOffAndOn],
     waitForTheProvider: { false },
-    readTheEntry: { then in then(nil) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(true, nil)
     },
@@ -233,8 +234,8 @@ DNSProviderRevival.bringItBack(
     buildTheProtocol: { nil },
     steps: [.writeTheEntryOn],
     waitForTheProvider: { false },
-    readTheEntry: { then in then(nil) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(false, "the system said no")
     },
@@ -252,8 +253,8 @@ DNSProviderRevival.bringItBack(
     buildTheProtocol: { nil },
     steps: [.writeTheEntryOn],
     waitForTheProvider: { false },
-    readTheEntry: { then in then(NSError(domain: "the test", code: 1)) },
-    doTheStep: { step, then in
+    readTheEntry: { then in then(NSError(domain: "the test", code: 1), nil) },
+    doTheStep: { step, _, then in
         triedSteps.append(step)
         then(true, nil)
     },
@@ -262,6 +263,140 @@ check(triedSteps.isEmpty,
       "an entry that cannot be read is not tried at all")
 check(toldRefused == true,
       "an entry that cannot be read is a refusal of the system")
+
+// ---------------------------------------------------------------- the copy that is written
+//
+// The round 90 caught the words of the system for a write that is refused:
+// "configuration is stale [domain: NEDNSProxyErrorDomain, code: 3]". The copy
+// of the entry that the app holds is not the current one: the system replaces
+// its configuration when the network of the machine changes, and the copy
+// that was read before that is stale for ever.
+//
+// So the entry is read again before every step, and the copy that is written
+// is the one that was read just before that step. Both are checked here,
+// without a machine.
+var reads = 0
+var writtenCopies: [String] = []
+func aCopy(_ name: String) -> NEDNSProxyProviderProtocol {
+    let p = NEDNSProxyProviderProtocol()
+    p.serverAddress = name
+    return p
+}
+
+// A chance that names one step reads the entry once, and writes the copy it
+// read.
+reads = 0
+writtenCopies = []
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.turnItOffAndOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in
+        reads += 1
+        then(nil, aCopy("the copy of the read \(reads)"))
+    },
+    doTheStep: { step, proto, then in
+        writtenCopies.append(proto?.serverAddress ?? "none")
+        then(true, nil)
+    },
+    done: { _, _, _ in })
+check(reads == 1,
+      "the entry is read once for a chance that names one step")
+check(writtenCopies == ["the copy of the read 1"],
+      "the copy that is written is the copy that was read")
+
+// A chance with three steps reads the entry three times, and every step is
+// done with the copy that was read just before it - not with the one that
+// was read at the beginning.
+reads = 0
+writtenCopies = []
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    waitForTheProvider: { false },
+    readTheEntry: { then in
+        reads += 1
+        then(nil, aCopy("the copy of the read \(reads)"))
+    },
+    doTheStep: { step, proto, then in
+        writtenCopies.append(proto?.serverAddress ?? "none")
+        then(true, nil)
+    },
+    done: { _, _, _ in })
+check(reads == 3,
+      "the entry is read again before every step")
+check(writtenCopies == ["the copy of the read 1",
+                         "the copy of the read 2",
+                         "the copy of the read 3"],
+      "every step is done with the copy that was read just before it")
+
+// The protocol of the app is the one that is written when the app has one:
+// the copy of the entry is the one to write when the app has nothing to say.
+writtenCopies = []
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { aCopy("the protocol of the app") },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in
+        reads += 1
+        then(nil, aCopy("the copy of the read \(reads)"))
+    },
+    doTheStep: { step, proto, then in
+        writtenCopies.append(proto?.serverAddress ?? "none")
+        then(true, nil)
+    },
+    done: { _, _, _ in })
+check(writtenCopies == ["the protocol of the app"],
+      "the protocol of the app is the one that is written when the app has one")
+
+// ---------------------------------------------------------------- what the system said in the first half of a step
+//
+// The round 90 found that the refusal of the first half of a step was thrown
+// away: the step was told to the caller as if the system had said nothing,
+// and the caller said that the step worked. The words of the system are
+// told to the caller now, whatever came of the step.
+var toldWords: String?
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
+        then(true, "the system said something in the first half of the step")
+    },
+    done: { _, refused, words in
+        toldRefused = refused
+        toldWords = words
+    })
+check(toldRefused == false,
+      "a step that worked is not a refusal of the system")
+check(toldWords == "the system said something in the first half of the step",
+      "the words of the system are told to the caller even when the step worked")
+
+// And the refusal of the whole step is told as well.
+toldWords = nil
+toldRefused = nil
+DNSProviderRevival.bringItBack(
+    extensionIdentifier: "com.sdpong.proxiroute.extension",
+    buildTheProtocol: { nil },
+    steps: [.writeTheEntryOn],
+    waitForTheProvider: { false },
+    readTheEntry: { then in then(nil, nil) },
+    doTheStep: { step, _, then in
+        then(false, "configuration is stale [domain: NEDNSProxyErrorDomain, code: 3]")
+    },
+    done: { _, refused, words in
+        toldRefused = refused
+        toldWords = words
+    })
+check(toldRefused == true,
+      "a step that the system refuses is a refusal of the system")
+check(toldWords == "configuration is stale [domain: NEDNSProxyErrorDomain, code: 3]",
+      "the words of the system are told to the caller when the system refuses")
 
 // ---------------------------------------------------------------- when a chance is due
 
@@ -411,6 +546,20 @@ check(revival.contains("nextStep(after: results, among: steps)"),
       "the walk of the steps is over the steps that are given")
 check(!revival.contains("nextStep(after: results), steps.contains(step)"),
       "the walk of the steps does not start at the first step of the list of all of them")
+// The entry is read again before every step, and the copy that is written is
+// the one that was read: the copy that is not the current one is refused with
+// "configuration is stale".
+check(revival.contains("readTheEntry { error, copy in"),
+      "the entry is read again before every step")
+check(revival.contains("buildTheProtocol() ?? copy"),
+      "the copy that is written is the copy that was read")
+check(!revival.contains("let protocolToWrite = buildTheProtocol() ?? manager.providerProtocol"),
+      "the copy of the entry is not read once and kept for all the steps")
+// The words of the system in the first half of a step are not thrown away.
+check(revival.contains("let offWords = error.map { whatTheSystemSaid($0) }"),
+      "the words of the system are kept when the first half of a step is refused")
+check(revival.contains("let outWords = error.map { whatTheSystemSaid($0) }"),
+      "the words of the system are kept when the entry is taken out")
 
 // ---------------------------------------------------------------- the words of the system
 
@@ -439,5 +588,13 @@ check(cliRunner.contains("DNSProviderRevival.bringItBack("),
 // give the steps of its own, so the whole list of them is tried.
 check(!cliRunner.contains("steps: ["),
       "the command line tries the three steps one after the other")
+// The two halves of the comparison of the round 91: the copy that is held,
+// and the copy that is read again.
+check(cliArguments.contains("--dns-proxy-write-with-the-old-copy"),
+      "the command line can write the entry with the copy that is held")
+check(cliArguments.contains("--dns-proxy-write-with-a-fresh-copy"),
+      "the command line can write the entry with a copy that is read again")
+check(cliRunner.contains("writeTheDNSEntryAfter(seconds:"),
+      "the command line does both of them")
 
 print("dns provider revival tests: ok")

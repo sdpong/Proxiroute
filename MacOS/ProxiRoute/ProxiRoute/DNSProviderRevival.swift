@@ -207,57 +207,97 @@ enum DNSProviderRevival {
     // Nothing was tried then, the entry was not touched, and the chance is
     // not a failed chance - the app gives it again at the next look.
     //
+    // The entry is read again before every step.
+    //
+    // It was not so, and the copy of the entry was read once, at the
+    // beginning, and every step used that one copy. The system replaces its
+    // configuration when the network of the machine changes, and the copy
+    // that was read before that is not the current one any more: a write
+    // with it is refused with "configuration is stale [domain:
+    // NEDNSProxyErrorDomain, code: 3]".
+    //
+    // That refusal is not about the machine, and it does not last for ever: it
+    // was measured on the twenty sixth of November 2026 that the window of it
+    // is about five seconds wide, and that the very same copy is taken again
+    // when the system puts its configuration back. Reading the entry again is
+    // not immunity - it is the difference between a gap of thirty seconds and
+    // a gap of milliseconds. The entry is read again before every step.
+    //
+    // It was measured on the twenty sixth of November 2026 on this machine:
+    // the system said "configuration is stale" twice, both times when the
+    // copy that was written was read before the system had replaced its
+    // configuration.
+    //
     // readTheEntry and doTheStep are the two doors into the system. They are
     // given here so that the walk of the steps can be looked at without a
     // machine: the question "does a chance try the step it names" is the
     // question that was answered wrong for two rounds, and it has to be
-    // answerable without one.
+    // answerable without one. The door of the read is also the door that
+    // says how many times the entry is read, and it hands back the copy
+    // that was read; the door of the step is told the copy that is written.
     static func bringItBack(extensionIdentifier: String,
                              buildTheProtocol: @escaping () -> NEDNSProxyProviderProtocol?,
                              steps: [Step] = DNSProviderRevival.allSteps,
                              waitForTheProvider: @escaping () -> Bool,
                              writeOff: (() -> Void)? = nil,
-                             readTheEntry: (@escaping (Error?) -> Void) -> Void = { then in
-                                 NEDNSProxyManager.shared().loadFromPreferences { error in then(error) }
+                             readTheEntry: @escaping (@escaping (Error?, NEDNSProxyProviderProtocol?) -> Void) -> Void = { then in
+                                 let manager = NEDNSProxyManager.shared()
+                                 manager.loadFromPreferences { error in then(error, manager.providerProtocol) }
                              },
-                             doTheStep: ((Step, @escaping (Bool, String?) -> Void) -> Void)? = nil,
+                             doTheStep: ((Step, NEDNSProxyProviderProtocol?, @escaping (Bool, String?) -> Void) -> Void)? = nil,
                              done: @escaping ([Step: Result], Bool, String?) -> Void) {
         let manager = NEDNSProxyManager.shared()
-        readTheEntry { error in
-            guard error == nil else {
-                // The system would not let the entry be read: the
-                // configuration of the network extensions is in the hands of
-                // somebody else right now.
-                let message = whatTheSystemSaid(error)
-                AppLog.write("the entry of the dns proxy could not be read for the chance: \(message)", level: "WARN")
-                done([:], true, message)
-                return
-            }
-            // The protocol that is written into the system is the one the
-            // app has now: the policy and the list of the servers of the
-            // provider have to be the ones that are current. When the app
-            // has none to give, the one that is in the system is used.
-            let protocolToWrite = buildTheProtocol() ?? manager.providerProtocol
-            var results: [Step: Result] = [:]
-            var refused = false
-            // What the system said when it refused, if it refused.
-            var theWords: String?
+        var results: [Step: Result] = [:]
+        var refused = false
+        // What the system said when it refused, if it refused.
+        var theWords: String?
 
-            let act: (Step, @escaping (Bool, String?) -> Void) -> Void = doTheStep ?? { step, then in
-                perform(step: step,
-                        manager: manager,
-                        protocolToWrite: protocolToWrite,
-                        extensionIdentifier: extensionIdentifier, done: then)
-            }
+        // The step is done with the copy of the entry that was read just
+        // before it: the protocol that is written into the system is the one
+        // the system has now, and not the one it had before the network
+        // changed. The protocol of the app is the one that is written when
+        // the app has one: the policy and the list of the servers of the
+        // provider have to be the ones that are current.
+        let act: (Step, NEDNSProxyProviderProtocol?, @escaping (Bool, String?) -> Void) -> Void = doTheStep ?? { step, proto, then in
+            perform(step: step,
+                    manager: manager,
+                    protocolToWrite: proto,
+                    extensionIdentifier: extensionIdentifier, done: then)
+        }
 
-            func tryStep(_ step: Step, and then: @escaping () -> Void) {
-                act(step) { written, words in
+        func tryStep(_ step: Step, and then: @escaping () -> Void) {
+            // The entry is read again before the step is tried. The copy
+            // that was read before is thrown away: the system can have
+            // replaced its configuration while the chance was waiting, and a
+            // write with a copy that is not the current one is refused with
+            // "configuration is stale".
+            readTheEntry { error, copy in
+                guard error == nil else {
+                    // The system would not let the entry be read: the
+                    // configuration of the network extensions is in the hands
+                    // of somebody else right now.
+                    let message = whatTheSystemSaid(error)
+                    AppLog.write("the entry of the dns proxy could not be read for the chance: \(message)", level: "WARN")
+                    refused = true
+                    theWords = message
+                    then()
+                    return
+                }
+                // The protocol that is written into the system is the one the
+                // app has now, or the one that was just read: the copy that
+                // was read before the network changed is not the current one
+                // any more.
+                let proto = buildTheProtocol() ?? copy
+                act(step, proto) { written, words in
+                    // The words of the system are kept whatever came of the
+                    // step: a step can work and still have been refused in
+                    // its first half, and that refusal has to be said.
+                    if let words { theWords = words }
                     guard written else {
                         // The system would not write the entry: nothing was
                         // tried, and the next step would be refused as well.
                         results[step] = .theSystemRefused
                         refused = true
-                        theWords = words
                         then()
                         return
                     }
@@ -266,39 +306,39 @@ enum DNSProviderRevival {
                     then()
                 }
             }
+        }
 
-            func stepByStep() {
-                guard !refused else {
-                    // The entry was not touched, and the machine is where it
-                    // was: the chance comes again at the next look.
+        func stepByStep() {
+            guard !refused else {
+                // The entry was not touched, and the machine is where it
+                // was: the chance comes again at the next look.
+                done(results, true, theWords)
+                return
+            }
+            // The steps that are given are the steps that are tried, and
+            // they are tried in the order they are given.
+            guard let step = nextStep(after: results, among: steps) else {
+                // The provider is not there and the steps did not bring it
+                // back: the entry goes off again, and the machine asks the
+                // resolver of the network.
+                writeOff?()
+                done(results, false, theWords)
+                return
+            }
+            tryStep(step) {
+                if refused {
                     done(results, true, theWords)
                     return
                 }
-                // The steps that are given are the steps that are tried, and
-                // they are tried in the order they are given.
-                guard let step = nextStep(after: results, among: steps) else {
-                    // The provider is not there and the steps did not bring it
-                    // back: the entry goes off again, and the machine asks
-                    // the resolver of the network.
-                    writeOff?()
+                if results[step] == .theProviderIsBack {
                     done(results, false, theWords)
                     return
                 }
-                tryStep(step) {
-                    if refused {
-                        done(results, true, theWords)
-                        return
-                    }
-                    if results[step] == .theProviderIsBack {
-                        done(results, false, theWords)
-                        return
-                    }
-                    stepByStep()
-                }
+                stepByStep()
             }
-
-            stepByStep()
         }
+
+        stepByStep()
     }
 
     // Does one step to the system.
@@ -323,25 +363,39 @@ enum DNSProviderRevival {
             guard let proto = protocolToWrite else { done(false, nil); return }
             manager.isEnabled = false
             manager.saveToPreferences { error in
+                let offWords = error.map { whatTheSystemSaid($0) }
                 if let error {
-                    AppLog.write("the entry of the dns proxy could not be turned off for the chance: \(whatTheSystemSaid(error))", level: "WARN")
+                    AppLog.write("the entry of the dns proxy could not be turned off for the chance: \(offWords ?? "")", level: "WARN")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitBetweenTheTwoWrites) {
                     manager.providerProtocol = proto
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
-                        let words = error.map { whatTheSystemSaid($0) }
+                        let onWords = error.map { whatTheSystemSaid($0) }
                         if let error {
-                            AppLog.write("the entry of the dns proxy could not be written on again: \(words ?? "")", level: "WARN")
+                            AppLog.write("the entry of the dns proxy could not be written on again: \(onWords ?? "")", level: "WARN")
                         }
-                        done(error == nil, words)
+                        // Both halves of the step are said: the one that
+                        // turns the entry off and the one that turns it on
+                        // again.
+                        //
+                        // The refusal of the first half used to be thrown
+                        // away here: the step was told to the caller as if
+                        // the system had said nothing, and the caller said
+                        // that the step worked. The step can work - the
+                        // entry can be on and the provider can be there -
+                        // and the system can have refused the first half
+                        // all the same. That refusal is said now.
+                        let words = [offWords, onWords].compactMap { $0 }.joined(separator: " | ")
+                        done(error == nil, words.isEmpty ? nil : words)
                     }
                 }
             }
         case .takeItOutAndPutItBack:
             manager.removeFromPreferences { error in
+                let outWords = error.map { whatTheSystemSaid($0) }
                 if let error {
-                    AppLog.write("the entry of the dns proxy could not be taken out for the chance: \(whatTheSystemSaid(error))", level: "WARN")
+                    AppLog.write("the entry of the dns proxy could not be taken out for the chance: \(outWords ?? "")", level: "WARN")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitBetweenTheTwoWrites) {
                     guard let proto = protocolToWrite else { done(false, nil); return }
@@ -349,11 +403,14 @@ enum DNSProviderRevival {
                     manager.localizedDescription = "ProxiRoute DNS"
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
-                        let words = error.map { whatTheSystemSaid($0) }
+                        let onWords = error.map { whatTheSystemSaid($0) }
                         if let error {
-                            AppLog.write("the entry of the dns proxy could not be written into the system again: \(words ?? "")", level: "WARN")
+                            AppLog.write("the entry of the dns proxy could not be written into the system again: \(onWords ?? "")", level: "WARN")
                         }
-                        done(error == nil, words)
+                        // Both halves of the step are said, the one that takes
+                        // the entry out and the one that puts it back.
+                        let words = [outWords, onWords].compactMap { $0 }.joined(separator: " | ")
+                        done(error == nil, words.isEmpty ? nil : words)
                     }
                 }
             }

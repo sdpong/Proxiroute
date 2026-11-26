@@ -2709,6 +2709,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         return
                     }
                     self.providerChances += 1
+                    if let words {
+                        // The system refused something while the step was
+                        // tried: the words of the system are written down,
+                        // because they are the only sign of what the system
+                        // did, and the step can still have worked.
+                        AppLog.write("the system said something while the step \(step) was tried: \(words)", level: "WARN")
+                    }
                     if results[step] == .theProviderIsBack {
                         // The provider is there. But the provider being there
                         // is not enough: the machine has to be able to get an

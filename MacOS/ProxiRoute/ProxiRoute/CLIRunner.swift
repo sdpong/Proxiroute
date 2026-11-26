@@ -161,6 +161,21 @@ enum CLI {
             exit(0)
         }
 
+        // The entry of the dns proxy is written with a copy that is read now,
+        // and the system is asked what it says. The two commands are the two
+        // halves of one comparison: the copy that is held, and the copy that
+        // is read again just before the write.
+        if options.writeTheDNSEntryWithTheOldCopy > 0 {
+            writeTheDNSEntryAfter(seconds: options.writeTheDNSEntryWithTheOldCopy, fresh: false)
+            RunLoop.main.run(until: Date().addingTimeInterval(650))
+            exit(0)
+        }
+        if options.writeTheDNSEntryWithAFreshCopy > 0 {
+            writeTheDNSEntryAfter(seconds: options.writeTheDNSEntryWithAFreshCopy, fresh: true)
+            RunLoop.main.run(until: Date().addingTimeInterval(650))
+            exit(0)
+        }
+
         // the log view only reads: it does not control the extension, so it does
         // not have to wait for the app to be closed
         if options.followLog {
@@ -289,9 +304,12 @@ enum CLI {
             done: { results, refused, words in
                 if refused {
                     say("The system would not read or write the entry of the DNS proxy: nothing was tried.")
-                    if let words {
-                        say("  what the system said: \(words)")
-                    }
+                }
+                // The words of the system are said whatever came of the
+                // chance: a step can work and still have been refused in its
+                // first half, and that refusal has to be said.
+                if let words {
+                    say("  what the system said: \(words)")
                 }
                 for step in [DNSProviderRevival.Step.writeTheEntryOn,
                              .turnItOffAndOn,
@@ -311,6 +329,107 @@ enum CLI {
                 }
                 exit(0)
             })
+    }
+
+    // Writes the entry of the dns proxy with the copy that is read now, and
+    // says what the system said.
+    //
+    //   --dns-proxy-write-with-the-old-copy <seconds>
+    //   --dns-proxy-write-with-a-fresh-copy <seconds>
+    //
+    // The entry is read once, the copy is held for the number of seconds,
+    // and the entry is written again - every five seconds, so that the moment
+    // when the system starts to refuse is seen.
+    //
+    // The two commands are the two halves of one comparison. The first one
+    // writes the copy that was read at the beginning, the second one reads
+    // the entry again just before every write. The system replaces its
+    // configuration when the network of the machine changes, and a copy that
+    // is not the current one is refused with "configuration is stale" - but
+    // not for ever: the window of that refusal was measured at about five
+    // seconds, and the very same copy is taken again when the system puts
+    // its configuration back.
+    //
+    // It was measured on the twenty sixth of November 2026 on this machine:
+    // the old copy was refused, the fresh copy was taken, in the same
+    // seconds, with the network of the machine changed in between.
+    private static func writeTheDNSEntryAfter(seconds: Int, fresh: Bool) {
+        let manager = NEDNSProxyManager.shared()
+        let every = 5
+        let deadline = Date().addingTimeInterval(TimeInterval(seconds))
+        var attempts = 0
+        var accepted = 0
+        // The copy that is held. In the first command this is the one that is
+        // written again and again; in the second one it is only the copy that
+        // says what the system had at the beginning.
+        var heldCopy: NEDNSProxyProviderProtocol?
+
+        func stamp() -> String {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss.SSS"
+            return f.string(from: Date())
+        }
+
+        // Everything happens on the main queue: the waits are waits of the
+        // main queue, and the counters are the counters of the main queue.
+        func step() {
+            if Date() >= deadline {
+                say("Done: \(attempts) write(s), \(accepted) taken, \(attempts - accepted) refused.")
+                exit(0)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(every)) {
+                attempts += 1
+                let moment = stamp()
+                let write = { (proto: NEDNSProxyProviderProtocol?) in
+                    guard let proto else {
+                        say("  [\(moment)] There is no protocol to write.")
+                        exit(1)
+                    }
+                    manager.providerProtocol = proto
+                    manager.isEnabled = true
+                    manager.saveToPreferences { error in
+                        DispatchQueue.main.async {
+                            if let error {
+                                say("  [\(moment)] The system refused the write: \(DNSProviderRevival.whatTheSystemSaid(error))")
+                            } else {
+                                accepted += 1
+                                say("  [\(moment)] The system took the write.")
+                            }
+                            step()
+                        }
+                    }
+                }
+                if fresh {
+                    manager.loadFromPreferences { error in
+                        DispatchQueue.main.async {
+                            if let error {
+                                say("  [\(moment)] The entry could not be read again: \(DNSProviderRevival.whatTheSystemSaid(error))")
+                                step()
+                                return
+                            }
+                            write(manager.providerProtocol)
+                        }
+                    }
+                } else {
+                    write(heldCopy)
+                }
+            }
+        }
+
+        manager.loadFromPreferences { error in
+            DispatchQueue.main.async {
+                if let error {
+                    say("The entry of the DNS proxy could not be read: \(DNSProviderRevival.whatTheSystemSaid(error))")
+                    exit(1)
+                }
+                heldCopy = manager.providerProtocol
+                say("The entry of the DNS proxy was read at \(stamp()). The copy is held for \(seconds) second(s).")
+                say(fresh
+                    ? "The entry is read again before every write."
+                    : "The copy that was read is written again and again.")
+                step()
+            }
+        }
     }
 
     private static func listProfiles() {

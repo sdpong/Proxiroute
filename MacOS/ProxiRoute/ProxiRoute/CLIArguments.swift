@@ -12,6 +12,8 @@ struct CLIOptions: Equatable {
     var takeTheDNSEntryAway = false
     var turnTheDNSEntryOff = false
     var bringTheDNSProxyBack = false
+    var writeTheDNSEntryWithTheOldCopy = 0
+    var writeTheDNSEntryWithAFreshCopy = 0
     var profile: String?    // a saved profile name, or "-" for standard input
     var verbose = 0         // 0 silent, 1 log messages, 2 connections, 3 both
 }
@@ -22,7 +24,7 @@ enum CLIParseResult: Equatable {
 }
 
 enum CLIArguments {
-    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--help", "-h", "-?"]
+    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--dns-proxy-write-with-the-old-copy", "--dns-proxy-write-with-a-fresh-copy", "--help", "-h", "-?"]
 
     // true when the process was started for the command line. a normal launch from
     // Finder or the Dock passes none of these, so it stays the GUI
@@ -53,6 +55,24 @@ enum CLIArguments {
             case "--take-the-dns-entry-away": o.takeTheDNSEntryAway = true
             case "--turn-the-dns-entry-off": o.turnTheDNSEntryOff = true
             case "--bring-the-dns-proxy-back": o.bringTheDNSProxyBack = true
+            case "--dns-proxy-write-with-the-old-copy", "--dns-proxy-write-with-a-fresh-copy":
+                let value: String
+                if let inline = inline {
+                    value = inline
+                } else if i + 1 < args.count, !(args[i + 1].hasPrefix("--")) {
+                    i += 1
+                    value = args[i]
+                } else {
+                    return .failure("\(arg) requires a value: the number of seconds. Use --help.")
+                }
+                guard let seconds = Int(value), seconds > 0, seconds <= 600 else {
+                    return .failure("\(arg) needs a number of seconds between 1 and 600.")
+                }
+                if arg == "--dns-proxy-write-with-the-old-copy" {
+                    o.writeTheDNSEntryWithTheOldCopy = seconds
+                } else {
+                    o.writeTheDNSEntryWithAFreshCopy = seconds
+                }
             case "--profile", "--verbose":
                 let value: String
                 if let inline = inline {
@@ -77,7 +97,8 @@ enum CLIArguments {
         }
         // running needs a profile, the other options stand on their own
         if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog
-             || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff || o.bringTheDNSProxyBack) && o.profile == nil {
+             || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff || o.bringTheDNSProxyBack
+             || o.writeTheDNSEntryWithTheOldCopy > 0 || o.writeTheDNSEntryWithAFreshCopy > 0) && o.profile == nil {
             return .failure("--profile is required. Use --help.")
         }
         return .run(o)
@@ -120,6 +141,21 @@ enum CLIArguments {
                          does this by itself every few minutes; the command does it now.
                          The tunnel is not touched, so the app may be running at the same
                          time.
+      --dns-proxy-write-with-the-old-copy <seconds>
+                         Read the entry of the dns proxy, hold that copy for the number of
+                         seconds, and write it again - the copy that was read, not a copy
+                         that is read again. The system says what it says. It is how the
+                         refusal "configuration is stale" is seen: the system replaces its
+                         configuration when the network changes, and a copy that is not
+                         the current one is refused while the system is in that state.
+                         The window of it was measured at about five seconds, and the
+                         very same copy is taken again when the system puts its
+                         configuration back - so the copy in hand is not stale for ever.
+      --dns-proxy-write-with-a-fresh-copy <seconds>
+                         The same, but the entry is read again just before every write.
+                         The two commands are the two halves of one comparison: what the
+                         system says to the copy that is not the current one, and what it
+                         says to the one that is.
       --verbose <0-3>    Logging: 0 silent (default), 1 log messages, 2 connections, 3 both
       --update           Check for updates
       --version          Show the version
