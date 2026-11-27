@@ -142,12 +142,23 @@ let viewModel = source("ProxiRouteViewModel.swift")
 let gui = source("ProxiRouteGUI.swift")
 let settings = source("DNSSettingsView.swift")
 let owner = source("NetworkConfigOwner.swift")
+// The rule that says what the entry of the dns proxy has to be is a type of
+// its own since the round 93, and the check of it looks there.
+let decision = source("DNSEntryDecision.swift")
 
 check(viewModel.contains("providerBook.note(providerAnswers: false"),
       "the app asks the book when the provider does not answer")
 check(viewModel.contains("providerBook.note(providerAnswers: true"),
       "the app asks the book when the provider answers")
-check(viewModel.contains("!providerBook.isHolding()"),
+// The book of the provider holds the entry off while the provider is not
+// there.
+//
+// The rule moved into a type of its own in the round 93: the app gives the
+// book of the provider to the type, and the type turns the hold into an
+// entry that goes off. Either shape is accepted - the rule has to be there.
+check((viewModel.contains("!providerBook.isHolding()")
+       || (viewModel.contains("providerIsHolding: self.providerBook.isHolding()")
+           && decision.contains("!providerIsHolding"))),
       "the entry is not written while the book holds it off")
 check(viewModel.contains("self?.checkTheDNSProxyAnswers()"),
       "the provider is asked even when the entry is off")

@@ -242,6 +242,11 @@ run_test dnsexit_tests.swift "$APP/DNSExitBook.swift" "$APP/AppLog.swift" "$APP/
 run_test dnsroadprobe_tests.swift "$APP/ExtensionRoadState.swift"
 run_test dnsroad_tests.swift
 run_test dnsroad_tls_tests.swift
+# The answer to the question of the entry of the dns proxy: whether it has to
+# be written on or written off. The answer used to be worked out before the
+# entry was read, and the write that followed it landed with an answer that
+# was already old. The answer is worked out at the moment of the write now.
+run_test dnsentrydecision_tests.swift "$APP/DNSEntryDecision.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift

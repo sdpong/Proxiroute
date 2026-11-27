@@ -603,7 +603,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         dnsOnHold = false
         dnsFallback.forget()
         providerBook.forget()
-        applyDNSProxy()
+        applyDNSProxy(from: "the switch")
     }
 
     // the DNS policy decides which names may become a proxy destination, which
@@ -772,12 +772,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The write is the other half of the same question: the entry comes back
     // when the system says it has taken it, and the time it takes is the time
     // the machine is without its way out to the names.
-    private func noteTheTimeOfTheWrite(from whereFrom: String, startedAt: Date, error: Error?) {
+    //
+    // What was written is said too, and who asked for it: the app writes the
+    // entry from several places, and the log has to say which one of them
+    // was the writer.
+    private func noteTheTimeOfTheWrite(from whereFrom: String, what: String, startedAt: Date, error: Error?) {
         let ms = milliseconds(since: startedAt)
         if let error {
-            AppLog.write("the dns proxy entry was written from \(whereFrom): the system said \(error.localizedDescription) after \(ms) ms", level: "ERROR")
+            AppLog.write("the dns proxy entry was written \(what) from \(whereFrom): the system said \(error.localizedDescription) after \(ms) ms", level: "ERROR")
         } else {
-            AppLog.write("the dns proxy entry was written from \(whereFrom): the system took it in \(ms) ms")
+            AppLog.write("the dns proxy entry was written \(what) from \(whereFrom): the system took it in \(ms) ms")
         }
     }
 
@@ -1491,7 +1495,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             sendTrafficLoggingToExtension(isTrafficLoggingEnabled)
             sendDNSPolicyToExtension()
         }
-        applyDNSProxy()
+        applyDNSProxy(from: "the profile")
         updatePollingState()
         // the rules of the new profile are the ones the agent has to wait for
         refreshUpstreamWaitFile()
@@ -1864,7 +1868,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // missed.
                 self.extensionReady = true
                 self.startProxy()
-                self.applyDNSProxy()
+                self.applyDNSProxy(from: "the extension")
                 return
             }
             // The extension that is in the system is not the one of this build,
@@ -2146,7 +2150,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // ad-hoc build gets a new signature every time it is made. A configuration that still
     // points at an older build is ignored by the system: the dns proxy provider is never
     // started, the ip -> name map stays empty, and every host name rule misses.
-    func applyDNSProxy(attempt: Int = 0) {
+    func applyDNSProxy(attempt: Int = 0, from whereFrom: String = "the write") {
         guard extensionReady else { return }
         // The DNS proxy is a provider of its own and not a part of the tunnel:
         // it answers the queries of the system and remembers which name belongs
@@ -2163,7 +2167,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the switch of the person says that the dns is wanted - the program
         // turned the entry off for a moment, and it turns it on again by
         // itself.
-        let enable = isDNSEnabled && !dnsOnHold && !providerBook.isHolding()
+        //
+        // What the entry has to be is decided when it is written, and not when
+        // the entry was read: the reading of the entry can take a second
+        // while the system is busy, and in that second the provider can go
+        // away and the app can decide that the entry goes off.
+        // See whatTheDNSEntryHasToBe().
+        //
         // The entry can be turned off by the system at any time, and it is
         // watched for as long as the person wants it.
         //
@@ -2220,8 +2230,22 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // second of November 2026, and it was the same door from the other
             // side: the first version of the hold could close the door and
             // could not open it.
+            // The decision is taken here, at the moment of the write, and not
+            // when the reading of the entry began: the reading can take a
+            // second while the system is busy, and in that second the
+            // provider can go away and the app can decide that the entry
+            // goes off.
+            //
+            // It was measured on the twenty seventh of November 2026 on this
+            // machine: the app decided at 07:04:25.002 that the entry goes
+            // off (the provider was not there and the machine had no name),
+            // and the write that was already on its way landed at
+            // 07:04:25.138 with the decision of before that, which said the
+            // opposite. The write that carried the new decision was refused:
+            // the system took the one that was on its way.
+            let enable = self.whatTheDNSEntryHasToBe()
             if enable || !ours {
-                self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt)
+                self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt, from: whereFrom)
                 return
             }
             // The entry is there and it has to be turned off.
@@ -2235,8 +2259,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 return
             }
             manager.isEnabled = false
+            let offStartedAt = Date()
             manager.saveToPreferences { error in
                 DispatchQueue.main.async {
+                    self.noteTheTimeOfTheWrite(from: whereFrom, what: "off", startedAt: offStartedAt, error: error)
                     if let error = error {
                         self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
                     } else {
@@ -2270,8 +2296,34 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             AppLog.write("the system did not answer about the dns proxy entry in five seconds: the entry is written without asking", level: "WARN")
             self.addLog("WARN", L10n.t("The system did not answer about the DNS proxy entry. It is written again without asking."))
             answered.written = true
-            self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt)
+            self.writeTheDNSProxyEntry(manager: manager, enable: self.whatTheDNSEntryHasToBe(), attempt: attempt, from: whereFrom)
         }
+    }
+
+    // What the entry of the dns proxy has to be: on, or off.
+    //
+    // It is read at the moment of the write, and not at the moment of the
+    // reading of the entry.
+    //
+    // The reading of the entry can take a second while the system is busy -
+    // it was seen to take 800 and 927 milliseconds on this machine - and in
+    // that second the provider can go away and the app can decide that the
+    // entry goes off. The decision that was taken before the reading is not
+    // the decision that is wanted at the moment of the write, and the write
+    // that lands with the old decision puts the entry in the state the app
+    // has just decided against.
+    //
+    // It was measured on the twenty seventh of November 2026 on this machine:
+    // the app decided at 06:54:55.150 that the entry goes off, and the write
+    // that was already on its way landed at 06:54:55.234 with the decision
+    // of 06:54:55.155. The entry was written on and it stayed on for thirty
+    // one seconds with no provider behind it.
+    private func whatTheDNSEntryHasToBe() -> Bool {
+        DNSEntryDecision.whatTheEntryHasToBe(askedNow: {
+            DNSEntryDecision.State(isDNSEnabled: self.isDNSEnabled,
+                                   dnsOnHold: self.dnsOnHold,
+                                   providerIsHolding: self.providerBook.isHolding())
+        })
     }
 
     // Writes the entry of the dns proxy into the system.
@@ -2279,7 +2331,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // It does not read the system first: writing the entry does not need to
     // know what is in the system, and the system does not always answer when
     // it is asked about it.
-    private func writeTheDNSProxyEntry(manager: NEDNSProxyManager, enable: Bool, attempt: Int) {
+    private func writeTheDNSProxyEntry(manager: NEDNSProxyManager, enable: Bool, attempt: Int, from whereFrom: String) {
         let proto = dnsProxyProtocol()
         manager.providerProtocol = proto
         manager.localizedDescription = "ProxiRoute DNS"
@@ -2287,7 +2339,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let writeStartedAt = Date()
         manager.saveToPreferences { error in
             DispatchQueue.main.async {
-                self.noteTheTimeOfTheWrite(from: "the write", startedAt: writeStartedAt, error: error)
+                self.noteTheTimeOfTheWrite(from: whereFrom, what: enable ? "on" : "off", startedAt: writeStartedAt, error: error)
                 if let error = error {
                     // The system refuses the configuration while the
                     // extension is still waiting for its approval, and it
@@ -2297,7 +2349,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     // that names a host misses.
                     if attempt < 12 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                            self.applyDNSProxy(attempt: attempt + 1)
+                            self.applyDNSProxy(attempt: attempt + 1, from: whereFrom)
                         }
                         return
                     }
@@ -2545,12 +2597,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     } else {
                         self.addLog("INFO", L10n.t("The DNS proxy entry was taken away by the system. It is written again, so host names are known again."))
                     }
-                    self.applyDNSProxy()
+                    self.applyDNSProxy(from: "the check")
                 }
             case .writeItOff:
                 DispatchQueue.main.async {
                     self.addLog("INFO", L10n.t("The DNS proxy entry was taken away by the system. It is written again, and it stays off until the way out works again."))
-                    self.applyDNSProxy()
+                    self.applyDNSProxy(from: "the check")
                 }
             }
         }
@@ -2605,7 +2657,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 guard now.timeIntervalSince(self.lastDNSRewriteAt) > self.dnsRewriteInterval else { return }
                 self.lastDNSRewriteAt = now
                 self.addLog("INFO", L10n.t("The DNS proxy was not called by the system. It is being written again, so host names are known again."))
-                self.applyDNSProxy()
+                self.applyDNSProxy(from: "the rewrite")
             }
         }
     }
@@ -2738,7 +2790,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         self.providerChancesThatFailed += 1
                         AppLog.write("the provider of the dns proxy did not come back: the entry goes off again", level: "WARN")
                         self.addLog("WARN", L10n.t("The provider of the DNS proxy did not come back. The entry stays off until it does."))
-                        self.applyDNSProxy()
+                        self.applyDNSProxy(from: "the chance")
                     }
                 }
             })
@@ -2777,12 +2829,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             dnsOnHold = true
             addLog("INFO", L10n.t("The DNS proxy did not answer and this machine has no name. The entry is turned off, so the names come from the network again."))
             AppLog.write("the dns proxy did not answer and the machine had no name: the entry is turned off", level: "ERROR")
-            applyDNSProxy()
+            applyDNSProxy(from: "the provider")
         case .turnItOn:
             dnsOnHold = false
             addLog("INFO", L10n.t("The DNS proxy is answering again: the entry is turned on."))
             AppLog.write("the dns proxy is answering again: the entry is turned on", level: "INFO")
-            applyDNSProxy()
+            applyDNSProxy(from: "the provider")
         }
     }
 
@@ -2854,7 +2906,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // stopped and started while the try is asking the road.
             guard !theMachineIsBeingAsked else { return }
             dnsOnHold = false
-            applyDNSProxy()
+            applyDNSProxy(from: "the way out")
             askTheMachineAfterTheProxyIsBack { darks in
                 let decision = self.dnsFallback.noteTrial(darkAnswers: darks, now: Date())
                 self.applyTheDecision(decision)
@@ -2973,7 +3025,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         roadOfTheExtension.forget()
         addLog("WARN", L10n.t("The DNS proxy was turned off: this machine could not get an answer for a name. The names are asked of the network until the way out works again."))
         AppLog.write("the dns proxy was turned off: the machine could not get an answer for a name", level: "ERROR")
-        applyDNSProxy()
+        applyDNSProxy(from: "the fallback")
     }
 
     // The dns proxy is on again: the machine gets an answer for a name again.
@@ -3275,7 +3327,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                                 // were taken out are gone, so the one that is
                                 // installed now is the only one
                                 self.installAndStartProxy()
-                                self.applyDNSProxy()
+                                self.applyDNSProxy(from: "the repair")
                             }
                         }
                         return
@@ -3298,7 +3350,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         self.addLog("INFO", summary)
                         self.startProxy()
-                        self.applyDNSProxy()
+                        self.applyDNSProxy(from: "the repair")
                     }
                 }
             }
@@ -4618,7 +4670,7 @@ extension ProxiRouteViewModel: OSSystemExtensionRequestDelegate {
             // The traffic of this machine is taken over in every mode, so the
             // tunnel starts as soon as the extension is there.
             self.startProxy()
-            self.applyDNSProxy()
+            self.applyDNSProxy(from: "the extension")
         }
     }
     
@@ -4635,7 +4687,7 @@ extension ProxiRouteViewModel: OSSystemExtensionRequestDelegate {
                 self.needsExtensionApproval = false
                 self.stopApprovalWatch()
                 self.startProxy()
-                self.applyDNSProxy()
+                self.applyDNSProxy(from: "the extension")
                 return
             }
             self.addLog("ERROR", L10n.f("Extension failed: %@", error.localizedDescription))

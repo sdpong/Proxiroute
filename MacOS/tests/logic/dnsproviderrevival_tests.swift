@@ -567,7 +567,7 @@ check(viewModel.contains("machineHasAName: !dark"),
 // The entry goes off again when the provider does not come back: the machine
 // asks the resolver of the network and has a name.
 let didNotComeBack = between(viewModel, "The provider of the DNS proxy did not come back.", "private func theProviderIsThere()")
-check(didNotComeBack.contains("applyDNSProxy()"),
+check(didNotComeBack.contains("applyDNSProxy(from:"),
       "the entry is written off again when the provider does not come back")
 
 // The wait grows with every chance that did not work.

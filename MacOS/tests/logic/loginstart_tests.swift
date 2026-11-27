@@ -263,7 +263,7 @@ if let alreadyThere = alreadyThere {
     let after = viewModel[alreadyThere.upperBound...].prefix(1500)
     check(after.contains("extensionReady = true"),
           "the app knows that the extension of this build is in the system")
-    check(after.contains("applyDNSProxy()"),
+    check(after.contains("applyDNSProxy(from:"),
           "the DNS proxy is written when the extension is already there")
 }
 

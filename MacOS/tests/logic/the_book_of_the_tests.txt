@@ -18,6 +18,7 @@ chainstorage_tests.swift 16 7e8da7980629e295
 cli_tests.swift 127 0f27e4cf382fec04
 diagnostics_tests.swift 7 d5e786b25e42c07c
 dnscache_tests.swift 26 7e9566c5e88992bf
+dnsentrydecision_tests.swift 18 c151bcb21afbc98d
 dnsexit_tests.swift 34 67f89cd2e82a1654
 dnsfallback_tests.swift 136 2768183c21f07c73
 dnsfirstanswer_tests.swift 52 c75592385b6fbfc2

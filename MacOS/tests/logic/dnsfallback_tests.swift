@@ -355,6 +355,10 @@ t("the wait is not a variable", !probeSource.contains("Thread.sleep(forTimeInter
 
 let viewModelSource = (try? String(contentsOf: appDir.appendingPathComponent("ProxiRouteViewModel.swift"),
                                     encoding: .utf8)) ?? ""
+// The rule that says what the entry of the dns proxy has to be is a type of
+// its own since the round 93, and the checks of the rule look there.
+let decisionSource = (try? String(contentsOf: appDir.appendingPathComponent("DNSEntryDecision.swift"),
+                                   encoding: .utf8)) ?? ""
 
 // The read must be the read of the file.
 //
@@ -364,7 +368,7 @@ let viewModelSource = (try? String(contentsOf: appDir.appendingPathComponent("Pr
 t("the source of the app is there", !viewModelSource.isEmpty)
 t("the source of the app is the source of the app",
   viewModelSource.contains("func toggleDNS()")
-  && viewModelSource.contains("func applyDNSProxy(attempt: Int = 0)"))
+  && viewModelSource.contains("func applyDNSProxy(attempt: Int = 0,"))
 
 // A line that calls it, and not a line that talks about it: the name of the
 // function is in the source either way, and a line that is commented out
@@ -390,8 +394,17 @@ t("the app holds the dns proxy off when the book says so",
 t("the app lets the dns proxy go when the book says so",
   callsIt(viewModelSource, "case .release:"))
 // The entry of the dns proxy follows the hold.
+// The hold of the fallback is one of the three things that say what the
+// entry has to be.
+//
+// The rule moved into a type of its own in the round 93: the app gives the
+// hold to the type, and the type turns it into an entry that goes off. Either
+// shape is accepted - the rule has to be there, and not the line it is
+// written in.
 t("the entry of the dns proxy follows the hold",
-  viewModelSource.contains("let enable = isDNSEnabled && !dnsOnHold"))
+  (viewModelSource.contains("let enable = isDNSEnabled && !dnsOnHold")
+   || (viewModelSource.contains("dnsOnHold: self.dnsOnHold")
+       && decisionSource.contains("!dnsOnHold"))))
 // The check of the entry must not fight the hold: while the hold is on an
 // entry that is off on purpose is left alone.
 //
@@ -438,7 +451,7 @@ let watchBody = body(viewModelSource, from: "private func checkTheWayOutOfTheMac
 t("the body of the watch is there", !watchBody.isEmpty)
 t("the watch tries the way out again", watchBody.contains("noteTrial"))
 let letGoAt = watchBody.range(of: "dnsOnHold = false")?.lowerBound
-let writeAt = watchBody.range(of: "applyDNSProxy()")?.lowerBound
+let writeAt = watchBody.range(of: "applyDNSProxy(from:")?.lowerBound
 t("the entry is written again before the machine is asked",
   letGoAt != nil && writeAt != nil && letGoAt! < writeAt!)
 
@@ -480,7 +493,7 @@ t("the number of the dark answers is said out loud",
 t("the time of the read of the entry is written down",
   viewModelSource.contains("the dns proxy entry was read from"))
 t("the time of the write of the entry is written down",
-  viewModelSource.contains("the dns proxy entry was written from"))
+  viewModelSource.contains("the dns proxy entry was written \\(what) from \\(whereFrom)"))
 t("the system is asked how long it took",
   viewModelSource.contains("the system answered in"))
 
