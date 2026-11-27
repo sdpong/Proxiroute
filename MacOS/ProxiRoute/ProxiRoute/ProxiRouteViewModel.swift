@@ -10,15 +10,8 @@ import AppKit
 // does not, the entry has to be written anyway: writing it does not need the
 // answer. The flag is a class and not a variable because it is read and
 // written from two places.
-private final class DNSAnswered {
-    // the system has answered
-    var value = false
-    // the entry has been written without waiting for the answer
-    //
-    // The answer that comes after that is about a state that is not the one
-    // any more, and it must not write the entry a second time.
-    var written = false
-}
+//
+// The flag and the claim of the write of the entry are in DNSAnswer.swift.
 
 class ProxiRouteViewModel: NSObject, ObservableObject {
     @Published var connections: [ConnectionLog] = []
@@ -2217,94 +2210,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let answered = DNSAnswered()
         let readStartedAt = Date()
         manager.loadFromPreferences { [weak self] loadError in
-            answered.value = true
             guard let self = self else { return }
-            // The read says who asked for it, and not only that it was on
-            // the way of a write: the read is the first half of a write, and
-            // the second half of a write that is already on its way is a
-            // write that is refused with "configuration is stale".
-            //
-            // It was measured on the twenty seventh of November 2026: the
-            // read of the rewrite and the read of the provider came three
-            // milliseconds apart, and the two writes that followed them
-            // carried two different decisions.
-            self.noteTheTimeOfTheEntry(from: whereFrom, startedAt: readStartedAt, error: loadError)
-            // The entry was written without waiting for the answer of the
-            // system, and the answer came after that.
-            //
-            // Writing it again would write the same thing a second time, and
-            // the system would change the configuration of the proxy all over
-            // again: the provider would be stopped and started once more, and
-            // the machine would be without its way out to the names for those
-            // seconds - and the tunnel would go down with it.
-            //
-            // The answer is still worth having, and it is written down above:
-            // it says how long the system took, and that is the question of
-            // the round.
-            if answered.written {
-                AppLog.write("the dns proxy entry was written without asking, and the system answered afterwards: it is not written again")
-                return
-            }
-            let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
-            // The entry has to be there, even while the hold is on.
-            //
-            // The system takes the whole configuration away when the signature
-            // of the extension does not fit it any more, and the repair of the
-            // tunnel takes it out on purpose. Without the entry there is no way
-            // back: the hold would keep it away for ever, the machine would
-            // walk in plain text for ever, and nothing would ever be able to
-            // turn the dns proxy on again. That is what happened on the twenty
-            // second of November 2026, and it was the same door from the other
-            // side: the first version of the hold could close the door and
-            // could not open it.
-            // The decision is taken here, at the moment of the write, and not
-            // when the reading of the entry began: the reading can take a
-            // second while the system is busy, and in that second the
-            // provider can go away and the app can decide that the entry
-            // goes off.
-            //
-            // It was measured on the twenty seventh of November 2026 on this
-            // machine: the app decided at 07:04:25.002 that the entry goes
-            // off (the provider was not there and the machine had no name),
-            // and the write that was already on its way landed at
-            // 07:04:25.138 with the decision of before that, which said the
-            // opposite. The write that carried the new decision was refused:
-            // the system took the one that was on its way.
-            let enable = self.whatTheDNSEntryHasToBe()
-            if enable || !ours {
-                self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt, from: whereFrom)
-                return
-            }
-            // The entry is there and it has to be turned off.
-            //
-            // It is ours: the branch above takes an entry that is not ours
-            // as an entry that is gone, and writes our own in its place,
-            // so nothing of anybody else is ever touched.
-            let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
-            guard loadError == nil, manager.isEnabled else {
-                // Nothing was written: the entry is already off, and the
-                // gate has to let go of it.
-                self.theWriteOfTheEntryIsOver()
-                DispatchQueue.main.async { self.addLog("INFO", note) }
-                return
-            }
-            manager.isEnabled = false
-            let offStartedAt = Date()
-            manager.saveToPreferences { error in
-                DispatchQueue.main.async {
-                    self.noteTheTimeOfTheWrite(from: whereFrom, what: "off", startedAt: offStartedAt, error: error)
-                    self.theWriteOfTheEntryIsOver()
-                    if let error = error {
-                        self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
-                    } else {
-                        self.addLog("INFO", note)
-                        // The card of the machine is given the resolvers it
-                        // had: the entry is off, and the questions that go to
-                        // an ipv6 resolver may go out in plain text now.
-                        self.keepTheResolversOfTheCard(alongWithTheEntry: false)
-                    }
+            // The instrument of the two halves of one write: the answer of
+            // the system is held back, so that the write that does not wait
+            // for it is in the air when the answer comes.
+            let held = DNSAnswerInstrument.howLongTheAnswerIsHeld()
+            if held > 0 {
+                AppLog.write("the answer about the dns proxy entry is held back by the instrument: \(held) ms")
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(held) / 1000) {
+                    self.theAnswerAboutTheEntry(answered: answered, manager: manager, loadError: loadError,
+                                                attempt: attempt, from: whereFrom, readStartedAt: readStartedAt)
                 }
+                return
             }
+            self.theAnswerAboutTheEntry(answered: answered, manager: manager, loadError: loadError,
+                                        attempt: attempt, from: whereFrom, readStartedAt: readStartedAt)
         }
         // The system did not answer in five seconds. The entry is written
         // anyway.
@@ -2326,11 +2246,133 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             guard !answered.value else { return }
             AppLog.write("the system did not answer about the dns proxy entry in five seconds: the entry is written without asking", level: "WARN")
             self.addLog("WARN", L10n.t("The system did not answer about the DNS proxy entry. It is written again without asking."))
-            answered.written = true
-            self.writeTheDNSProxyEntry(manager: manager, enable: self.whatTheDNSEntryHasToBe(), attempt: attempt, from: whereFrom)
+            // The instrument of the two halves of one write: the gap
+            // between the two halves is kept open, so that the answer of
+            // the system can land inside it.
+            let gap = DNSAnswerInstrument.howLongTheGapIsKeptOpen()
+            if gap > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(gap) / 1000) {
+                    self.theFallbackWritesTheEntry(answered: answered, manager: manager, attempt: attempt, from: whereFrom)
+                }
+                return
+            }
+            self.theFallbackWritesTheEntry(answered: answered, manager: manager, attempt: attempt, from: whereFrom)
         }
     }
 
+    // The answer of the system about the entry of the dns proxy has come.
+    //
+    // This is the second half of one write: the read of the entry is the
+    // first half of it, and the write that does not wait for the answer of
+    // the system is the other half of the same write. One of them writes
+    // the entry, and the other one does not.
+    private func theAnswerAboutTheEntry(answered: DNSAnswered, manager: NEDNSProxyManager,
+                                        loadError: Error?, attempt: Int, from whereFrom: String,
+                                        readStartedAt: Date) {
+        answered.value = true
+        // The read says who asked for it, and not only that it was on
+        // the way of a write: the read is the first half of a write, and
+        // the second half of a write that is already on its way is a
+        // write that is refused with "configuration is stale".
+        //
+        // It was measured on the twenty seventh of November 2026: the
+        // read of the rewrite and the read of the provider came three
+        // milliseconds apart, and the two writes that followed them
+        // carried two different decisions.
+        self.noteTheTimeOfTheEntry(from: whereFrom, startedAt: readStartedAt, error: loadError)
+        // The entry was written without waiting for the answer of the
+        // system, and the answer came after that.
+        //
+        // Writing it again would write the same thing a second time, and
+        // the system would change the configuration of the proxy all over
+        // again: the provider would be stopped and started once more, and
+        // the machine would be without its way out to the names for those
+        // seconds - and the tunnel would go down with it.
+        //
+        // The answer is still worth having, and it is written down above:
+        // it says how long the system took, and that is the question of
+        // the round.
+        guard answered.claimTheWriteOfTheEntry() else {
+            AppLog.write("the dns proxy entry was written without asking, and the system answered afterwards: it is not written again")
+            return
+        }
+        let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+        // The entry has to be there, even while the hold is on.
+        //
+        // The system takes the whole configuration away when the signature
+        // of the extension does not fit it any more, and the repair of the
+        // tunnel takes it out on purpose. Without the entry there is no way
+        // back: the hold would keep it away for ever, the machine would
+        // walk in plain text for ever, and nothing would ever be able to
+        // turn the dns proxy on again. That is what happened on the twenty
+        // second of November 2026, and it was the same door from the other
+        // side: the first version of the hold could close the door and
+        // could not open it.
+        // The decision is taken here, at the moment of the write, and not
+        // when the reading of the entry began: the reading can take a
+        // second while the system is busy, and in that second the
+        // provider can go away and the app can decide that the entry
+        // goes off.
+        //
+        // It was measured on the twenty seventh of November 2026 on this
+        // machine: the app decided at 07:04:25.002 that the entry goes
+        // off (the provider was not there and the machine had no name),
+        // and the write that was already on its way landed at
+        // 07:04:25.138 with the decision of before that, which said the
+        // opposite. The write that carried the new decision was refused:
+        // the system took the one that was on its way.
+        let enable = self.whatTheDNSEntryHasToBe()
+        if enable || !ours {
+            self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt, from: whereFrom)
+            return
+        }
+        // The entry is there and it has to be turned off.
+        //
+        // It is ours: the branch above takes an entry that is not ours
+        // as an entry that is gone, and writes our own in its place,
+        // so nothing of anybody else is ever touched.
+        let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
+        guard loadError == nil, manager.isEnabled else {
+            // Nothing was written: the entry is already off, and the
+            // gate has to let go of it.
+            self.theWriteOfTheEntryIsOver()
+            DispatchQueue.main.async { self.addLog("INFO", note) }
+            return
+        }
+        manager.isEnabled = false
+        let offStartedAt = Date()
+        manager.saveToPreferences { error in
+            DispatchQueue.main.async {
+                self.noteTheTimeOfTheWrite(from: whereFrom, what: "off", startedAt: offStartedAt, error: error)
+                self.theWriteOfTheEntryIsOver()
+                if let error = error {
+                    self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
+                } else {
+                    self.addLog("INFO", note)
+                    // The card of the machine is given the resolvers it
+                    // had: the entry is off, and the questions that go to
+                    // an ipv6 resolver may go out in plain text now.
+                    self.keepTheResolversOfTheCard(alongWithTheEntry: false)
+                }
+            }
+        }
+    }
+
+    // The write of the entry that does not wait for the answer of the
+    // system.
+    //
+    // This is the first half of one write, and the read of the entry is the
+    // second half of it. The two of them do not always run on the same
+    // queue, and the flag that says "the entry has been written" is the
+    // only thing that keeps them from writing it twice.
+    private func theFallbackWritesTheEntry(answered: DNSAnswered, manager: NEDNSProxyManager,
+                                           attempt: Int, from whereFrom: String) {
+        guard answered.claimTheWriteOfTheEntry() else {
+            AppLog.write("the answer of the system about the dns proxy entry came first: the entry is not written again")
+            return
+        }
+        self.writeTheDNSProxyEntry(manager: manager, enable: self.whatTheDNSEntryHasToBe(), attempt: attempt, from: "\(whereFrom) without asking")
+    }
     // What the entry of the dns proxy has to be: on, or off.
     //
     // It is read at the moment of the write, and not at the moment of the

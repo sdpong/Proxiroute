@@ -250,6 +250,10 @@ run_test dnsentrydecision_tests.swift "$APP/DNSEntryDecision.swift"
 # One write of the entry of the dns proxy at a time: the rule is a type of
 # its own, and the app takes it before the reading of the entry.
 run_test entrywritegate_tests.swift "$APP/EntryWriteGate.swift"
+# The answer of the system about the entry of the dns proxy, and the claim of
+# the write of it: the two halves of one write take the claim, and one of
+# them writes the entry.
+run_test dnsanswer_tests.swift "$APP/DNSAnswer.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift

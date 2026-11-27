@@ -503,10 +503,25 @@ t("the system is asked how long it took",
 // Writing it again would change the configuration of the proxy all over
 // again: the provider would be stopped and started once more, and the machine
 // would be without its way out to the names for those seconds.
+// The two halves of that one write take the claim of the write: the half
+// that does not wait for the answer of the system, and the half that waits.
+// The one that gets the claim writes the entry, and the one that does not get
+// it says so and writes nothing.
+//
+// The claim took the place of the two flags of the rounds before, and the
+// check follows it. A check that says "the app does not do this" passes on
+// a program that does not write the entry at all, so the two halves are
+// looked at apart: the claim of one of them is not the claim of the other.
+let theHalfThatWaits = body(viewModelSource,
+                            from: "private func theAnswerAboutTheEntry(",
+                            to: "private func theFallbackWritesTheEntry(")
+let theHalfThatDoesNotWait = body(viewModelSource,
+                                  from: "private func theFallbackWritesTheEntry(",
+                                  to: "// What the entry of the dns proxy has to be")
 t("the entry is written without asking when the system does not answer",
-  viewModelSource.contains("answered.written = true"))
+  theHalfThatDoesNotWait.contains("guard answered.claimTheWriteOfTheEntry() else {"))
 t("the answer that comes late does not write the entry again",
-  viewModelSource.contains("if answered.written {"))
+  theHalfThatWaits.contains("guard answered.claimTheWriteOfTheEntry() else {"))
 
 // MARK: - the entry of the dns proxy: gone is not the same as off
 //
