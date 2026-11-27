@@ -254,6 +254,10 @@ run_test entrywritegate_tests.swift "$APP/EntryWriteGate.swift"
 # the write of it: the two halves of one write take the claim, and one of
 # them writes the entry.
 run_test dnsanswer_tests.swift "$APP/DNSAnswer.swift"
+# The half that waits for the answer of the system, when it comes late: it
+# keeps its say, it looks at the entry again, and the write that comes after
+# the one that was made without asking takes the gate of the write again.
+run_test dnslatesay_tests.swift "$APP/DNSAnswer.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift

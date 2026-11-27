@@ -2196,17 +2196,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // between. So the gate is taken before the reading of the entry: a
         // request that comes while a write is on its way does not even read
         // the entry, it is written down and it is written after.
-        guard theGateOfTheWrite.wants(attempt: attempt) else {
-            AppLog.write("the entry of the dns proxy is written already: the write that is wanted waits for it")
-            return
-        }
-        let theNumberOfThisWrite = theGateOfTheWrite.theNumberOfTheWrite
-        // The gate has to let go even when the system does not answer.
-        DispatchQueue.main.asyncAfter(deadline: .now() + theGateHoldsFor) {
-            guard self.theGateOfTheWrite.isStillOnItsWay(number: theNumberOfThisWrite) else { return }
-            AppLog.write("the system did not answer about the write of the dns proxy: the gate is let go", level: "WARN")
-            self.theWriteOfTheEntryIsOver()
-        }
+        guard self.takeTheGateOfTheWrite(attempt: attempt) else { return }
         let answered = DNSAnswered()
         let readStartedAt = Date()
         manager.loadFromPreferences { [weak self] loadError in
@@ -2283,19 +2273,70 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // The entry was written without waiting for the answer of the
         // system, and the answer came after that.
         //
-        // Writing it again would write the same thing a second time, and
-        // the system would change the configuration of the proxy all over
-        // again: the provider would be stopped and started once more, and
-        // the machine would be without its way out to the names for those
-        // seconds - and the tunnel would go down with it.
-        //
         // The answer is still worth having, and it is written down above:
         // it says how long the system took, and that is the question of
         // the round.
-        guard answered.claimTheWriteOfTheEntry() else {
-            AppLog.write("the dns proxy entry was written without asking, and the system answered afterwards: it is not written again")
+        //
+        // The state of the entry is worth having too: it says whether the
+        // entry is already what it should be. Writing it again when it is
+        // would write the same thing a second time, and the system would
+        // change the configuration of the proxy all over again: the
+        // provider would be stopped and started once more, and the machine
+        // would be without its way out to the names for those seconds - and
+        // the tunnel would go down with it.
+        //
+        // The claim of the write.
+        //
+        // The half that does not wait for the answer of the system can take
+        // the claim first: it asks for it at the five seconds, and the
+        // answer of the system can come later than that. It was measured on
+        // this machine on the twenty seventh of November 2026: with the
+        // answer of the system held back, that half claimed the write in
+        // twelve attempts out of twelve.
+        //
+        // The claim says that one of the two halves writes the entry. It
+        // does not say that the decision of the half that comes afterwards
+        // is thrown away: this half has read the entry of the system, and
+        // the state it has read is the state of the entry after the write
+        // that was made without asking.
+        //
+        // So the decision of this half is taken, and the entry is written
+        // again only when it is not what it should be. The half that does
+        // not wait for the answer of the system stays the rescue it is: the
+        // entry is written when the system does not answer, and the state of
+        // the entry is not known then.
+        let theClaimWasTaken = answered.claimTheWriteOfTheEntry()
+        if theClaimWasTaken {
+            self.theAnswerDecidesTheEntry(manager: manager, loadError: loadError, attempt: attempt,
+                                          from: whereFrom, theGateIsOurs: true)
             return
         }
+        AppLog.write("the dns proxy entry was written without asking, and the system answered afterwards: the entry is looked at again")
+        // The decision is taken on the main queue: the gate of the write
+        // lives there, and a write that comes after the one that was made
+        // without asking has to take the gate again.
+        DispatchQueue.main.async {
+            self.theAnswerDecidesTheEntry(manager: manager, loadError: loadError, attempt: attempt,
+                                          from: "\(whereFrom) after the answer came late", theGateIsOurs: false)
+        }
+    }
+
+    // The decision of the half that waits for the answer of the system.
+    //
+    // This half has read the entry of the system, so it knows two things
+    // that the half that does not wait for the answer of the system does
+    // not know: whether the entry is there, and whether it is ours. That is
+    // what lets it say that there is nothing to write.
+    //
+    // It is told whether the gate of the write is its own. The gate is its
+    // own when this half took the claim of the write. It is not its own
+    // when the half that does not wait for the answer of the system took
+    // the claim and wrote the entry: that write let the gate go, and a
+    // write that comes after it has to take the gate again, or two writes
+    // are on their way at the same time and the system refuses the second
+    // one with "configuration is stale".
+    private func theAnswerDecidesTheEntry(manager: NEDNSProxyManager, loadError: Error?,
+                                           attempt: Int, from whereFrom: String, theGateIsOurs: Bool) {
         let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
         // The entry has to be there, even while the hold is on.
         //
@@ -2323,6 +2364,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the system took the one that was on its way.
         let enable = self.whatTheDNSEntryHasToBe()
         if enable || !ours {
+            guard theGateIsOurs || self.takeTheGateOfTheWrite(attempt: attempt) else { return }
             self.writeTheDNSProxyEntry(manager: manager, enable: enable, attempt: attempt, from: whereFrom)
             return
         }
@@ -2333,12 +2375,19 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // so nothing of anybody else is ever touched.
         let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
         guard loadError == nil, manager.isEnabled else {
-            // Nothing was written: the entry is already off, and the
-            // gate has to let go of it.
-            self.theWriteOfTheEntryIsOver()
+            // Nothing was written: the entry is already off.
+            //
+            // The gate is let go of it only when this half holds it: the
+            // write that was made without asking has let it go already,
+            // and letting it go a second time would let go of a write that
+            // is on its way now.
+            if theGateIsOurs {
+                self.theWriteOfTheEntryIsOver()
+            }
             DispatchQueue.main.async { self.addLog("INFO", note) }
             return
         }
+        guard theGateIsOurs || self.takeTheGateOfTheWrite(attempt: attempt) else { return }
         manager.isEnabled = false
         let offStartedAt = Date()
         manager.saveToPreferences { error in
@@ -2397,6 +2446,30 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                                    dnsOnHold: self.dnsOnHold,
                                    providerIsHolding: self.providerBook.isHolding())
         })
+    }
+
+    // Takes the gate of the write, and watches it.
+    //
+    // The gate is let go when the write is over, and it is let go also when
+    // the system does not answer about the write: a write that hangs must
+    // not keep the door closed for ever.
+    //
+    // The gate is taken once for a write that is wanted, and once more for
+    // a write that comes after the one that was made without asking: two
+    // writes must not be on their way at the same time.
+    private func takeTheGateOfTheWrite(attempt: Int) -> Bool {
+        guard self.theGateOfTheWrite.wants(attempt: attempt) else {
+            AppLog.write("the entry of the dns proxy is written already: the write that is wanted waits for it")
+            return false
+        }
+        let theNumberOfThisWrite = self.theGateOfTheWrite.theNumberOfTheWrite
+        // The gate has to let go even when the system does not answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + theGateHoldsFor) {
+            guard self.theGateOfTheWrite.isStillOnItsWay(number: theNumberOfThisWrite) else { return }
+            AppLog.write("the system did not answer about the write of the dns proxy: the gate is let go", level: "WARN")
+            self.theWriteOfTheEntryIsOver()
+        }
+        return true
     }
 
     // A write of the entry of the dns proxy is over.

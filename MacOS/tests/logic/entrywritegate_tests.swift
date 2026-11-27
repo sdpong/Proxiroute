@@ -124,7 +124,11 @@ if !source.isEmpty {
             // of the rule - the read is the first half of a write, and the
             // second half of a write that is already on its way is a write
             // the system refuses.
-            check(beforeTheReading.contains("theGateOfTheWrite.wants(attempt:"),
+            //
+            // The gate is taken by a method of its own since the round 96,
+            // so that a write that comes after the one that was made
+            // without asking can take the gate again.
+            check(beforeTheReading.contains("takeTheGateOfTheWrite(attempt:"),
                   "the gate is taken before the reading of the entry")
         }
     }
