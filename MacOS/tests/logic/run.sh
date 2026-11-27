@@ -247,6 +247,9 @@ run_test dnsroad_tls_tests.swift
 # entry was read, and the write that followed it landed with an answer that
 # was already old. The answer is worked out at the moment of the write now.
 run_test dnsentrydecision_tests.swift "$APP/DNSEntryDecision.swift"
+# One write of the entry of the dns proxy at a time: the rule is a type of
+# its own, and the app takes it before the reading of the entry.
+run_test entrywritegate_tests.swift "$APP/EntryWriteGate.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift

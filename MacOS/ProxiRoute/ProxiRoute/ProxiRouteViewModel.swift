@@ -2196,12 +2196,39 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // entry was never written again, the hold of the fallback kept the
         // door closed from the outside, and the machine walked in plain text
         // until the app was started again by hand.
+        // One write of the entry at a time.
+        //
+        // The read comes before the write, and the write is what the system
+        // refuses when another write has changed the configuration in
+        // between. So the gate is taken before the reading of the entry: a
+        // request that comes while a write is on its way does not even read
+        // the entry, it is written down and it is written after.
+        guard theGateOfTheWrite.wants(attempt: attempt) else {
+            AppLog.write("the entry of the dns proxy is written already: the write that is wanted waits for it")
+            return
+        }
+        let theNumberOfThisWrite = theGateOfTheWrite.theNumberOfTheWrite
+        // The gate has to let go even when the system does not answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + theGateHoldsFor) {
+            guard self.theGateOfTheWrite.isStillOnItsWay(number: theNumberOfThisWrite) else { return }
+            AppLog.write("the system did not answer about the write of the dns proxy: the gate is let go", level: "WARN")
+            self.theWriteOfTheEntryIsOver()
+        }
         let answered = DNSAnswered()
         let readStartedAt = Date()
         manager.loadFromPreferences { [weak self] loadError in
             answered.value = true
             guard let self = self else { return }
-            self.noteTheTimeOfTheEntry(from: "the write", startedAt: readStartedAt, error: loadError)
+            // The read says who asked for it, and not only that it was on
+            // the way of a write: the read is the first half of a write, and
+            // the second half of a write that is already on its way is a
+            // write that is refused with "configuration is stale".
+            //
+            // It was measured on the twenty seventh of November 2026: the
+            // read of the rewrite and the read of the provider came three
+            // milliseconds apart, and the two writes that followed them
+            // carried two different decisions.
+            self.noteTheTimeOfTheEntry(from: whereFrom, startedAt: readStartedAt, error: loadError)
             // The entry was written without waiting for the answer of the
             // system, and the answer came after that.
             //
@@ -2255,6 +2282,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // so nothing of anybody else is ever touched.
             let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
             guard loadError == nil, manager.isEnabled else {
+                // Nothing was written: the entry is already off, and the
+                // gate has to let go of it.
+                self.theWriteOfTheEntryIsOver()
                 DispatchQueue.main.async { self.addLog("INFO", note) }
                 return
             }
@@ -2263,6 +2293,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             manager.saveToPreferences { error in
                 DispatchQueue.main.async {
                     self.noteTheTimeOfTheWrite(from: whereFrom, what: "off", startedAt: offStartedAt, error: error)
+                    self.theWriteOfTheEntryIsOver()
                     if let error = error {
                         self.addLog("ERROR", L10n.f("Could not switch the DNS proxy off: %@", error.localizedDescription))
                     } else {
@@ -2326,6 +2357,19 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         })
     }
 
+    // A write of the entry of the dns proxy is over.
+    //
+    // The gate is let go of it, and if somebody wanted the entry written
+    // while that write was on its way, it is written now - with the decision
+    // of this moment, because the decision is taken when the write goes.
+    private func theWriteOfTheEntryIsOver() {
+        DispatchQueue.main.async {
+            guard let attempt = self.theGateOfTheWrite.theWriteIsOver() else { return }
+            AppLog.write("the write of the dns proxy that was wanted is going now")
+            self.applyDNSProxy(attempt: attempt, from: "the one that waited")
+        }
+    }
+
     // Writes the entry of the dns proxy into the system.
     //
     // It does not read the system first: writing the entry does not need to
@@ -2340,6 +2384,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         manager.saveToPreferences { error in
             DispatchQueue.main.async {
                 self.noteTheTimeOfTheWrite(from: whereFrom, what: enable ? "on" : "off", startedAt: writeStartedAt, error: error)
+                // The write is over: the gate is let go of it, and the write
+                // that somebody wanted while it was on its way goes now.
+                self.theWriteOfTheEntryIsOver()
                 if let error = error {
                     // The system refuses the configuration while the
                     // extension is still waiting for its approval, and it
@@ -2745,6 +2792,51 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             buildTheProtocol: { [weak self] in self?.dnsProxyProtocol() },
             steps: [step],
             waitForTheProvider: { DNSProxyProbe.waitForTheProvider(timeout: DNSProviderRevival.waitForTheProvider) },
+            doTheStep: { [weak self] step, proto, then in
+                // The gate is taken for this write too.
+                //
+                // The chance writes the entry of the dns proxy itself, and it
+                // writes it without asking the app: the step is the writing of
+                // the entry, and the writing of the entry is what the gate is
+                // about. Without the gate the chance and a road of the app can
+                // write the entry at the same time, and the system lets the
+                // first one win and refuses the other one with
+                // "configuration is stale".
+                //
+                // It was measured on the twenty seventh of November 2026 on
+                // this machine: the write of the chance and the write of the
+                // provider were one and a half seconds apart, and the write of
+                // the check and the write of the provider were two
+                // milliseconds apart - the two of them on their way at the same
+                // time, one of them eight hundred milliseconds long.
+                guard let self = self else { then(false, nil); return }
+                guard self.theGateOfTheWrite.wants(attempt: 0) else {
+                    // The step is not tried, and the chance is not told that it
+                    // was refused: the refusal of the system and the gate of
+                    // the write are two different things, and the log of the
+                    // app says which one it was. The chance comes again at the
+                    // next look of the entry, and the write that is on its way
+                    // goes first.
+                    AppLog.write("the write of the dns proxy is on its way: the chance of the provider waits for it")
+                    return
+                }
+                let theNumberOfThisWrite = self.theGateOfTheWrite.theNumberOfTheWrite
+                // The gate has to let go even when the system does not answer.
+                DispatchQueue.main.asyncAfter(deadline: .now() + self.theGateHoldsFor) {
+                    guard self.theGateOfTheWrite.isStillOnItsWay(number: theNumberOfThisWrite) else { return }
+                    AppLog.write("the system did not answer about the write of the dns proxy of the chance: the gate is let go", level: "WARN")
+                    self.theWriteOfTheEntryIsOver()
+                }
+                DNSProviderRevival.perform(step: step,
+                                           manager: NEDNSProxyManager.shared(),
+                                           protocolToWrite: proto,
+                                           extensionIdentifier: self.extensionIdentifier) { written, words in
+                    // The write is over: the gate is let go of it, and the write
+                    // that somebody wanted while it was on its way goes now.
+                    self.theWriteOfTheEntryIsOver()
+                    then(written, words)
+                }
+            },
             done: { [weak self] results, refused, words in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
@@ -2846,6 +2938,30 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // when the entry was looked at the last time, and how often
     private var lastDNSCheckAt = Date.distantPast
     private let dnsCheckInterval: TimeInterval = 30
+
+    // One write of the entry of the dns proxy at a time.
+    //
+    // The app writes the entry from several places, and two of them can be
+    // on their way at the same time: the rewrite and the provider, the check
+    // and the chance. The system lets the write that lands first win, and
+    // refuses the other one with "configuration is stale" - the app is the
+    // one that makes its own copy stale.
+    //
+    // The gate is held from the reading of the entry to the answer of the
+    // system about the write. A request that comes while it is held is not a
+    // second write: it is a note that somebody wants the entry written, and
+    // it is written after the one that is on its way.
+    private var theGateOfTheWrite = EntryWriteGate()
+
+    // How long a write of the entry may hold the gate before the gate is
+    // let go of it.
+    //
+    // The system stopped answering about a write of the entry on this
+    // machine (the 26th of November 2026), and a gate that is held for ever
+    // is an entry that is never written again - the machine walks in plain
+    // text. The number is the longest wait that was measured for a write
+    // (12.9 seconds), with a wide margin.
+    private let theGateHoldsFor: TimeInterval = 30
 
     // the timer that keeps an eye on the DNS proxy entry
     private var dnsCheckTimer: Timer?

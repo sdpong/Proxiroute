@@ -37,6 +37,7 @@ dnsroad_tests.swift 43 5b7539bb26f44eb4
 dnsroad_tls_tests.swift 28 9f17994dfe90aa1d
 dnsroadprobe_tests.swift 24 f898ab418677049f
 dnsstatus_tests.swift 40 52b6369acd0d2122
+entrywritegate_tests.swift 30 c506e3b72900ee34
 extensioncleanup_tests.swift 9 19238c110b96c0a6
 extensioninstall_tests.swift 37 c03baf3bd9737431
 extensionlog_tests.swift 100 e868c8f4293fe775

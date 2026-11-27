@@ -381,7 +381,12 @@ enum DNSProviderRevival {
     }
 
     // Does one step to the system.
-    private static func perform(step: Step,
+    //
+    // It is not private any more: the app takes the gate of the write of the
+    // entry around it, and the gate is the one rule that says that one write
+    // of the entry is on its way at a time. The step is a write of the entry,
+    // and it has to be under the same rule as every other write of it.
+    static func perform(step: Step,
                                 manager: NEDNSProxyManager,
                                 protocolToWrite: NEDNSProxyProviderProtocol?,
                                 extensionIdentifier: String,
