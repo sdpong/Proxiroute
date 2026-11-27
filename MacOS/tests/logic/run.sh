@@ -275,6 +275,11 @@ run_test halfrefused_tests.swift "$APP/DNSProviderRevival.swift" "$APP/AppLog.sw
 # gateway mode only, and the rule that says when it is offered is a rule of
 # its own.
 run_test helperoffer_tests.swift "$APP/HelperOffer.swift" "$APP/DNSResolverState.swift" "$APP/RuntimeMode.swift" "$APP/L10n.swift" "$APP/GatewayProtocol.swift"
+# The clock of the chance that the provider is given: the chance is the only
+# way out of the hold of the book of the provider, and a new hold starts the
+# clock over instead of waiting for the time that was left of the interval
+# of the last chance of the hold before it.
+run_test providerchance_tests.swift "$APP/DNSProviderChance.swift" "$APP/DNSProviderRevival.swift" "$APP/AppLog.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift

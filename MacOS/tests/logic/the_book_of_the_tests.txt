@@ -90,6 +90,7 @@ probeoff_tests.swift 60 810d9639e1d01839
 processlist_tests.swift 16 e2b3e2bad12d0c11
 profilesafety_tests.swift 11 b364eae02d2fa16d
 programshape_tests.swift 13 77c9b4014055654e
+providerchance_tests.swift 38 6dc237d8869936ff
 proxyhandshake_tests.swift 13 70a0d1c05a5300c8
 proxytargetname_tests.swift 23 2cd124c345508504
 relayselection_tests.swift 17 47269b1ea4d62ed1

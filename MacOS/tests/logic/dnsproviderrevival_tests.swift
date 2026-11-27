@@ -535,6 +535,7 @@ func between(_ text: String, _ from: String, _ to: String) -> String {
 let viewModel = source("ProxiRouteViewModel.swift")
 let cliArguments = source("CLIArguments.swift")
 let cliRunner = source("CLIRunner.swift")
+let chanceSource = source("DNSProviderChance.swift")
 
 // The chance is given where the hold says "leave it off": that is the one
 // place where the entry is off because the provider was not there.
@@ -571,17 +572,26 @@ check(didNotComeBack.contains("applyDNSProxy(from:"),
       "the entry is written off again when the provider does not come back")
 
 // The wait grows with every chance that did not work.
-check(viewModel.contains("providerChancesThatFailed += 1"),
+//
+// The counter is in the clock of the chance now (the round 98): the app
+// tells the clock that the chance did not work, and the clock counts it.
+// The words of this check did not change, and the thing it checks did not
+// change either - only the place of the counter did.
+check(viewModel.contains("providerChance.theChanceFailed()")
+      && chanceSource.contains("mutating func theChanceFailed()")
+      && chanceSource.contains("failures += 1"),
       "the app counts the chances that did not work")
-check(viewModel.contains("providerChancesThatFailed = 0"),
+check(viewModel.contains("providerChance.theProviderCameBack()")
+      && chanceSource.contains("mutating func theProviderCameBack()")
+      && chanceSource.contains("failures = 0"),
       "the count of the chances that did not work is forgotten when one works")
 
 // A refusal by the system is not a failed chance: nothing was tried, the
 // entry was not touched, and the chance comes again at the next look.
 let theRefusal = between(viewModel, "if refused {", "self.providerChances += 1")
-check(theRefusal.contains("lastProviderChanceAt = nil"),
+check(theRefusal.contains("providerChance.theChanceCouldNotBeTried()"),
       "a chance that the system refused comes again at the next look")
-check(!theRefusal.contains("providerChancesThatFailed += 1"),
+check(!theRefusal.contains("providerChance.theChanceFailed()"),
       "a chance that the system refused is not a failed chance")
 check(!theRefusal.contains("providerChances += 1"),
       "a chance that the system refused does not change the step")

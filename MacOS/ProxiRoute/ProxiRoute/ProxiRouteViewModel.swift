@@ -3010,16 +3010,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
     }
 
-    // When the provider of the dns proxy was given another chance the last
-    // time.
-    private var lastProviderChanceAt: Date?
-
-    // How many chances in a row did not bring the provider back.
+    // The clock of the chance that the provider of the dns proxy is given.
     //
-    // The wait between two chances grows with it, so that a machine whose
-    // provider is not coming back does not pay the price every five minutes
-    // for ever.
-    private var providerChancesThatFailed = 0
+    // The chance is the only way out of the hold of the book of the provider,
+    // and the clock of it is the thing that was wrong: a new hold used to
+    // wait for the time that was left of the interval of the last chance of
+    // the hold before it. See DNSProviderChance.
+    private var providerChance = DNSProviderChance()
 
     // How many chances the app has given the provider in all.
     //
@@ -3044,10 +3041,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the fallback is about the names of the machine, and that one has
         // its own way out (the try of the way out).
         guard providerBook.isHolding() else { return }
-        let interval = DNSProviderRevival.interval(afterFailures: providerChancesThatFailed)
-        guard DNSProviderRevival.isDue(lastAttempt: lastProviderChanceAt,
-                                       now: Date(),
-                                       interval: interval) else { return }
+        guard providerChance.isDue(now: Date()) else { return }
         giveTheProviderAnotherChance()
     }
 
@@ -3056,7 +3050,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // One step per chance: a chance that tried all three of them would keep
     // the machine without its names three times as long.
     private func giveTheProviderAnotherChance() {
-        lastProviderChanceAt = Date()
+        providerChance.aChanceWasGiven(at: Date())
         let step = DNSProviderRevival.step(forChance: providerChances)
         AppLog.write("the provider of the dns proxy is not there: the entry is written on again (\(step))")
         addLog("WARN", L10n.t("The provider of the DNS proxy is not there. The entry is written on again, so the system can call it."))
@@ -3131,7 +3125,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         let said = words.map { " (the system said: \($0))" } ?? ""
                         AppLog.write("the system would not let the entry of the dns proxy be written on again: the chance comes again at the next look\(said)", level: "WARN")
                         self.addLog("WARN", L10n.t("The system would not let the entry of the DNS proxy be written on again. The chance comes again."))
-                        self.lastProviderChanceAt = nil
+                        self.providerChance.theChanceCouldNotBeTried()
                         return
                     }
                     self.providerChances += 1
@@ -3149,7 +3143,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         // again and the machine asks the resolver of the
                         // network. This is the rule of the book, and the chance
                         // does not make an exception of it.
-                        self.providerChancesThatFailed = 0
+                        self.providerChance.theProviderCameBack()
                         AppLog.write("the provider of the dns proxy is back: the machine is asked whether it can get a name")
                         // The provider being there and the step being the step
                         // that was written down are two things. The system can
@@ -3175,7 +3169,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         // again, and the machine asks the resolver of the
                         // network. The next chance comes later, and it tries
                         // the next step.
-                        self.providerChancesThatFailed += 1
+                        self.providerChance.theChanceFailed()
                         AppLog.write("the provider of the dns proxy did not come back: the entry goes off again", level: "WARN")
                         self.addLog("WARN", L10n.t("The provider of the DNS proxy did not come back. The entry stays off until it does."))
                         self.applyDNSProxy(from: "the chance")
@@ -3214,6 +3208,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // The provider is not there and the machine has no name. The
             // entry goes off: the machine asks the resolver of the network
             // again, and it walks in plain text - but it has a name.
+            //
+            // The hold is a new thing, and the chance of the new hold has
+            // not been given yet: the clock of the chance starts over with
+            // it. It was measured on this machine on the twenty eighth of
+            // November 2026 that a new hold used to wait for the time that
+            // was left of the interval of the last chance of the hold
+            // before it - three hundred and two seconds of plain text for
+            // the names of the machine, while the provider was back and
+            // the machine had a way out of the dark.
+            providerChance.aNewHoldOpened()
+            AppLog.write("the provider of the dns proxy is not there: the chance comes at once, the clock of the last chance is forgotten")
             dnsOnHold = true
             addLog("INFO", L10n.t("The DNS proxy did not answer and this machine has no name. The entry is turned off, so the names come from the network again."))
             AppLog.write("the dns proxy did not answer and the machine had no name: the entry is turned off", level: "ERROR")
