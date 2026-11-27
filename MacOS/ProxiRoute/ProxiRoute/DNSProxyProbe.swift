@@ -81,6 +81,58 @@ enum DNSProxyProbe {
         return isOurAnswer(answer)
     }
 
+    // What the probe of the provider found.
+    //
+    // The three are not the same, and the difference is the whole point of
+    // this round.
+    //
+    // While the entry of the dns proxy is off, the system does not call the
+    // provider: the questions of the machine go to the resolver of the
+    // network, and the refusal of the provider does not come - not because
+    // the provider is gone, but because the provider is not called. So the
+    // answer of the probe says something about the provider only while the
+    // entry is on, and the silence of the provider while the entry is off is
+    // not a silence: it is what the provider does by definition.
+    //
+    // The three are kept apart so that the silence cannot be counted by
+    // accident: the app has to be able to say "the provider was not asked"
+    // as a thing of its own.
+    enum Finding: Equatable {
+        // The provider answered: it is on the road of the machine.
+        case theProviderAnswers
+        // The provider did not answer, and it was on the road of the machine.
+        case theProviderIsSilent
+        // The provider was not asked: the entry of the dns proxy is off, and
+        // the system does not call the provider then.
+        case theProviderWasNotAsked
+    }
+
+    // Asks the provider of the dns proxy whether it is answering.
+    //
+    // The question is asked only while the entry of the dns proxy is on.
+    //
+    // While the entry is off, the system does not call the provider, and the
+    // answer of 127.0.0.1:53 is the answer of the resolver of the network.
+    // The question is not asked then: it would be a question about the
+    // resolver of the network, and its silence would say nothing about the
+    // provider of this app.
+    //
+    // It was measured on this machine that the system keeps the whole
+    // configuration of the dns proxy and stops calling the provider after a
+    // new version of the extension is put in place - the twenty fifth of
+    // November 2026. That is the fault the question of the provider is
+    // there for, and it can only be asked while the entry is on.
+    //
+    // entryIsOn: is the entry of the dns proxy on? The app knows it and the
+    // probe does not: the app is the one that writes the entry.
+    //
+    // ask: the question itself. It is given by the caller, so that the
+    // tests can say what the answer is without a machine.
+    static func findOut(entryIsOn: Bool, ask: () -> Bool) -> Finding {
+        guard entryIsOn else { return .theProviderWasNotAsked }
+        return ask() ? .theProviderAnswers : .theProviderIsSilent
+    }
+
     // The name that is asked about when the app wants to know whether the way
     // out of this machine is open.
     //

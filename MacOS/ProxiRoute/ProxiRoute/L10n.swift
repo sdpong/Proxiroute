@@ -138,6 +138,7 @@ enum L10n {
         "Connections Carried": "已承载连接",
         "Helper of the Gateway Mode": "网关模式的 helper",
         "Install": "安装",
+        "Install the Helper": "安装 helper",
         "Uninstall": "卸载",
         "Installed": "已安装",
         "Not Installed": "未安装",
@@ -145,9 +146,14 @@ enum L10n {
         "Installed, Not Running": "已安装，未运行",
         "The helper of the gateway mode is installed.": "网关模式的 helper 已安装。",
         "The helper of the gateway mode is not installed. Install it with the button in this card.": "网关模式的 helper 还没装。用这张卡里的「安装」按钮装上。",
+        // The button that puts the helper in place is in the card of the
+        // helper, and that card is in every mode of the app - so the words
+        // point at it and not at the card of the gateway, which a machine
+        // in the tunnel mode does not have.
+        "The helper of the gateway mode is not installed. Install it with the button in the card of the helper.": "网关模式的 helper 还没装。用 helper 卡片里的「安装」按钮装上。",
         "The helper of the gateway mode is gone.": "网关模式的 helper 已卸载。",
         "The password of an administrator is asked for. The installation waits for it.": "系统会要求管理员密码，安装在等这个密码。",
-        "The helper is a program of root: it loads the rules of the packet filter, turns the forwarding of the machine on, and asks the kernel where a redirected connection was going. Installing it needs the password of an administrator; taking it out puts the machine back the way it was.": "helper 是一个 root 程序：它装载过滤器规则、打开本机转发、并向内核打听被重定向的连接原来要去哪。安装需要管理员密码；卸载会把机器恢复原样。",
+        "The helper is a program of root: it loads the rules of the packet filter, turns the forwarding of the machine on, asks the kernel where a redirected connection was going, and takes the IPv6 resolver of the card away so that the names this Mac asks over IPv6 do not go to the router in plain text. Installing it needs the password of an administrator; taking it out puts the machine back the way it was.": "helper 是一个 root 程序：它装载过滤器规则、打开本机转发、向内核打听被重定向的连接原来要去哪，还会把网卡的 IPv6 解析器摘走，好让本机经 IPv6 问出去的名字不再明文去问路由器。安装需要管理员密码；卸载会把机器恢复原样。",
         "Interface": "网卡",
         "Choose": "请选择",
         "Status": "状态",
@@ -289,6 +295,12 @@ enum L10n {
         "The IPv6 resolver of the router is offered to this Mac": "本机拿得到路由器的 IPv6 解析器",
         "The state of the resolvers is not known": "解析器的状态还不清楚",
         "The names this Mac asks over IPv6 go to the router in plain text. The helper of the gateway mode is the one that can take the IPv6 resolver of the card away, and it is not installed.": "本机经 IPv6 问的名字会明文去问路由器。网关模式的 helper 才能把网卡的 IPv6 解析器摘走,而它没有安装。",
+        // The way out of the plain text over ipv6. The helper is named after
+        // the gateway mode, and it is put in place on a machine that runs the
+        // tunnel as well, so the words have to say what it is for there.
+        "The gateway mode does not work without the helper: it is the program of root that loads the rules of the packet filter and turns the forwarding of the machine on. It is also the one that can take the IPv6 resolver of the card away, so that the names this Mac asks over IPv6 do not go to the router in plain text while the DNS proxy is on.": "没有 helper，网关模式做不了：装载过滤器规则、打开本机转发的是它。它也是唯一能把网卡的 IPv6 解析器摘走的那个，好让本机经 IPv6 问出去的名字在 DNS 代理开着的时候不再明文去问路由器。",
+        "The helper of the gateway mode is the one program of root that can take the IPv6 resolver of the card away. It is named after the gateway mode, and putting it in place here does not turn the gateway on and does not change the traffic of this machine: it gives the app the hand it needs, so that the names this Mac asks over IPv6 do not go to the router in plain text while the DNS proxy is on.": "网关模式的 helper 是唯一能把网卡的 IPv6 解析器摘走的 root 程序。它是按网关模式命名的，在这里装上它不会打开网关，也不改本机的流量：它只是给了 app 一双 root 的手，好让本机经 IPv6 问出去的名字在 DNS 代理开着的时候不再明文去问路由器。",
+        "Nobody has said yet what the card of this machine is given. The helper of the gateway mode is the one that can say it and the one that can change it: putting it in place gives the app the hand it needs to take the IPv6 resolver of the card away, so that the names this Mac asks over IPv6 do not go to the router in plain text while the DNS proxy is on.": "还没有人说过本机的网卡拿到了什么解析器。网关模式的 helper 是唯一能说出它、也是唯一能改它的那个：装上它就是给了 app 一双 root 的手，能把网卡的 IPv6 解析器摘走，好让本机经 IPv6 问出去的名字在 DNS 代理开着的时候不再明文去问路由器。",
         "The names of this Mac are asked of the IPv4 resolver only, and the DNS proxy takes them into the tunnel. The IPv6 resolver of the router is put back when the DNS proxy goes off.": "本机的名字只问 IPv4 解析器,由 DNS 代理把它们带进隧道。DNS 代理关掉时,路由器的 IPv6 解析器会放回去。",
         "The card is given the resolvers it had. The names this Mac asks over IPv6 go to the router in plain text.": "网卡拿回它原来的解析器。本机经 IPv6 问的名字会明文去问路由器。",
         "The helper of the gateway mode did not say what the card is given.": "网关模式的 helper 没有说网卡拿到了什么。",

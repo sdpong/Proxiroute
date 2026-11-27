@@ -258,6 +258,23 @@ run_test dnsanswer_tests.swift "$APP/DNSAnswer.swift"
 # keeps its say, it looks at the entry again, and the write that comes after
 # the one that was made without asking takes the gate of the write again.
 run_test dnslatesay_tests.swift "$APP/DNSAnswer.swift"
+# The probe of the provider, while the entry of the dns proxy is off: the
+# system does not call the provider then, so the question is not asked and
+# its silence is not a silence. The machine is asked all the same, and the
+# hold of the book still opens when the machine has no name.
+run_test probeoff_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProviderBook.swift" "$APP/DNSProxyProbe.swift"
+# The state of the entry of the dns proxy, and the number of the writes that
+# landed: the half that comes late has to know whether the state it has is
+# the newest one.
+run_test entrystate_tests.swift "$APP/DNSEntryState.swift"
+# The step that is turned off and turned on again: the half that was refused
+# is not the whole step, and the whole step is not a success because of the
+# half that was taken.
+run_test halfrefused_tests.swift "$APP/DNSProviderRevival.swift" "$APP/AppLog.swift"
+# The way to install the helper of the gateway mode: it is not a door of the
+# gateway mode only, and the rule that says when it is offered is a rule of
+# its own.
+run_test helperoffer_tests.swift "$APP/HelperOffer.swift" "$APP/DNSResolverState.swift" "$APP/RuntimeMode.swift" "$APP/L10n.swift" "$APP/GatewayProtocol.swift"
 run_shared_test ipv6_tests.swift
 run_test dnspolicy_tests.swift "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
 run_shared_test dnsparser_tests.swift

@@ -56,6 +56,12 @@ enum DNSProviderBook {
         // The provider was asked whether it is answering, and the machine was
         // asked whether it has a name.
         //
+        // This door is for the entry of the dns proxy being on: the provider
+        // is on the road of the machine then, and what it says about itself
+        // is information about it. While the entry is off the system does
+        // not call the provider at all, and the other door is the one to
+        // use - see noteTheEntryIsOff.
+        //
         // providerAnswers: did the provider answer the question that is not a
         // name? A provider that answers is there.
         //
@@ -93,6 +99,48 @@ enum DNSProviderBook {
             guard !machineHasAName else { return .none }
             guard !holding else { return .none }
             silences = 0
+            holding = true
+            return .turnItOff
+        }
+
+        // The entry of the dns proxy is off: the provider was not asked.
+        //
+        // While the entry is off the system does not call the provider: the
+        // questions of the machine go to the resolver of the network, and the
+        // refusal of the provider does not come - not because the provider is
+        // gone, but because the provider is not called. So there is no
+        // silence of the provider to count here, and none to reason with: the
+        // silence of the provider while the entry is off is what the provider
+        // does by definition, and it says nothing about the provider.
+        //
+        // The row of the silences is not touched either. It counts the
+        // silences of a provider that was on the road of the machine, and
+        // this provider was not asked.
+        //
+        // The machine is asked all the same, because that question is a real
+        // one whether the entry is on or off: the machine has a name, or it
+        // has none. And the hold still opens when the machine has no name.
+        //
+        // That leg must not be lost while the entry is off: the hold is what
+        // gives the provider another chance, and the chance is the only way
+        // out of the dark. It was measured on this machine on the twenty
+        // seventh of November 2026: the entry was off because the provider
+        // was not there, the app gave the provider another chance, the
+        // provider came back, and the hold was let go. A book that took the
+        // leg away while the entry is off would leave the machine in the
+        // dark for ever, with the provider waiting for a question that is
+        // never asked.
+        //
+        // machineHasAName: can the machine get an answer for a name right
+        // now?
+        mutating func noteTheEntryIsOff(machineHasAName: Bool) -> Decision {
+            // The machine has a name: nothing is to be done. The provider was
+            // not asked and the machine is not in the dark, and those two
+            // facts are all there is to say.
+            guard !machineHasAName else { return .none }
+            // The hold is already open: the entry that is off stays off, and
+            // the chance of the provider comes on its own time.
+            guard !holding else { return .none }
             holding = true
             return .turnItOff
         }

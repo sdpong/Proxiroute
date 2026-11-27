@@ -163,6 +163,12 @@ struct DNSSettingsView: View {
         // the window is reused when it is opened again, so the fields are filled
         // from the stored settings every time the window comes up
         .onAppear(perform: load)
+        .onAppear {
+            // the helper may have been taken away while the window was closed,
+            // so the state of it is asked before the window says anything
+            // about the way to install it
+            viewModel.gateway.refreshHelperState()
+        }
         .onChange(of: viewModel.dnsSettingsOpenCount) { _ in load() }
     }
 
@@ -243,7 +249,51 @@ struct DNSSettingsView: View {
             Text(viewModel.resolverState.detail)
                 .font(.caption)
                 .foregroundColor(.secondary)
+            // The way out of the plain text over ipv6.
+            //
+            // The card of the machine said that the helper of the gateway
+            // mode is not installed, and that was all it said: the running
+            // mode used to decide whether the helper could be installed at
+            // all, so a machine in the tunnel mode was told that the names
+            // of the machine go out in plain text and had no way to stop it.
+            //
+            // The offer is the way, and it is asked of a rule of its own so
+            // that it can be looked at without a machine.
+            if let offer = helperOffer, let why = offer.why {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(why.words)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button(L10n.t("Install the Helper")) {
+                        viewModel.gateway.installHelper()
+                    }
+                    .disabled(viewModel.gateway.isInstalling)
+
+                    if viewModel.gateway.isInstalling {
+                        Text(L10n.t("The password of an administrator is asked for. The installation waits for it."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
+    }
+
+    // Whether the way to install the helper is offered here.
+    //
+    // The rule is a rule of its own, so that it can be looked at without a
+    // machine: the running mode does not hide the way any more, and a
+    // machine that runs the tunnel is told what the helper is wanted for.
+    private var helperOffer: HelperOffer.Verdict? {
+        let verdict = HelperOffer.shouldOffer(
+            runtimeMode: viewModel.runtimeMode,
+            helperIsInstalled: viewModel.gateway.helperState.isInstalled,
+            resolverState: viewModel.resolverState
+        )
+        return verdict.isOffered ? verdict : nil
     }
 
     // What the system says about the entry of the dns proxy, in words.

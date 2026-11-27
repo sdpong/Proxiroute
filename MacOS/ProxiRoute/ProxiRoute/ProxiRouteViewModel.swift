@@ -730,6 +730,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // same to the system, and macOS has one slot for the dns proxy:
             // only ours is ever spoken about.
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+            // The state that the window sees is put in the book: it is a
+            // state of the entry, and the book is the one place that says
+            // what the state of the entry is.
+            _ = self.theBookOfTheEntry.theStateOfTheEntry(isOurs: ours, isOn: manager.isEnabled)
             guard ours else {
                 completion(.absent)
                 return
@@ -2201,6 +2205,24 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let readStartedAt = Date()
         manager.loadFromPreferences { [weak self] loadError in
             guard let self = self else { return }
+            // The state of the entry is taken out of the object of the system
+            // at the moment the answer of the system lands.
+            //
+            // The object of the system is one object, and every read of the
+            // app fills it and every write of the app changes it: it was
+            // measured on the twenty seventh of November 2026 on this machine
+            // that two NEDNSProxyManager.shared() are one object, and that a
+            // NEDNSProxyManager() that the app makes itself is that same
+            // object too. So the state has to be taken while it is the state
+            // that this read found, and it has to be given the number of the
+            // writes of the entry that have landed by then.
+            //
+            // It is taken here and not where the decision is taken, because
+            // the instrument can hold the answer back for six seconds after
+            // this, and a write of the entry can land in between.
+            let theStateOfTheEntry = self.theBookOfTheEntry.theStateOfTheEntry(
+                isOurs: manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier,
+                isOn: manager.isEnabled)
             // The instrument of the two halves of one write: the answer of
             // the system is held back, so that the write that does not wait
             // for it is in the air when the answer comes.
@@ -2209,12 +2231,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 AppLog.write("the answer about the dns proxy entry is held back by the instrument: \(held) ms")
                 DispatchQueue.main.asyncAfter(deadline: .now() + Double(held) / 1000) {
                     self.theAnswerAboutTheEntry(answered: answered, manager: manager, loadError: loadError,
-                                                attempt: attempt, from: whereFrom, readStartedAt: readStartedAt)
+                                                attempt: attempt, from: whereFrom, readStartedAt: readStartedAt,
+                                                theStateOfTheEntry: theStateOfTheEntry)
                 }
                 return
             }
             self.theAnswerAboutTheEntry(answered: answered, manager: manager, loadError: loadError,
-                                        attempt: attempt, from: whereFrom, readStartedAt: readStartedAt)
+                                        attempt: attempt, from: whereFrom, readStartedAt: readStartedAt,
+                                        theStateOfTheEntry: theStateOfTheEntry)
         }
         // The system did not answer in five seconds. The entry is written
         // anyway.
@@ -2258,7 +2282,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // the entry, and the other one does not.
     private func theAnswerAboutTheEntry(answered: DNSAnswered, manager: NEDNSProxyManager,
                                         loadError: Error?, attempt: Int, from whereFrom: String,
-                                        readStartedAt: Date) {
+                                        readStartedAt: Date, theStateOfTheEntry: DNSEntryState) {
         answered.value = true
         // The read says who asked for it, and not only that it was on
         // the way of a write: the read is the first half of a write, and
@@ -2296,9 +2320,25 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         //
         // The claim says that one of the two halves writes the entry. It
         // does not say that the decision of the half that comes afterwards
-        // is thrown away: this half has read the entry of the system, and
-        // the state it has read is the state of the entry after the write
-        // that was made without asking.
+        // is thrown away: this half has read the entry of the system.
+        //
+        // But the state it has read is not always the state of the entry
+        // after the write that was made without asking. That write landed
+        // after this read, and it changed the entry. And the object of the
+        // system is one object, which every read of the app fills and every
+        // write of the app changes, so what is in it is the state of the
+        // last one that landed - and not the state of this read.
+        //
+        // It was measured on the twenty seventh of November 2026 on this
+        // machine: the late half looked at a state that was older than the
+        // write that was made without asking, and it wrote the entry a
+        // second time with the same value.
+        //
+        // So the state of this read is carried along with it, and the number
+        // of the writes of the entry that had landed when the state was
+        // taken. When a write has landed since, that state is old, and the
+        // state that the write produced is the one the decision is taken
+        // from.
         //
         // So the decision of this half is taken, and the entry is written
         // again only when it is not what it should be. The half that does
@@ -2308,7 +2348,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let theClaimWasTaken = answered.claimTheWriteOfTheEntry()
         if theClaimWasTaken {
             self.theAnswerDecidesTheEntry(manager: manager, loadError: loadError, attempt: attempt,
-                                          from: whereFrom, theGateIsOurs: true)
+                                          from: whereFrom, theGateIsOurs: true,
+                                          theStateOfTheEntry: theStateOfTheEntry)
             return
         }
         AppLog.write("the dns proxy entry was written without asking, and the system answered afterwards: the entry is looked at again")
@@ -2317,7 +2358,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // without asking has to take the gate again.
         DispatchQueue.main.async {
             self.theAnswerDecidesTheEntry(manager: manager, loadError: loadError, attempt: attempt,
-                                          from: "\(whereFrom) after the answer came late", theGateIsOurs: false)
+                                          from: "\(whereFrom) after the answer came late", theGateIsOurs: false,
+                                          theStateOfTheEntry: theStateOfTheEntry)
         }
     }
 
@@ -2335,9 +2377,32 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // write that comes after it has to take the gate again, or two writes
     // are on their way at the same time and the system refuses the second
     // one with "configuration is stale".
+    //
+    // It is told the state that its own read found. That state can be old:
+    // a write of the entry can have landed between the answer of the system
+    // and this moment, and the entry is not what the state says any more.
+    // The number of the writes says whether that has happened.
     private func theAnswerDecidesTheEntry(manager: NEDNSProxyManager, loadError: Error?,
-                                           attempt: Int, from whereFrom: String, theGateIsOurs: Bool) {
-        let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+                                           attempt: Int, from whereFrom: String, theGateIsOurs: Bool,
+                                           theStateOfTheEntry: DNSEntryState) {
+        // The state that the decision is taken from.
+        //
+        // The state of the book is the newest one, and it is never old: the
+        // write that brought the number of the writes up put the state it
+        // produced there with it. So when the state that this half holds is
+        // old, the state of the book is the state of the entry, and this
+        // half decides from that one and not from the one it read.
+        //
+        // The two questions are asked one after the other, and the answer of
+        // the second one is the one that is used: a write that lands between
+        // them is a write that the first question did not know about, and
+        // the second one picks the state that the write produced.
+        let theStateIsOld = self.theBookOfTheEntry.isOld(theStateOfTheEntry)
+        let theStateToUse = self.theBookOfTheEntry.theStateToDecideFrom(theStateThatIsHeld: theStateOfTheEntry)
+        if theStateIsOld {
+            AppLog.write("the state that this half read is old: \(theStateOfTheEntry.theNumberOfTheWrites) writes of the dns proxy entry had landed when it was read, \(self.theBookOfTheEntry.theNumberOfTheWrites) have landed now")
+        }
+        let ours = theStateToUse.isOurs
         // The entry has to be there, even while the hold is on.
         //
         // The system takes the whole configuration away when the signature
@@ -2374,7 +2439,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // as an entry that is gone, and writes our own in its place,
         // so nothing of anybody else is ever touched.
         let note = L10n.t("DNS proxy is off (Enable DNS in the settings tab). Host name rules and send hostname do not work.")
-        guard loadError == nil, manager.isEnabled else {
+        guard loadError == nil, theStateToUse.isOn else {
             // Nothing was written: the entry is already off.
             //
             // The gate is let go of it only when this half holds it: the
@@ -2391,6 +2456,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         manager.isEnabled = false
         let offStartedAt = Date()
         manager.saveToPreferences { error in
+            if error == nil {
+                // The write has landed: the number of the writes of the entry
+                // goes up, and the state of the entry is the state that was
+                // written. The entry was ours and it is off now.
+                self.theBookOfTheEntry.aWriteHasLanded(isOurs: true, isOn: false)
+            }
             DispatchQueue.main.async {
                 self.noteTheTimeOfTheWrite(from: whereFrom, what: "off", startedAt: offStartedAt, error: error)
                 self.theWriteOfTheEntryIsOver()
@@ -2497,6 +2568,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         manager.isEnabled = enable
         let writeStartedAt = Date()
         manager.saveToPreferences { error in
+            if error == nil {
+                // The write has landed: the number of the writes of the entry
+                // goes up, and the state of the entry is the state that was
+                // written - ours, and on or off as it was written.
+                //
+                // The state is not read out of the object of the system here:
+                // the object is one object, and a read of the app can have
+                // filled it between this write and this moment.
+                self.theBookOfTheEntry.aWriteHasLanded(isOurs: true, isOn: enable)
+            }
             DispatchQueue.main.async {
                 self.noteTheTimeOfTheWrite(from: whereFrom, what: enable ? "on" : "off", startedAt: writeStartedAt, error: error)
                 // The write is over: the gate is let go of it, and the write
@@ -2720,6 +2801,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             guard error == nil else { return }
             let manager = NEDNSProxyManager.shared()
             let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+            // The state of the entry is taken out of the object of the system
+            // at the moment the answer of the system lands, and it is put in
+            // the book: the book is the one place that says what the state
+            // of the entry is.
+            _ = self.theBookOfTheEntry.theStateOfTheEntry(isOurs: ours, isOn: manager.isEnabled)
             // The card of the machine is given the resolvers that go with the
             // entry as it is in the system right now.
             //
@@ -2795,31 +2881,65 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // The question is cheap: it is a name that is not a name, asked of
         // the resolver of this machine, and the answer of this proxy is told
         // apart from the answer of the resolver of the network.
+        //
+        // The state of the entry is read here, and not on the queue that
+        // asks: the answer of the provider says something about the provider
+        // only while the system calls it, and the state has to be the one of
+        // the moment of the question.
+        //
+        // It is the state of the entry as the app has it: the app is the one
+        // that writes the entry, and what it has is what it last wrote. The
+        // reading of the entry in the system is at most thirty seconds old,
+        // and a state that is thirty seconds old would ask the question of
+        // the provider for thirty seconds after the entry was turned off -
+        // which is the very thing this state is here to stop.
+        let entryIsOn = self.whatTheDNSEntryHasToBe()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let answering = DNSProxyProbe.isAnswering()
+            // The provider is asked only while the entry of the dns proxy is
+            // on.
+            //
+            // While the entry is off, the system does not call the provider:
+            // the questions of the machine go to the resolver of the
+            // network, and the refusal of the provider does not come - not
+            // because the provider is gone, but because the provider is not
+            // called. So the question is not asked then, and its silence is
+            // not a silence of the provider: it is what the provider does by
+            // definition.
+            let finding = DNSProxyProbe.findOut(entryIsOn: entryIsOn, ask: { DNSProxyProbe.isAnswering() })
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard !answering else {
+                switch finding {
+                case .theProviderAnswers:
                     // The provider is there. If the entry was turned off
                     // because the provider was not there, the way back is
                     // asked about - and the way back is the machine having a
                     // name, not the provider being there.
                     self.theProviderIsThere()
-                    return
+                case .theProviderIsSilent:
+                    // The provider does not answer. The machine is asked as
+                    // well: a provider that is busy answers late, and only a
+                    // machine without a name says that the provider is really
+                    // gone.
+                    self.theProviderIsNotThere()
+                    // The entry is not written again on every question: the
+                    // system refuses the configuration while the extension is
+                    // waiting for its approval, and that is a state that
+                    // passes. Writing it every fifteen seconds would not let
+                    // it pass.
+                    let now = Date()
+                    guard now.timeIntervalSince(self.lastDNSRewriteAt) > self.dnsRewriteInterval else { return }
+                    self.lastDNSRewriteAt = now
+                    self.addLog("INFO", L10n.t("The DNS proxy was not called by the system. It is being written again, so host names are known again."))
+                    self.applyDNSProxy(from: "the rewrite")
+                case .theProviderWasNotAsked:
+                    // The entry of the dns proxy is off: the provider was not
+                    // asked, and its silence is not a silence. The machine is
+                    // asked all the same - that question is a real one - and
+                    // the hold of the book still opens when the machine has no
+                    // name: the hold is what gives the provider another
+                    // chance, and the chance is the only way out of the dark.
+                    self.theProviderWasNotAsked()
                 }
-                // The provider does not answer. The machine is asked as well:
-                // a provider that is busy answers late, and only a machine
-                // without a name says that the provider is really gone.
-                self.theProviderIsNotThere()
-                // The entry is not written again on every question: the
-                // system refuses the configuration while the extension is
-                // waiting for its approval, and that is a state that passes.
-                // Writing it every fifteen seconds would not let it pass.
-                let now = Date()
-                guard now.timeIntervalSince(self.lastDNSRewriteAt) > self.dnsRewriteInterval else { return }
-                self.lastDNSRewriteAt = now
-                self.addLog("INFO", L10n.t("The DNS proxy was not called by the system. It is being written again, so host names are known again."))
-                self.applyDNSProxy(from: "the rewrite")
             }
         }
     }
@@ -2848,6 +2968,44 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.theMachineIsBeingAsked = false
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: false,
                                                                      machineHasAName: !dark))
+            }
+        }
+    }
+
+    // The provider of the dns proxy was not asked: the entry of the dns proxy
+    // is off.
+    //
+    // The system does not call the provider while the entry is off, so the
+    // question of the provider would have been a question about the resolver
+    // of the network. Its silence is not a silence of the provider, and it
+    // is not counted as one.
+    //
+    // The machine is asked all the same. That question is a real one whether
+    // the entry is on or off: the machine has a name, or it has none. And a
+    // machine without a name opens the hold of the book of the provider: the
+    // hold is what gives the provider another chance, and the chance is the
+    // only way out of the dark.
+    //
+    // That leg must not be lost while the entry is off. It was measured on
+    // this machine on the twenty seventh of November 2026: the entry was off
+    // because the provider was not there, the app gave the provider another
+    // chance, the provider came back, and the hold was let go.
+    private func theProviderWasNotAsked() {
+        guard !theMachineIsBeingAsked else { return }
+        theMachineIsBeingAsked = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let dark = DNSProxyProbe.isDark()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.theMachineIsBeingAsked = false
+                let decision = self.providerBook.noteTheEntryIsOff(machineHasAName: !dark)
+                if decision == .turnItOff {
+                    // The log of the app says what really happened: the
+                    // provider was not asked, and it is the machine that has
+                    // no name.
+                    AppLog.write("the entry of the dns proxy is off and the machine has no name: the provider is given another chance", level: "ERROR")
+                }
+                self.applyTheProviderDecision(decision)
             }
         }
     }
@@ -2946,6 +3104,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                                            manager: NEDNSProxyManager.shared(),
                                            protocolToWrite: proto,
                                            extensionIdentifier: self.extensionIdentifier) { written, words in
+                    if written {
+                        // The write has landed: the number of the writes of the
+                        // entry goes up, and the state of the entry is the
+                        // state that was written. The chance writes the entry
+                        // of this app on again - it turns it off and on, or it
+                        // takes it out and puts it back - and it leaves it on
+                        // and ours.
+                        self.theBookOfTheEntry.aWriteHasLanded(isOurs: true, isOn: true)
+                    }
                     // The write is over: the gate is let go of it, and the write
                     // that somebody wanted while it was on its way goes now.
                     self.theWriteOfTheEntryIsOver()
@@ -2975,7 +3142,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         // did, and the step can still have worked.
                         AppLog.write("the system said something while the step \(step) was tried: \(words)", level: "WARN")
                     }
-                    if results[step] == .theProviderIsBack {
+                    if results[step]?.theProviderAnswered == true {
                         // The provider is there. But the provider being there
                         // is not enough: the machine has to be able to get an
                         // answer for a name as well, or the entry goes off
@@ -2984,6 +3151,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         // does not make an exception of it.
                         self.providerChancesThatFailed = 0
                         AppLog.write("the provider of the dns proxy is back: the machine is asked whether it can get a name")
+                        // The provider being there and the step being the step
+                        // that was written down are two things. The system can
+                        // refuse one half of the step and take the other one,
+                        // and the provider is then there all the same: it was
+                        // measured on the twenty sixth of November 2026 on
+                        // this machine that the write that turned the entry
+                        // off was refused in five chances in a row, and the
+                        // provider was back two seconds later. The hold is
+                        // let go either way, and the refusal is said out loud
+                        // so that nobody reads the log and thinks that the
+                        // step was the one that was written down.
+                        if let result = results[step], case .theProviderIsBackAfterAHalfWasRefused(let half) = result {
+                            AppLog.write("the system refused \(half.whatItIs) of the step \(step): the provider is there all the same", level: "WARN")
+                        }
                         self.addLog("INFO", L10n.t("The provider of the DNS proxy is back. The entry is on, and the machine is asked whether it can get a name."))
                         self.askTheMachine { dark in
                             self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
@@ -3067,6 +3248,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // second write: it is a note that somebody wants the entry written, and
     // it is written after the one that is on its way.
     private var theGateOfTheWrite = EntryWriteGate()
+
+    // The book of the entry of the dns proxy.
+    //
+    // It is the one place that says what the state of the entry is and how
+    // many writes of it have landed. The number of the writes is what tells
+    // a half that comes late whether the state it holds is old.
+    //
+    // The book is one, and not one per reader: the entry of the dns proxy is
+    // one slot in the system and the app is one process.
+    private let theBookOfTheEntry = DNSEntryBook.shared
 
     // How long a write of the entry may hold the gate before the gate is
     // let go of it.

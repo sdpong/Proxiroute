@@ -28,11 +28,20 @@ struct SettingsTabView: View {
         ScrollView {
             VStack(spacing: 16) {
                 modeCard
+                // The helper of the gateway mode is a program of root, and
+                // the running mode used to say whether it could be
+                // installed at all: the button that puts it in place was in
+                // the card of the gateway, and that card was only shown in
+                // the gateway mode. The card of the helper is here in every
+                // mode, because the helper is also the one that takes the
+                // ipv6 resolver of the card away, and a machine that ran the
+                // tunnel had no way to get it.
+                helperCard
                 // the gateway mode has a card of its own: the switch that
-                // turns it on, the helper that has to be there for it, and
-                // the routing options that say where the traffic goes when
-                // this machine is the gateway of the network. The other modes
-                // use the defaults.
+                // turns it on, the interface the other terminals reach this
+                // machine through, and the routing options that say where
+                // the traffic goes when this machine is the gateway of the
+                // network. The other modes use the defaults.
                 if viewModel.runtimeMode == .gateway {
                     gatewayCard
                 }
@@ -76,9 +85,9 @@ struct SettingsTabView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     // The gateway mode is meant for the other terminals of
-                    // the network. The card below says whether the helper of
-                    // the gateway mode is there, and whether the gateway is
-                    // on, so that the person is not left waiting for a
+                    // the network. The cards below say whether the helper
+                    // of the gateway mode is there, and whether the gateway
+                    // is on, so that the person is not left waiting for a
                     // traffic that never comes.
                     if viewModel.runtimeMode == .gateway {
                         Text(L10n.t("This machine is the gateway of the network: the other terminals reach it through the interface below, and their traffic goes out by the rules of the app."))
@@ -128,32 +137,29 @@ struct SettingsTabView: View {
         )
     }
 
-    // MARK: - the gateway
-
-    // The gateway mode: the switch that turns it on, the interface the other
-    // terminals reach this machine through, the helper that has to be there
-    // for it, and the routing options that say where the traffic goes.
+    // The card of the helper.
     //
-    // The helper is a program of root that the app installs by itself, with
-    // the password of an administrator. The card says when it is not there,
-    // because without it the traffic of the network has nowhere to go, and
-    // the reason has to be in words.
-    private var gatewayCard: some View {
-        SettingsCard(icon: "network", title: L10n.t("Gateway")) {
+    // The helper is a program of root, and putting it in place needs the
+    // password of an administrator. The app asks macOS for that privilege,
+    // the way every other installer does, so that the person does not have
+    // to type a command in a terminal.
+    //
+    // The card is in every mode. The helper is named after the gateway mode
+    // because that is where it came from, and the mode used to hide the way
+    // to install it: a machine that ran the tunnel was told that the names
+    // of the machine went out over ipv6 in plain text, and it had no way to
+    // get the one program of root that can take the ipv6 resolver of the
+    // card away.
+    private var helperCard: some View {
+        SettingsCard(icon: "wrench.and.screwdriver", title: L10n.t("Helper of the Gateway Mode")) {
             Form {
-                // The helper of the gateway mode is a program of root, and
-                // putting it in place needs the password of an administrator.
-                // The app asks macOS for that privilege, the way every other
-                // installer does, so that the person does not have to type a
-                // command in a terminal.
-                //
-                // It is the first thing in the card, because it is the thing a
-                // person looks for: without the helper the gateway mode does
-                // nothing at all, and the buttons that put it in place were
-                // below the fold, where a person does not find them.
+                // It is the first thing in the card, because it is the thing
+                // a person looks for: without the helper the gateway mode
+                // does nothing at all, and without it the names of the
+                // machine go out over ipv6 in plain text.
                 Section {
                     HStack {
-                        Text(L10n.t("Helper of the Gateway Mode"))
+                        Text(L10n.t("State"))
                         Spacer()
                         Text(helperStateText)
                             .foregroundColor(helperIsInstalled ? .green : .secondary)
@@ -189,9 +195,31 @@ struct SettingsTabView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } footer: {
-                    Text(L10n.t("The helper is a program of root: it loads the rules of the packet filter, turns the forwarding of the machine on, and asks the kernel where a redirected connection was going. Installing it needs the password of an administrator; taking it out puts the machine back the way it was."))
+                    Text(L10n.t("The helper is a program of root: it loads the rules of the packet filter, turns the forwarding of the machine on, asks the kernel where a redirected connection was going, and takes the IPv6 resolver of the card away so that the names this Mac asks over IPv6 do not go to the router in plain text. Installing it needs the password of an administrator; taking it out puts the machine back the way it was."))
                 }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity)
+            .onAppear {
+                // the helper may have been taken away while the window was
+                // closed, so the card asks before it shows anything
+                viewModel.gateway.refreshHelperState()
+            }
+        }
+    }
 
+    // MARK: - the gateway
+
+    // The gateway mode: the switch that turns it on, the interface the other
+    // terminals reach this machine through, and the routing options that say
+    // where the traffic goes.
+    //
+    // The helper that has to be there for it has a card of its own, because
+    // the helper is wanted in the other modes as well: it is the one that
+    // takes the ipv6 resolver of the card away.
+    private var gatewayCard: some View {
+        SettingsCard(icon: "network", title: L10n.t("Gateway")) {
+            Form {
                 Section {
                     Toggle(L10n.t("Turn the gateway on"), isOn: Binding(
                         get: { viewModel.gateway.isEnabled },
@@ -292,11 +320,6 @@ struct SettingsTabView: View {
             }
             .formStyle(.grouped)
             .frame(maxWidth: .infinity)
-            .onAppear {
-                // the helper may have been taken away while the window was
-                // closed, so the card asks before it shows anything
-                viewModel.gateway.refreshHelperState()
-            }
             SettingsCardFooter {
                 Button(L10n.t("Save")) {
                     viewModel.updateRouteSettings(route)

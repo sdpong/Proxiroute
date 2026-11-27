@@ -141,11 +141,14 @@ enum GatewayHelperClient {
     // The words for a helper that is not there.
     //
     // The helper is installed by the package of ProxiRoute, or by the button
-    // of the settings of the gateway mode: the app asks macOS for the
-    // privilege and puts it in place by itself. A build that is only the app
-    // bundle - the one that is unpacked from a zip - has the helper in it as
-    // well, so the button works there too.
-    static let notInstalledMessage = "The helper of the gateway mode is not installed. Install it with the button in the settings of the gateway mode, or install ProxiRoute with its package."
+    // of the card of the helper: the app asks macOS for the privilege and
+    // puts it in place by itself. A build that is only the app bundle - the
+    // one that is unpacked from a zip - has the helper in it as well, so the
+    // button works there too.
+    //
+    // The card of the helper is in every mode of the app, so the words do
+    // not point at a place that a machine in the tunnel mode does not have.
+    static let notInstalledMessage = "The helper of the gateway mode is not installed. Install it with the button in the card of the helper, or install ProxiRoute with its package."
 
     private static func notInstalled() -> String {
         return notInstalledMessage

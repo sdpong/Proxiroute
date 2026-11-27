@@ -124,7 +124,13 @@ if !source.isEmpty {
 
     // The decision of the late half is taken on the main queue: the gate of
     // the write lives there.
-    check(source.contains("from: \"\\(whereFrom) after the answer came late\", theGateIsOurs: false)"),
+    //
+    // The shape of the call grew in the round 97: the state of the entry
+    // came with it, so that the late half knows whether the state it has is
+    // the newest one. What is pinned here is the queue and the flag of the
+    // gate, and not the end of the line - the call has more words after it
+    // now, and it is still the call of the late half.
+    check(source.contains("from: \"\\(whereFrom) after the answer came late\", theGateIsOurs: false"),
           "the late decision is taken on the main queue, and the write says where it comes from")
 
     // The write that comes after the one that was made without asking takes

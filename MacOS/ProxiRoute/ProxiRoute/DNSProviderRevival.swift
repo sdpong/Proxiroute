@@ -41,6 +41,24 @@ import NetworkExtension
 // now. That is not a failed chance - nothing was tried - and it is said
 // out loud, so that the chance comes again at the next look instead of
 // being spent on nothing.
+//
+// And a step of the second or of the third kind has two halves: the entry is
+// turned off and then on again, or the entry is taken out of the system and
+// written into it again. The system refuses whole writes, and the two halves
+// of a step are two whole writes - so the system can refuse one of them and
+// take the other one, and the step is then not the step that was written
+// down.
+//
+// That was measured on the twenty sixth of November 2026 on this machine: in
+// five chances in a row the system refused the write that turned the entry
+// off ("configuration is stale [domain: NEDNSProxyErrorDomain, code: 3]"),
+// took the write that turned it on again, and the provider was back two
+// seconds later. The old way of telling it said that the step worked - the
+// half that was refused was thrown away and only its words were kept - and
+// the caller said that the provider was brought back. The answer of a step
+// says now that a half of it was refused, and which half it was, so that
+// nobody is told that a step brought the provider back when the system
+// refused half of it.
 enum DNSProviderRevival {
 
     // What can be done to make the system call the provider.
@@ -72,6 +90,42 @@ enum DNSProviderRevival {
         case takeItOutAndPutItBack
     }
 
+    // Which half of a step the system refused.
+    //
+    // The steps of the second and of the third kind have two halves: the
+    // entry is turned off and then on again, or the entry is taken out of
+    // the system and written into it again. The system refuses whole writes
+    // and not half steps - that is what the measurement of the twenty sixth
+    // of November 2026 says - and the two halves of a step are two whole
+    // writes. So the system can refuse one of them and take the other one,
+    // and the half that was refused has to be named: a step that was taken
+    // after a refused half is not the step that was written down.
+    enum Half: Equatable {
+        // the half that turns the entry off, or takes it out of the system
+        case theFirstHalf
+        // the half that writes the entry on again, or into the system again
+        case theSecondHalf
+
+        // What the half is called when it is said out loud.
+        var whatItIs: String {
+            switch self {
+            case .theFirstHalf: return "the first half"
+            case .theSecondHalf: return "the second half"
+            }
+        }
+
+        // The mark that says that this half was refused.
+        //
+        // The words of the system are free text, and a caller must not guess
+        // from them - so the words that are said about a refused half begin
+        // with this mark, and the function that reads the mark is the only
+        // one that reads it. The words of the system are behind the mark:
+        // they are of the system, and they are not to be taken apart.
+        var theMark: String {
+            "\(whatItIs) of the step was refused: "
+        }
+    }
+
     // What the answer of one step was.
     enum Result: Equatable {
         // the provider is answering the machine
@@ -80,6 +134,52 @@ enum DNSProviderRevival {
         case theProviderIsNotBack
         // the system would not read or write the entry: nothing was tried
         case theSystemRefused
+        // the system refused one half of the step and took the other one:
+        // the provider is answering, and the step was not the step that was
+        // written down
+        case theProviderIsBackAfterAHalfWasRefused(Half)
+        // the system refused one half of the step and took the other one:
+        // the provider is still not there
+        case theProviderIsNotBackAfterAHalfWasRefused(Half)
+
+        // Is the provider answering the machine after this step?
+        //
+        // The refusal of a half of the step and the answer of the provider
+        // are two different things. The system can refuse to turn the entry
+        // off and take the write that turns it on again, and the provider is
+        // then there - that was measured on the twenty sixth of November
+        // 2026 on this machine. The app has to let the hold go when the
+        // provider is answering, and to say that the step was not the step
+        // that was written down.
+        var theProviderAnswered: Bool {
+            switch self {
+            case .theProviderIsBack, .theProviderIsBackAfterAHalfWasRefused: return true
+            case .theProviderIsNotBack, .theProviderIsNotBackAfterAHalfWasRefused: return false
+            case .theSystemRefused: return false
+            }
+        }
+
+        // What the answer of the step is, in words.
+        //
+        // The words are here and not in the caller, because the caller says
+        // them out loud and the honest words have to be said by one place: a
+        // step that was refused in one of its halves is not the step that
+        // was written down, and saying that it brought the provider back
+        // without saying that is not true.
+        var whatItIs: String {
+            switch self {
+            case .theProviderIsBack:
+                return "brought the provider of the dns proxy back"
+            case .theProviderIsNotBack:
+                return "did not bring the provider of the dns proxy back"
+            case .theSystemRefused:
+                return "was refused by the system: the entry was not written"
+            case .theProviderIsBackAfterAHalfWasRefused(let half):
+                return "brought the provider of the dns proxy back, but the system refused \(half.whatItIs) of the step"
+            case .theProviderIsNotBackAfterAHalfWasRefused(let half):
+                return "did not bring the provider of the dns proxy back, and the system refused \(half.whatItIs) of the step"
+            }
+        }
     }
 
     // All the steps, in the order they are tried.
@@ -228,6 +328,20 @@ enum DNSProviderRevival {
     // copy that was written was read before the system had replaced its
     // configuration.
     //
+    // The door of the step hands back what the system said about the step,
+    // and the half of the step it said it about.
+    //
+    // It used to hand back only the words of the system, and the words of a
+    // refused half were joined with the words of the other half into one
+    // string. The caller could not tell that a half of the step was
+    // refused, and it said that the step brought the provider back.
+    //
+    // The half now travels with the words, behind a mark that says which
+    // half it is, and the answer of the step says that a half of it was
+    // refused and which half it was. The door of the step keeps its old
+    // shape - the words are still words - because the fakes of the tests
+    // write words and nothing else.
+    //
     // readTheEntry and doTheStep are the two doors into the system. They are
     // given here so that the walk of the steps can be looked at without a
     // machine: the question "does a chance try the step it names" is the
@@ -341,7 +455,21 @@ enum DNSProviderRevival {
                         return
                     }
                     let back = waitForTheProvider()
-                    results[step] = back ? .theProviderIsBack : .theProviderIsNotBack
+                    // The answer of the step says when the system refused one
+                    // of its halves.
+                    //
+                    // The step was written and the provider is there, and the
+                    // step was not the step that was written down: the system
+                    // refused one of the halves and took the other one. That
+                    // is not the same answer as a step that was written whole,
+                    // and the answer has to say which half it was.
+                    if let half = whichHalfWasRefused(words) {
+                        results[step] = back
+                            ? .theProviderIsBackAfterAHalfWasRefused(half)
+                            : .theProviderIsNotBackAfterAHalfWasRefused(half)
+                    } else {
+                        results[step] = back ? .theProviderIsBack : .theProviderIsNotBack
+                    }
                     then()
                 }
             }
@@ -369,7 +497,11 @@ enum DNSProviderRevival {
                     done(results, true, theWords)
                     return
                 }
-                if results[step] == .theProviderIsBack {
+                // The provider is answering the machine, and the step may
+                // have been refused in one of its halves: the two things are
+                // apart, and the step that brought the provider back is the
+                // end of the chance either way.
+                if results[step]?.theProviderAnswered == true {
                     done(results, false, theWords)
                     return
                 }
@@ -380,12 +512,52 @@ enum DNSProviderRevival {
         stepByStep()
     }
 
+    // What the system said about the halves of a step.
+    //
+    // The words of the system are said about one half, and the name of the
+    // half goes with them: the caller has to be able to say which half it
+    // was, because a step that was taken after a refused half is not the
+    // step that was written down.
+    //
+    // It was measured on the twenty sixth of November 2026 on this machine:
+    // in five chances in a row the system refused the write that turned the
+    // entry off and took the write that turned it on again, and the
+    // provider was back two seconds later.
+    //
+    // The words of the system are behind the mark of the half, and the mark
+    // is read by the function below: the words are of the system, and they
+    // are not to be taken apart.
+    static func whatWasSaidAboutTheHalves(_ first: String?, _ second: String?) -> String? {
+        var said: [String] = []
+        if let first { said.append("\(Half.theFirstHalf.theMark)\(first)") }
+        if let second { said.append("\(Half.theSecondHalf.theMark)\(second)") }
+        return said.isEmpty ? nil : said.joined(separator: " | ")
+    }
+
+    // Which half of the step the system refused, when it refused one.
+    //
+    // The mark is at the front of the words, and the words of the system are
+    // behind it. The words are read and not guessed: a caller must not look
+    // for a half in free text of the system.
+    static func whichHalfWasRefused(_ words: String?) -> Half? {
+        guard let words else { return nil }
+        if words.hasPrefix(Half.theFirstHalf.theMark) { return .theFirstHalf }
+        if words.hasPrefix(Half.theSecondHalf.theMark) { return .theSecondHalf }
+        return nil
+    }
+
     // Does one step to the system.
     //
     // It is not private any more: the app takes the gate of the write of the
     // entry around it, and the gate is the one rule that says that one write
     // of the entry is on its way at a time. The step is a write of the entry,
     // and it has to be under the same rule as every other write of it.
+    //
+    // The step of the second and of the third kind has two halves, and the
+    // system can refuse one of them and take the other one. The half that
+    // was refused is said out loud with the words of the system, and the
+    // caller is told which half it was: the step was not the step that was
+    // written down, and nobody has to be told that it was.
     static func perform(step: Step,
                                 manager: NEDNSProxyManager,
                                 protocolToWrite: NEDNSProxyProviderProtocol?,
@@ -401,6 +573,8 @@ enum DNSProviderRevival {
                 if let error {
                     AppLog.write("the entry of the dns proxy could not be written on again: \(words ?? "")", level: "WARN")
                 }
+                // The step of the first kind is one write, and the write is
+                // the whole step: there is no half of it to name.
                 done(error == nil, words)
             }
         case .turnItOffAndOn:
@@ -429,9 +603,18 @@ enum DNSProviderRevival {
                         // that the step worked. The step can work - the
                         // entry can be on and the provider can be there -
                         // and the system can have refused the first half
-                        // all the same. That refusal is said now.
-                        let words = [offWords, onWords].compactMap { $0 }.joined(separator: " | ")
-                        done(error == nil, words.isEmpty ? nil : words)
+                        // all the same. That refusal is said now, and the
+                        // half it was is named.
+                        //
+                        // The second half is written whatever the first one
+                        // said: the system refuses whole writes and not half
+                        // steps, and the refusal of the first write is not a
+                        // reason to keep the entry off. That is the answer
+                        // of the measurement of the twenty sixth of November
+                        // 2026: the write that turned the entry off was
+                        // refused in five chances in a row, and the write
+                        // that turned it on again was taken every time.
+                        done(error == nil, whatWasSaidAboutTheHalves(offWords, onWords))
                     }
                 }
             }
@@ -453,8 +636,13 @@ enum DNSProviderRevival {
                         }
                         // Both halves of the step are said, the one that takes
                         // the entry out and the one that puts it back.
-                        let words = [outWords, onWords].compactMap { $0 }.joined(separator: " | ")
-                        done(error == nil, words.isEmpty ? nil : words)
+                        //
+                        // The half that was refused is named, as in the step
+                        // that turns the entry off and on again: the system
+                        // can refuse to take the entry out and take the write
+                        // that puts it back, and the step is then not the
+                        // step that was written down.
+                        done(error == nil, whatWasSaidAboutTheHalves(outWords, onWords))
                     }
                 }
             }

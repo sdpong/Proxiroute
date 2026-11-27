@@ -315,14 +315,19 @@ enum CLI {
                              .turnItOffAndOn,
                              .takeItOutAndPutItBack] {
                     guard let result = results[step] else { continue }
-                    switch result {
-                    case .theProviderIsBack:
-                        say("The step \"\(step)\" brought the provider of the dns proxy back.")
-                    case .theProviderIsNotBack:
-                        say("The step \"\(step)\" did not bring the provider of the dns proxy back.")
-                    case .theSystemRefused:
-                        say("The step \"\(step)\" was refused by the system: the entry was not written.")
-                    }
+                    // The words of the answer of the step are said by the
+                    // step itself.
+                    //
+                    // A step that was refused in one of its halves is not the
+                    // step that was written down, and saying that it brought
+                    // the provider back without saying that is not true: it
+                    // was measured on the twenty sixth of November 2026 on
+                    // this machine that the write that turned the entry off
+                    // was refused in five chances in a row, and the provider
+                    // was back two seconds later all the same. The words are
+                    // in one place, so that the caller cannot say them
+                    // wrongly.
+                    say("The step \"\(step)\" \(result.whatItIs).")
                 }
                 if results.isEmpty {
                     say("The entry of the dns proxy could not be read from the system.")

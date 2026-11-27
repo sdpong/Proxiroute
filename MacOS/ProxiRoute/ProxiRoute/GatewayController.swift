@@ -220,7 +220,7 @@ final class GatewayController: ObservableObject {
             isRunning = false
             GatewayDNS.giveAddressToClients(nil)
             dataPlane.stop()
-            status = L10n.t("The helper of the gateway mode is not installed. Install it with the button in this card.")
+            status = L10n.t("The helper of the gateway mode is not installed. Install it with the button in the card of the helper.")
             log("The gateway mode could not be turned on: the helper of the gateway mode is not installed", level: "ERROR")
             startPolling()
             return
@@ -316,7 +316,7 @@ final class GatewayController: ObservableObject {
             // knows what went wrong.
             status = GatewayInstaller.state().isInstalled
                 ? result.message
-                : L10n.t("The helper of the gateway mode is not installed. Install it with the button in this card.")
+                : L10n.t("The helper of the gateway mode is not installed. Install it with the button in the card of the helper.")
             log("The gateway mode could not be turned on: \(result.message)", level: "ERROR")
             // The helper is on the machine but it did not answer: it comes up
             // with the machine, and the app may be opened before it is there.
