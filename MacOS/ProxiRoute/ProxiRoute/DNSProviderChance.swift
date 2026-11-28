@@ -74,6 +74,23 @@ struct DNSProviderChance {
         lastChanceAt = nil
     }
 
+    // The tunnel came back.
+    //
+    // The chance is the writing of the entry on again, and the provider
+    // could not answer while the tunnel was down: its way out is the
+    // tunnel. So the clock of the chance starts over here.
+    //
+    // The tunnel coming back is a new thing, and the chance of it has not
+    // been given yet: the first chance after the tunnel comes back is due at
+    // once, and not in the time that was left of the interval of the last
+    // chance. It is the same rule as the one of a new hold.
+    //
+    // The failures are not forgotten. They were real failures, and the wait
+    // between two chances still grows with them.
+    mutating func theTunnelCameBack() {
+        lastChanceAt = nil
+    }
+
     // A new hold opened: the clock starts over.
     //
     // The hold is a new thing, and the chance of the new hold has not been

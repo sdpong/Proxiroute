@@ -2836,10 +2836,28 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // is only called when the entry is on. So the app gives the
                 // provider another chance from time to time, and the chance
                 // is the entry being written on again.
-                self.giveTheProviderAnotherChanceIfItIsDue()
+                //
+                // The tunnel is down: the provider cannot answer then, and the
+                // chance is not given. The clock of the chance does not move
+                // either, so the first chance after the tunnel comes back is
+                // due at once.
+                //
+                // The gate says nothing here: it is looked at every fifteen
+                // seconds, and a line of the log that is said every fifteen
+                // seconds is not the line of an event.
+                if self.whenTheTunnelIsDown.canTheProviderBeGivenAChance {
+                    self.giveTheProviderAnotherChanceIfItIsDue()
+                }
                 break
             case .writeItOn:
                 DispatchQueue.main.async {
+                    // The tunnel is down: the entry is not written on. Writing
+                    // it on would point the dns of the machine at a provider
+                    // that has no way out, and the machine would go into the
+                    // dark until the hold writes the entry off again.
+                    //
+                    // The gate says nothing here either.
+                    guard self.whenTheTunnelIsDown.canTheEntryBeWrittenOn else { return }
                     if ours {
                         self.addLog("INFO", L10n.t("The DNS proxy entry was off in the system. It is being written again, so host names are known again."))
                     } else {
@@ -2854,6 +2872,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    // The line that is said when the tunnel goes down.
+    //
+    // The provider of the dns proxy cannot answer while the tunnel is down:
+    // its way out is the tunnel. So the entry of the dns proxy is not written
+    // on and the provider is not given a chance while the tunnel is down.
+    //
+    // It is said once, at the moment the tunnel goes down, and not on every
+    // look of the app: the app looks at the tunnel every ten seconds, and a
+    // tunnel that is down for an hour would put three hundred and sixty lines
+    // of the same words into the log.
+    private func sayTheTunnelIsDown() {
+        AppLog.write("the tunnel is down: the entry of the dns proxy is not written on and the provider is not given a chance")
     }
 
     // Is the dns proxy really answering the dns of this machine?
@@ -3023,6 +3055,22 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // It says which step the next chance tries: the steps are tried one
     // after the other, and then the first one is tried again.
     private var providerChances = 0
+
+    // The gate of the tunnel.
+    //
+    // The provider of the dns proxy cannot answer while the tunnel is down:
+    // its way out is the tunnel. So the entry of the dns proxy is not written
+    // on while the tunnel is down, and the provider is not given a chance
+    // then either - the chance is the writing of the entry on, and a chance
+    // that cannot work must not be counted as a failure.
+    //
+    // The entry is still looked at while the tunnel is down, and the machine
+    // is still asked whether it can get a name: the machine must not be left
+    // in the dark.
+    //
+    // See DNSWhenTheTunnelIsDown, and the account C11 of the book of the
+    // diagnosis.
+    private var whenTheTunnelIsDown = DNSWhenTheTunnelIsDown()
 
     // Is it time to give the provider of the dns proxy another chance?
     //
@@ -3788,6 +3836,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // tunnel again waits for it, so the two do not run into each other.
     func stopProxy(completion: (() -> Void)? = nil) {
         stopDNSCheckTimer()
+        // The tunnel goes down: the entry of the dns proxy is not written on
+        // and the provider is not given a chance until the tunnel comes back.
+        //
+        // This is the way the app goes away, so it does not matter much that
+        // the gate is closed here. It is closed because it is the truth: the
+        // tunnel is not there any more.
+        //
+        // Nothing is said about it: the line of the tunnel going down is said
+        // where the app sees that the tunnel is down.
+        _ = whenTheTunnelIsDown.theTunnelWentDown()
         // The app asked for the tunnel to be stopped, so the keeper must not
         // bring it back.
         tunnelStopRequested = true
@@ -3854,6 +3912,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the dns proxy entry can be turned off by the system while the tunnel
         // runs, and then no host name is known any more
         startDNSCheckTimer()
+        // The tunnel is up again: the gate of the tunnel is open, and the
+        // clock of the chance of the provider starts over.
+        //
+        // The tunnel coming back is a new thing, and the chance of it has not
+        // been given yet: the first chance after the tunnel comes back is due
+        // at once, and not in the time that was left of the interval of the
+        // last chance. It is the same rule as the one of a new hold.
+        //
+        // The line is said once, when the tunnel comes back. The time between
+        // this line and the line of the chance of the provider is how long
+        // the first chance after the tunnel came back took.
+        if whenTheTunnelIsDown.theTunnelCameUp() {
+            providerChance.theTunnelCameBack()
+            AppLog.write("the tunnel is up again: the entry of the dns proxy is written on and the provider is given a chance at once")
+        }
         // macOS can stop the tunnel while it runs, and the window has to know
         // about it
         startTunnelKeeper()
@@ -3899,6 +3972,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             tunnelRepairAttempts = 0
             tunnelRepairInFlight = false
         case .disconnected, .invalid:
+            // The tunnel is down: the entry of the dns proxy is not written
+            // on and the provider is not given a chance until the tunnel
+            // comes back.
+            //
+            // The entry is still looked at, and the machine is still asked
+            // whether it can get a name: the machine must not be left in the
+            // dark.
+            //
+            // The line is said once, when the tunnel goes down, and not on
+            // every one of these looks: the keeper looks at the tunnel every
+            // ten seconds, and it looks at it for as long as the tunnel is
+            // down.
+            if whenTheTunnelIsDown.theTunnelWentDown() {
+                sayTheTunnelIsDown()
+            }
             repairStoppedTunnel()
         default:
             break

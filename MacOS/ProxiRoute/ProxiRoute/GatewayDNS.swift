@@ -314,5 +314,23 @@ enum GatewayDNS {
     }
 
     // Where the system says its resolvers are.
-    static let resolvConfPath = "/etc/resolv.conf"
+    //
+    // The path can be given from the outside with the environment variable
+    // PROXIRoute_RESOLV_CONF. That is for the tests: the test of the file of
+    // the system has to be able to feed the app a file of its own - an empty
+    // one, a broken one, one written in a way the app does not understand -
+    // and the app has to behave the same way for all of them. Without that,
+    // the test can only read the file of the machine, and a machine whose
+    // file is broken is a machine the test says nothing about.
+    //
+    // The shape of the variable is the one of the map of the names
+    // (PROXIRoute_DNSMAP_FILE in shared/DNSMapStore.swift): the variable
+    // when it is there and not empty, the path of the machine when it is not.
+    // The app of the machine behaves exactly as it did before.
+    static var resolvConfPath: String {
+        if let given = ProcessInfo.processInfo.environment["PROXIRoute_RESOLV_CONF"], !given.isEmpty {
+            return given
+        }
+        return "/etc/resolv.conf"
+    }
 }
