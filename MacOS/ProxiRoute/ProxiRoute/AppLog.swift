@@ -173,6 +173,29 @@ enum AppLog {
         }
     }
 
+    // The domain and the code of an error of the system.
+    //
+    // "permission denied" on its own does not say who refused and why: every
+    // refusal of the system of the network extensions says that. The domain
+    // and the code say which refusal it was, and the error that is under it
+    // says what the system was doing when it refused.
+    //
+    // It was measured on the twenty sixth of November 2026 on this machine:
+    // the system refused the write of the entry of the dns proxy with
+    // "permission denied", eleven times in a row, and the log of the app said
+    // the words and the number of milliseconds and nothing else. The pair of
+    // the domain and the code was the one thing that said which refusal it
+    // was, and it was not there.
+    static func theDomainAndTheCode(of error: Error?) -> String {
+        guard let error else { return "" }
+        let ns = error as NSError
+        var text = "domain: \(ns.domain), code: \(ns.code)"
+        if let under = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            text += ", under: \(under.domain) \(under.code) \"\(under.localizedDescription)\""
+        }
+        return text
+    }
+
     // The type of the line in the unified log.
     //
     // The level of the app is a word, and the log wants a number. A word that

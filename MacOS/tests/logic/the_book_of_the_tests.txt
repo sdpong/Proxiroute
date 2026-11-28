@@ -93,6 +93,7 @@ programshape_tests.swift 13 77c9b4014055654e
 providerchance_tests.swift 38 6dc237d8869936ff
 proxyhandshake_tests.swift 13 70a0d1c05a5300c8
 proxytargetname_tests.swift 23 2cd124c345508504
+refusalwitness_tests.swift 29 da69a35755340bc0
 relayselection_tests.swift 17 47269b1ea4d62ed1
 route_tests.swift 17 bcb37beb0419c7d5
 rule_agreement_tests.swift 5 122ebd4f3eb35433

@@ -623,6 +623,19 @@ enum DNSProviderRevival {
                 let outWords = error.map { whatTheSystemSaid($0) }
                 if let error {
                     AppLog.write("the entry of the dns proxy could not be taken out for the chance: \(outWords ?? "")", level: "WARN")
+                } else {
+                    // The entry is out of the system now, and that is seen
+                    // from the outside: the system tells the provider that
+                    // the configuration was removed, and the writes of the
+                    // entry are refused until it is written again.
+                    //
+                    // It was silent until now, and the silence is what made
+                    // the night of the twenty sixth of November 2026
+                    // impossible to read: the entry was taken out of the
+                    // system at twenty three hours and seven minutes and
+                    // nothing said that the app had done it. The line says
+                    // it, and the moment of it is said too.
+                    AppLog.write("the entry of the dns proxy was taken out of the system for the chance")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitBetweenTheTwoWrites) {
                     guard let proto = protocolToWrite else { done(false, nil); return }

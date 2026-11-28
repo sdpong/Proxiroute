@@ -237,7 +237,7 @@ enum CLI {
             }
             manager.removeFromPreferences { error in
                 if let error = error {
-                    say("The DNS proxy entry could not be taken away: \(CLIText.safe(error.localizedDescription))")
+                    say("The DNS proxy entry could not be taken away: \(CLIText.safe(error.localizedDescription)) [\(AppLog.theDomainAndTheCode(of: error))]")
                     exit(1)
                 }
                 say("The DNS proxy entry was taken away. The app writes it again by itself.")

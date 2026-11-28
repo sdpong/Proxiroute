@@ -758,7 +758,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func noteTheTimeOfTheEntry(from whereFrom: String, startedAt: Date, error: Error?) {
         let ms = milliseconds(since: startedAt)
         if let error {
-            AppLog.write("the dns proxy entry was read from \(whereFrom): the system said \(error.localizedDescription) after \(ms) ms", level: "ERROR")
+            // The refusal is said with the domain and the code of it. The
+            // words on their own do not say which refusal it was, and the
+            // pair does: it was measured on the twenty sixth of November
+            // 2026 that eleven refusals in a row all said "permission
+            // denied" and that nothing said what they were.
+            let pair = AppLog.theDomainAndTheCode(of: error)
+            AppLog.write("the dns proxy entry was read from \(whereFrom): the system said \(error.localizedDescription) [\(pair)] after \(ms) ms", level: "ERROR")
         } else {
             AppLog.write("the dns proxy entry was read from \(whereFrom): the system answered in \(ms) ms")
         }
@@ -776,7 +782,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func noteTheTimeOfTheWrite(from whereFrom: String, what: String, startedAt: Date, error: Error?) {
         let ms = milliseconds(since: startedAt)
         if let error {
-            AppLog.write("the dns proxy entry was written \(what) from \(whereFrom): the system said \(error.localizedDescription) after \(ms) ms", level: "ERROR")
+            // The refusal is said with the domain and the code of it, for
+            // the same reason as the refusal of the read above.
+            let pair = AppLog.theDomainAndTheCode(of: error)
+            AppLog.write("the dns proxy entry was written \(what) from \(whereFrom): the system said \(error.localizedDescription) [\(pair)] after \(ms) ms", level: "ERROR")
         } else {
             AppLog.write("the dns proxy entry was written \(what) from \(whereFrom): the system took it in \(ms) ms")
         }
