@@ -2567,7 +2567,24 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         manager.localizedDescription = "ProxiRoute DNS"
         manager.isEnabled = enable
         let writeStartedAt = Date()
+        // The four moments of the write, read with the clock that only goes
+        // forward.
+        //
+        // The time of the write that is written down below is the time from
+        // here to the moment the app gets round to the answer, and that is
+        // two times and not one: the time the system took, and the time the
+        // app was busy. On the twenty sixth of November 2026 on this machine
+        // a refusal was written down as twelve thousand and twenty nine
+        // milliseconds, and there was no way to tell the two apart.
+        let handedOverAt = AppLog.MonotonicClock.now()
         manager.saveToPreferences { error in
+            // The moment the answer of the system came in: it is taken here,
+            // before the answer is given to the main queue, because the
+            // queue can be busy and the answer cannot wait there.
+            let answeredAt = AppLog.MonotonicClock.now()
+            // Whether the answer came on the main thread. It can come on any
+            // thread, and the log has to say which one it was.
+            let theCallbackWasOnTheMainThread = Thread.isMainThread
             if error == nil {
                 // The write has landed: the number of the writes of the entry
                 // goes up, and the state of the entry is the state that was
@@ -2578,8 +2595,23 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // filled it between this write and this moment.
                 self.theBookOfTheEntry.aWriteHasLanded(isOurs: true, isOn: enable)
             }
+            // The moment the answer was given to the main queue.
+            let dispatchedAt = AppLog.MonotonicClock.now()
             DispatchQueue.main.async {
+                // The moment the main queue came round to the answer.
+                let inTheMainBlockAt = AppLog.MonotonicClock.now()
+                let timing = AppLog.WriteTiming(handedOverAt: handedOverAt,
+                                                answeredAt: answeredAt,
+                                                dispatchedAt: dispatchedAt,
+                                                inTheMainBlockAt: inTheMainBlockAt,
+                                                theCallbackWasOnTheMainThread: theCallbackWasOnTheMainThread)
                 self.noteTheTimeOfTheWrite(from: whereFrom, what: enable ? "on" : "off", startedAt: writeStartedAt, error: error)
+                // The time of the system and the time of the app are said
+                // apart, and the refusal of the system is said with the
+                // domain and the code of it.
+                AppLog.write(timing.theLine(of: enable ? "on" : "off", from: whereFrom,
+                                            theError: error.map { DNSProviderRevival.whatTheSystemSaid($0) }),
+                             level: error == nil ? "INFO" : "ERROR")
                 // The write is over: the gate is let go of it, and the write
                 // that somebody wanted while it was on its way goes now.
                 self.theWriteOfTheEntryIsOver()

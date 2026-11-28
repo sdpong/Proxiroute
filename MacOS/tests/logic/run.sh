@@ -299,6 +299,10 @@ run_shared_test dnscache_tests.swift
 run_shared_test upstreamhealth_tests.swift
 run_test activitylogsink_tests.swift "$APP/ActivityLogSink.swift"
 run_test applog_tests.swift "$APP/AppLog.swift"
+# The four moments of one write of the entry of the dns proxy: the time of
+# the system and the time of the app are two numbers and not one, and the
+# line of the log says them apart.
+run_test writetiming_tests.swift "$APP/AppLog.swift"
 run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
 run_test socks5dns_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
 run_test udp_routes_tests.swift "$EXT/UDPRouteTable.swift"

@@ -42,6 +42,137 @@ enum AppLog {
                "[ProxiRoute] \(level): \(message)")
     }
 
+    // The clock of the machine, and not the clock of the calendar.
+    //
+    // The wall clock can jump: the machine is put to sleep, the time of the
+    // day is set by hand, the time of the day is taken from the network. A
+    // measurement that is made with it can be wrong by the amount it jumped,
+    // and a measurement that is wrong cannot be looked at afterwards.
+    //
+    // The time that only goes forward is the one that says how long
+    // something took. It is the time of the machine since it was started,
+    // and nothing can move it.
+    enum MonotonicClock {
+
+        /// The reading of the clock, in nanoseconds.
+        static func now() -> UInt64 {
+            return DispatchTime.now().uptimeNanoseconds
+        }
+
+        /// How many milliseconds have passed since a reading of the clock.
+        static func milliseconds(since start: UInt64) -> Int {
+            return MonotonicClock.milliseconds(from: start, to: MonotonicClock.now())
+        }
+
+        /// How many milliseconds are between two readings of the clock.
+        ///
+        /// The clock only goes forward, so the second reading is never before
+        /// the first one. A reading that is before the other one is a pair of
+        /// readings that were taken in the wrong order, and it is said as
+        /// zero: a number that cannot be right is not a number.
+        static func milliseconds(from start: UInt64, to end: UInt64) -> Int {
+            guard end >= start else { return 0 }
+            return Int((end - start) / 1_000_000)
+        }
+    }
+
+    // The four moments of one write, and the times between them.
+    //
+    // The time of a write is two times and not one. The time of the system is
+    // the time from the moment the write was handed over to the moment its
+    // answer came in, and the time of the app is the time from the moment the
+    // answer was given to the main queue to the moment the main queue came
+    // round to it. The number that was written down before this one - the
+    // time of the write - is the sum of them, and a sum cannot be told
+    // apart.
+    //
+    // It was measured on the twenty sixth of November 2026 on this machine:
+    // a refusal of the system was written down as twelve thousand and twenty
+    // nine milliseconds, and there was nothing in the log that said how much
+    // of it was the system and how much of it was the app.
+    //
+    // The four moments are read with the clock that only goes forward: the
+    // clock of the calendar can jump, and a measurement that is made with it
+    // can be wrong by the amount it jumped.
+    struct WriteTiming {
+
+        /// The write was handed over to the system.
+        var handedOverAt: UInt64
+
+        /// The answer of the system came in.
+        var answeredAt: UInt64
+
+        /// The answer was given to the main queue.
+        var dispatchedAt: UInt64
+
+        /// The main queue came round to the answer.
+        var inTheMainBlockAt: UInt64
+
+        /// Whether the answer of the system came on the main thread.
+        ///
+        /// It can come on any thread, and the app says which one it was: a
+        /// reader of the log has to know whether the answer was waiting for
+        /// the main queue or not.
+        var theCallbackWasOnTheMainThread: Bool
+
+        init(handedOverAt: UInt64, answeredAt: UInt64, dispatchedAt: UInt64,
+             inTheMainBlockAt: UInt64, theCallbackWasOnTheMainThread: Bool) {
+            self.handedOverAt = handedOverAt
+            self.answeredAt = answeredAt
+            self.dispatchedAt = dispatchedAt
+            self.inTheMainBlockAt = inTheMainBlockAt
+            self.theCallbackWasOnTheMainThread = theCallbackWasOnTheMainThread
+        }
+
+        /// The time of the system: from the handover of the write to the
+        /// answer of the system.
+        ///
+        /// It is the time of the api of the system, and it can hold the
+        /// scheduling of the framework as well: the system can answer in
+        /// time and the answer can wait for the thread of the framework
+        /// before it is given to the app. That is why it is not called the
+        /// time of the daemon of the system.
+        func ofTheSystem() -> Int {
+            return MonotonicClock.milliseconds(from: handedOverAt, to: answeredAt)
+        }
+
+        /// The time of the app: from the moment the answer was given to the
+        /// main queue to the moment the main queue came round to it.
+        ///
+        /// It is the time the main queue was busy, and it is the part of the
+        /// time of the write that the app is answerable for.
+        func ofTheApp() -> Int {
+            return MonotonicClock.milliseconds(from: dispatchedAt, to: inTheMainBlockAt)
+        }
+
+        /// The time between the answer of the system and the moment the
+        /// answer was given to the main queue.
+        func ofTheHandover() -> Int {
+            return MonotonicClock.milliseconds(from: answeredAt, to: dispatchedAt)
+        }
+
+        /// The whole time: from the handover of the write to the moment the
+        /// app wrote it down. It is the sum of the three times above.
+        func ofTheWhole() -> Int {
+            return MonotonicClock.milliseconds(from: handedOverAt, to: inTheMainBlockAt)
+        }
+
+        /// The line that is written down.
+        ///
+        /// The error is said with the domain and the code of it: "permission
+        /// denied" on its own does not say who refused and why, and every
+        /// refusal of the system of the network extensions says that.
+        func theLine(of what: String, from whereFrom: String, theError: String?) -> String {
+            var line = "the write of the entry of the dns proxy \(what) from \(whereFrom): "
+            line += "the system took \(ofTheSystem()) ms to answer and the app came round to it \(ofTheApp()) ms later"
+            line += " (the answer waited \(ofTheHandover()) ms for the main queue, and it came on the main thread: \(theCallbackWasOnTheMainThread ? "yes" : "no"))"
+            if let theError {
+                line += " [\(theError)]"
+            }
+            return line
+        }
+    }
+
     // The type of the line in the unified log.
     //
     // The level of the app is a word, and the log wants a number. A word that

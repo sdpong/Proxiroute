@@ -395,14 +395,36 @@ enum CLI {
                     }
                     manager.providerProtocol = proto
                     manager.isEnabled = true
+                    // The four moments of the write, read with the clock
+                    // that only goes forward.
+                    //
+                    // The time that the system took and the time until the
+                    // app got round to the answer are not the same: the queue
+                    // of the main thread can be busy. The question of the
+                    // account C22 is how long the system takes, so the two
+                    // are said apart.
+                    let handedOverAt = AppLog.MonotonicClock.now()
                     manager.saveToPreferences { error in
+                        // The moment the answer of the system came in.
+                        let answeredAt = AppLog.MonotonicClock.now()
+                        // Whether the answer came on the main thread.
+                        let theCallbackWasOnTheMainThread = Thread.isMainThread
+                        // The moment the answer was given to the main queue.
+                        let dispatchedAt = AppLog.MonotonicClock.now()
                         DispatchQueue.main.async {
+                            // The moment the main queue came round to it.
+                            let inTheMainBlockAt = AppLog.MonotonicClock.now()
+                            let timing = AppLog.WriteTiming(handedOverAt: handedOverAt,
+                                                            answeredAt: answeredAt,
+                                                            dispatchedAt: dispatchedAt,
+                                                            inTheMainBlockAt: inTheMainBlockAt,
+                                                            theCallbackWasOnTheMainThread: theCallbackWasOnTheMainThread)
                             let old = String(format: "%.0f", age * 1000)
                             if let error {
-                                say("  [\(moment)] the copy was \(old) ms old: the system refused the write: \(DNSProviderRevival.whatTheSystemSaid(error))")
+                                say("  [\(moment)] the copy was \(old) ms old: \(timing.theLine(of: "on", from: "the write of the tool", theError: DNSProviderRevival.whatTheSystemSaid(error)))")
                             } else {
                                 accepted += 1
-                                say("  [\(moment)] the copy was \(old) ms old: the system took the write.")
+                                say("  [\(moment)] the copy was \(old) ms old: \(timing.theLine(of: "on", from: "the write of the tool", theError: nil))")
                             }
                             step()
                         }

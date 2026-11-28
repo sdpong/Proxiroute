@@ -113,3 +113,4 @@ udprule_tests.swift 35 c508e2860a0bfcbc
 upstreamhealth_tests.swift 27 ce99761e2d7d5fe0
 upstreamwait_tests.swift 104 b7ff54d6513cabdf
 windowdrawing_tests.swift 28 ef690fc4ac46d24a
+writetiming_tests.swift 37 438d64c3980506f1
