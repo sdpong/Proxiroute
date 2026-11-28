@@ -383,8 +383,18 @@ func callsIt(_ source: String, _ call: String) -> Bool {
 }
 
 // The app asks the machine whether it can get an answer for a name.
+//
+// The way it asks it changed in the round 103: the reading of the answer
+// carries the reason in it now, and the app takes the verdict out of that
+// reading. The question itself is the same question, and it is still asked
+// of the machine - only the reading of the answer is a richer one.
 t("the app asks the machine whether it can get an answer",
-  callsIt(viewModelSource, "DNSProxyProbe.isDark()"))
+  callsIt(viewModelSource, "DNSProxyProbe.whatCameBackFromTheMachine()"))
+// And the app does not ask it in the old way as well: two questions of the
+// machine at once would say nothing about the road that one of them is
+// about.
+t("the app does not ask the machine in the old way",
+  !callsIt(viewModelSource, "DNSProxyProbe.isDark()"))
 // And it does something with the answer: the book says when the dns proxy is
 // turned off and when it is turned on again.
 t("the app gives the answer to the book of the darkness",

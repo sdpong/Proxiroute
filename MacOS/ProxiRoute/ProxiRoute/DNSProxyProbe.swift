@@ -174,8 +174,12 @@ enum DNSProxyProbe {
     // that speak tls is given a second and a tenth, and the road of the other
     // side of the world three seconds. A question that is not answered in
     // that time is dark as well - nobody answered it.
+    //
+    // It is the verdict of whatCameBackFromTheMachine, and nothing else: the
+    // reading of an answer is in one place, so that the app cannot ask the
+    // machine one way here and another way there.
     static func isDark(timeout: TimeInterval = 8) -> Bool {
-        return answerIsDark(ask(timeout: timeout, name: roadName()))
+        return whatCameBackFromTheMachine(timeout: timeout).isDark
     }
 
     // Waits for the dns proxy of this app to be there.
@@ -341,6 +345,101 @@ enum DNSProxyProbe {
         guard let answer else { return true }
         guard answer.count >= 4 else { return true }
         return Int(answer[3] & 0x0F) == 2
+    }
+
+    // What came back, and whether the machine is in the dark.
+    //
+    // The dark has two causes, and they were one thing until this round: the
+    // machine is in the dark when nothing came back at all, and it is in the
+    // dark when somebody answered and said that it has no answer of its own.
+    // The second one was measured on this machine on the twenty eighth of
+    // November 2026: the provider of this app answers a name it cannot
+    // resolve with the failure (the code is 2), and it says why - "the
+    // question was not asked of anyone", or "the road was closed a moment
+    // ago" (its own failure cache, which lives five seconds).
+    //
+    // The four are told apart here:
+    //
+    //   - nothingCameBack: no answer came back at all. That is a socket that
+    //     could not be made, or a question that could not be sent, or a
+    //     question that was not answered in time. It does not say that
+    //     anybody is there and it does not say that nobody is.
+    //   - tooShortToTell: something came back and there is no code in it.
+    //     An answer that cannot be read is not an answer.
+    //   - somebodySaidItHasNoAnswer: an answer came back and the code in it
+    //     says the server failed. Somebody answered, and what it said is that
+    //     it has no answer for this name.
+    //   - somebodyAnswered: an answer came back and it is not a failure. A
+    //     name that is not there is an answer, and the machine is not in the
+    //     dark because of it.
+    //
+    // The verdict of the dark does not change: the first three are dark and
+    // the last one is light, which is exactly what answerIsDark says. The
+    // books need nothing more than that. What changes is that the app can
+    // now say which of them it was, instead of saying "nobody answered" for
+    // all of them.
+    //
+    // The name of a case says what the bytes say and nothing more. The
+    // failure does not say that the provider of this app is the one that
+    // answered: the question goes to the resolver of the machine, and while
+    // the entry of the dns proxy is on that resolver is the provider - but
+    // the bytes of the answer do not carry that, and the app does not claim
+    // it.
+    enum WhatCameBack: Equatable {
+        // Nothing came back at all.
+        case nothingCameBack
+        // Something came back, and there is no code in it.
+        case tooShortToTell
+        // Somebody answered, and what it said is that it has no answer for
+        // this name.
+        case somebodySaidItHasNoAnswer
+        // Somebody answered, and it was not a failure.
+        case somebodyAnswered
+
+        // Is the machine in the dark?
+        //
+        // The verdict of the old reading, unchanged: a failure is dark and a
+        // silence is dark, and everything else is light.
+        var isDark: Bool {
+            switch self {
+            case .nothingCameBack, .tooShortToTell, .somebodySaidItHasNoAnswer: return true
+            case .somebodyAnswered: return false
+            }
+        }
+
+        // The words of it, for the log.
+        //
+        // The three dark ones are told apart, because they are three
+        // different things and only one of them says that somebody answered.
+        var theWords: String {
+            switch self {
+            case .nothingCameBack: return "nothing came back at all"
+            case .tooShortToTell: return "what came back was too short to tell"
+            case .somebodySaidItHasNoAnswer: return "somebody answered and said that it has no answer"
+            case .somebodyAnswered: return "somebody answered"
+            }
+        }
+    }
+
+    // The reading of an answer, with the reason in it.
+    //
+    // The same verdict as answerIsDark, and the reason besides it.
+    static func whatCameBack(_ answer: [UInt8]?) -> WhatCameBack {
+        guard let answer else { return .nothingCameBack }
+        guard answer.count >= 4 else { return .tooShortToTell }
+        if Int(answer[3] & 0x0F) == 2 { return .somebodySaidItHasNoAnswer }
+        return .somebodyAnswered
+    }
+
+    // The reading of an answer, with the reason in it, asked of the machine.
+    //
+    // The question is the one of the machine: a name under .test that is new
+    // every time. The answer says whether somebody answered, and the reason
+    // says whether that somebody said that it has no answer, or whether
+    // nothing came back at all.
+    static func whatCameBackFromTheMachine(timeout: TimeInterval = 8,
+                                           name: String = roadName()) -> WhatCameBack {
+        return whatCameBack(ask(timeout: timeout, name: name))
     }
 
     // Is this answer the one of this dns proxy?

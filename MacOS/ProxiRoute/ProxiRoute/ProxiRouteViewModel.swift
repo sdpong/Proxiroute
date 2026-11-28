@@ -3033,10 +3033,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let dark = DNSProxyProbe.isDark()
+            let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
+            let dark = cameBack.isDark
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
+                self.noteHowTheMachineCameBack(cameBack)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: false,
                                                                      machineHasAName: !dark))
             }
@@ -3065,10 +3067,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let dark = DNSProxyProbe.isDark()
+            let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
+            let dark = cameBack.isDark
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
+                self.noteHowTheMachineCameBack(cameBack)
                 let decision = self.providerBook.noteTheEntryIsOff(machineHasAName: !dark)
                 if decision == .turnItOff {
                     // The log of the app says what really happened: the
@@ -3079,6 +3083,42 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.applyTheProviderDecision(decision)
             }
         }
+    }
+
+    // What the machine said when it was asked for a name.
+    //
+    // The machine was asked and it had no name, and there are two reasons
+    // for that: nobody answered at all, or the provider of this app
+    // answered and said that it has no answer of its own. They were one
+    // thing until this round - the app said "nobody answered" for both of
+    // them - and they are told apart now, because they are two different
+    // things and only one of them says that the provider is not there.
+    //
+    // It was measured on this machine on the twenty eighth of November 2026:
+    // the provider answers a name it cannot resolve with the failure (the
+    // code is 2) and says why - "the question was not asked of anyone", or
+    // "the road was closed a moment ago" (its own failure cache, which
+    // lives five seconds).
+    //
+    // The verdict of the dark does not change: both of them leave the
+    // machine without a name, and the books need nothing more than that.
+    // What changes is that the log says which of the two it was.
+    //
+    // The line is said only when the machine is in the dark, and only once
+    // for a run of the same reason: a line that is said on every question
+    // of the machine is not the line of an event any more.
+    private var howTheMachineCameBack: DNSProxyProbe.WhatCameBack?
+
+    private func noteHowTheMachineCameBack(_ cameBack: DNSProxyProbe.WhatCameBack) {
+        guard cameBack.isDark else {
+            // The machine has a name: the reason of the last dark is
+            // forgotten, so that the next dark is said out loud again.
+            self.howTheMachineCameBack = nil
+            return
+        }
+        guard self.howTheMachineCameBack != cameBack else { return }
+        self.howTheMachineCameBack = cameBack
+        AppLog.write("the machine is in the dark: \(cameBack.theWords)", level: "WARN")
     }
 
     // The clock of the chance that the provider of the dns proxy is given.
@@ -3281,10 +3321,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let dark = DNSProxyProbe.isDark()
+            let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
+            let dark = cameBack.isDark
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
+                self.noteHowTheMachineCameBack(cameBack)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
                                                                      machineHasAName: !dark))
             }
@@ -3466,10 +3508,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func askTheMachine(_ done: @escaping (Bool) -> Void) {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
-        DispatchQueue.global(qos: .utility).async {
-            let dark = DNSProxyProbe.isDark()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
+            let dark = cameBack.isDark
             DispatchQueue.main.async {
-                self.theMachineIsBeingAsked = false
+                self?.theMachineIsBeingAsked = false
+                self?.noteHowTheMachineCameBack(cameBack)
                 done(dark)
             }
         }

@@ -307,6 +307,9 @@ run_test writetiming_tests.swift "$APP/AppLog.swift"
 # code of every refusal of the system, and a line that says that the entry of
 # the dns proxy was taken out of the system.
 run_test refusalwitness_tests.swift "$APP/AppLog.swift"
+# The reading of the answer of the machine, and the reason in it: the dark has
+# more than one cause, and the app said the same words for all of them.
+run_test darknesswitness_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$APP/AppLog.swift"
 run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
 run_test socks5dns_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
 run_test udp_routes_tests.swift "$EXT/UDPRouteTable.swift"
