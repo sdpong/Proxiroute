@@ -227,6 +227,11 @@ run_test dnspairbook_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/P
 run_shared_test dnsmap_tests.swift
 run_test dnsprobe_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$SHARED/DNSRoadBook.swift"
+
+# The answer of the machine itself, for the time when the road of the other
+# side of the world is dark: the extension asks a resolver that the policy
+# names, in plain text, and answers the program with what it says.
+run_test dnsnetworkfallback_tests.swift "$EXT/DNSNetworkFallback.swift"
 run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsproviderbook_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
 # The way out of the hold of the provider book: the entry is written on again

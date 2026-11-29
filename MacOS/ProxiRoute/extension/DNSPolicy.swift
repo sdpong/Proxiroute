@@ -62,6 +62,15 @@ struct DNSPolicy {
     // somewhere else. they are reached through the proxy, so the network of
     // this machine never sees the query
     var remoteResolvers: [String] = DNSPolicy.defaultRemoteResolvers
+    // when the road of the other side of the world is dark, the answer of the
+    // machine itself may be used. it is off by default: the name leaves the
+    // machine in plain text when it is on, and only the user may decide that
+    // it is worth it
+    var askTheNetworkWhenTheRoadIsDark: Bool = false
+    // the resolvers the answer of the machine comes from. an empty list means
+    // that there is none, and the fallback does not happen at all: the
+    // extension does not guess which resolver the machine has
+    var machineResolvers: [String] = []
 
     // The resolvers that are asked when a name has to be resolved from
     // somewhere else.
@@ -198,7 +207,9 @@ struct DNSPolicy {
             "upstreamResolvers": upstreamResolvers,
             "autoDetectUpstream": autoDetectUpstream,
             "leakProtection": leakProtection,
-            "remoteResolvers": remoteResolvers
+            "remoteResolvers": remoteResolvers,
+            "askTheNetworkWhenTheRoadIsDark": askTheNetworkWhenTheRoadIsDark,
+            "machineResolvers": machineResolvers
         ]
     }
 
@@ -226,6 +237,12 @@ struct DNSPolicy {
         }
         if let list = dict["remoteResolvers"] as? [String] {
             policy.remoteResolvers = list
+        }
+        if let flag = dict["askTheNetworkWhenTheRoadIsDark"] as? Bool {
+            policy.askTheNetworkWhenTheRoadIsDark = flag
+        }
+        if let list = dict["machineResolvers"] as? [String] {
+            policy.machineResolvers = list
         }
         return policy
     }

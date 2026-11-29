@@ -22,6 +22,8 @@ struct DNSSettingsView: View {
     @State private var excludedText = ""
     @State private var resolversText = ""
     @State private var remoteResolversText = ""
+    @State private var askTheNetworkWhenTheRoadIsDark = false
+    @State private var machineResolversText = ""
     @State private var autoDetect = true
     @State private var leakProtection = false
     @State private var status: DNSStatus?
@@ -136,6 +138,35 @@ struct DNSSettingsView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             TextEditor(text: $remoteResolversText)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(height: 60)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(Color.secondary.opacity(0.3))
+                                )
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                // The answer of this machine itself, for the time when the road
+                // of the other side of the world is dark.
+                //
+                // It is a section of its own, because it is the one setting
+                // that lets a name leave this machine in plain text.
+                Section {
+                    Toggle(L10n.t("Use this Mac's own answer when the road is dark"),
+                           isOn: $askTheNetworkWhenTheRoadIsDark)
+                    Text(L10n.t("When the road of the other side of the world does not answer, the extension asks the resolvers below and answers the program with what they say. The name leaves this Mac in plain text, and the network sees every name that is looked up this way."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if askTheNetworkWhenTheRoadIsDark {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("Resolvers of this Mac")).fontWeight(.medium)
+                            Text(L10n.t("One per line, for example 192.168.1.1 or 192.168.1.1:53. With no resolver listed there is no fallback at all: the extension does not guess which resolver this Mac has."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            TextEditor(text: $machineResolversText)
                                 .font(.system(size: 12, design: .monospaced))
                                 .frame(height: 60)
                                 .overlay(
@@ -370,6 +401,8 @@ struct DNSSettingsView: View {
         excludedText = DNSPolicySettings.formatList(policy.excludedDomains)
         resolversText = DNSPolicySettings.formatList(policy.upstreamResolvers)
         remoteResolversText = DNSPolicySettings.formatList(policy.remoteResolvers)
+        askTheNetworkWhenTheRoadIsDark = policy.askTheNetworkWhenTheRoadIsDark
+        machineResolversText = DNSPolicySettings.formatList(policy.machineResolvers)
         autoDetect = policy.autoDetectUpstream
         leakProtection = policy.leakProtection
         refreshStatus()
@@ -389,6 +422,8 @@ struct DNSSettingsView: View {
         policy.excludedDomains = DNSPolicySettings.parseList(excludedText)
         policy.upstreamResolvers = DNSPolicySettings.parseList(resolversText)
         policy.remoteResolvers = DNSPolicySettings.parseList(remoteResolversText)
+        policy.askTheNetworkWhenTheRoadIsDark = askTheNetworkWhenTheRoadIsDark
+        policy.machineResolvers = DNSPolicySettings.parseList(machineResolversText)
         policy.autoDetectUpstream = autoDetect
         policy.leakProtection = leakProtection
         viewModel.updateDNSPolicy(policy)

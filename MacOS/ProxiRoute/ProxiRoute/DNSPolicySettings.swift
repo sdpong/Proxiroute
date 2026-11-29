@@ -86,6 +86,14 @@ struct DNSPolicySettings: Equatable {
     // the resolvers that are asked when a name has to be resolved from
     // somewhere else. they are reached through the proxy
     var remoteResolvers: [String] = DNSPolicySettings.defaultRemoteResolvers
+    // when the road of the other side of the world is dark, the answer of this
+    // machine may be used. it is off by default: the name leaves the machine in
+    // plain text when it is on, and only the user may decide that it is worth it
+    var askTheNetworkWhenTheRoadIsDark: Bool = false
+    // the resolvers the answer of this machine comes from. an empty list means
+    // that there is none: the extension does not guess which resolver this
+    // machine has, and without a list there is no fallback at all
+    var machineResolvers: [String] = []
 
     // The resolvers that are asked when a name has to be resolved from
     // somewhere else.
@@ -105,7 +113,9 @@ struct DNSPolicySettings: Equatable {
             "upstreamResolvers": upstreamResolvers,
             "autoDetectUpstream": autoDetectUpstream,
             "leakProtection": leakProtection,
-            "remoteResolvers": remoteResolvers
+            "remoteResolvers": remoteResolvers,
+            "askTheNetworkWhenTheRoadIsDark": askTheNetworkWhenTheRoadIsDark,
+            "machineResolvers": machineResolvers
         ]
     }
 
@@ -131,6 +141,12 @@ struct DNSPolicySettings: Equatable {
         }
         if let list = dict["remoteResolvers"] as? [String] {
             settings.remoteResolvers = list
+        }
+        if let flag = dict["askTheNetworkWhenTheRoadIsDark"] as? Bool {
+            settings.askTheNetworkWhenTheRoadIsDark = flag
+        }
+        if let list = dict["machineResolvers"] as? [String] {
+            settings.machineResolvers = list
         }
         return settings
     }
