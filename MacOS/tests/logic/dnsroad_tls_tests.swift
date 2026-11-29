@@ -121,6 +121,22 @@ func theWalkAfter() -> [String] {
     defer { walkLockAfter.unlock() }
     return askedAfter
 }
+// The wait of the road ends with the first answer, and the other lanes are
+// still on their way: the answer of one resolver does not say that the
+// others have written their names down yet. So the count is read after a
+// bounded wait for the lanes to finish. The wait is bounded, so a lane that
+// never comes cannot make this test hang: it makes the count small, and the
+// check below says so.
+//
+// This is the same kind of fault as the crash of the 29th of November 2026,
+// one step further on: the road is walked on more than one lane, and the
+// test has to wait for the lanes instead of assuming they are done.
+func waitForTheWalk(_ wanted: Int, seconds: Double) {
+    let until = Date().addingTimeInterval(seconds)
+    while theWalkAfter().count < wanted && Date() < until {
+        usleep(2000)
+    }
+}
 let gotAfter = DNSOverTLS.askFirst(query: Data([0x01]), endpoints: roadOfProgram,
                                    timeout: 1.2, restTimeout: 0.8, untilAllGiveUp: true,
                                    askOne: { endpoint, _ in
@@ -132,6 +148,8 @@ t("the question is answered by one of the others", gotAfter != nil)
 t("the answer is the answer of the resolver that answered",
   gotAfter?.endpoint.address == "1.12.12.12")
 t("the first resolver was asked first", theWalkAfter().first == "223.5.5.5")
+// the lanes are waited for before the count is read
+waitForTheWalk(roadOfProgram.count, seconds: 2.0)
 t("every resolver of the road was asked when the first one did not answer",
   theWalkAfter().count == roadOfProgram.count)
 
