@@ -328,6 +328,7 @@ run_test ppx_tests.swift "$APP/PPXImporter.swift" "$APP/ProxyChain.swift" "$APP/
 run_test socks4_tests.swift "$EXT/Socks4Request.swift"
 run_test handshake_tests.swift "$APP/ExtensionHandshake.swift" "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
 run_test extensionlog_tests.swift "$APP/ExtensionLogReader.swift" "$APP/ToolRunner.swift" "$APP/L10n.swift"
+run_test configurationremoved_tests.swift "$APP/ExtensionLogReader.swift" "$APP/ToolRunner.swift" "$APP/L10n.swift"
 run_test rulepattern_tests.swift "$APP/RulePatternValidator.swift" 
 run_test ruleusage_tests.swift "$APP/RuleProgramUsage.swift" "$APP/RuleNameIndex.swift" "$APP/RulePatternValidator.swift" "$APP/ProcessList.swift"
 run_test appid_tests.swift "$EXT/ProxyAppIdentity.swift"

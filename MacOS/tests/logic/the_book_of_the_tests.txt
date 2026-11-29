@@ -16,6 +16,7 @@ chain_tests.swift 26 03050919b1891f35
 chainhealth_tests.swift 15 840f9815374e3328
 chainstorage_tests.swift 16 7e8da7980629e295
 cli_tests.swift 127 0f27e4cf382fec04
+configurationremoved_tests.swift 12 c22789949d2d0ddb
 darknesswitness_tests.swift 40 dcca9fe85b752fc1
 diagnostics_tests.swift 7 d5e786b25e42c07c
 dnsanswer_tests.swift 36 c336c8593b98dd95

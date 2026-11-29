@@ -83,6 +83,48 @@ enum ExtensionLogReader {
         var roadEvent: RoadEvent? = nil
         /// "ERROR" when the extension wrote it as an error, "INFO" otherwise.
         let level: String
+
+        /// true when the extension said that the configuration of the dns
+        /// proxy was removed.
+        ///
+        /// The extension writes it in the provider's stop callback:
+        ///
+        ///   DNS proxy stopping: the configuration was removed (10)
+        ///
+        /// and the reason 10 is NEProviderStopReasonConfigurationRemoved ("the
+        /// associated configuration was deleted").
+        ///
+        /// It is not the same as the other stops. A configuration that was
+        /// disabled (9) is still in the system, and the app can turn it on
+        /// again; a configuration that was removed is gone, and the app has to
+        /// write it into the system again before the machine has its names.
+        ///
+        /// The line does not say who asked for it: the app takes the entry
+        /// out of the system itself now and then, and the system tells the
+        /// provider the same thing when it does. **The line of the app that
+        /// takes the entry out itself is the one that says that the app did
+        /// it** - "the entry of the dns proxy was taken out of the system for
+        /// the chance" - and a reader of the two lines can tell that one
+        /// apart from the rest.
+        ///
+        /// **But it is only that one.** The app takes the entry out of the
+        /// system on three paths, and they leave three different marks: the
+        /// chance of the provider writes in the unified log, the command of
+        /// the app writes in its own output, and the repair of the tunnel
+        /// writes in the window of the app. **The last two leave no mark in
+        /// the unified log at all.** So "there is no line that says that the
+        /// app did it" does not mean "the system did it": it means that the
+        /// path which did it is not the one that writes.
+        ///
+        /// The night of the twenty sixth of November 2026 is what this is
+        /// for: the system took the configuration away at twenty three hours
+        /// and seven minutes, the app's write was refused a hundred and
+        /// thirty nine milliseconds later, and **nothing in the log of the app
+        /// said that the configuration was gone**. The line the app writes
+        /// when it takes the entry out itself is the other half of this one.
+        var theConfigurationWasRemoved: Bool {
+            text.hasPrefix("DNS proxy stopping: the configuration was removed")
+        }
     }
 
     /// What the extension said about its road.
@@ -376,6 +418,16 @@ enum ExtensionLogReader {
         f.timeZone = .current
         return f
     }()
+
+    /// The moment of a line, in the words the log itself uses.
+    ///
+    /// The moment of an event and the moment it is noticed are two different
+    /// moments: the log is read again when the app comes up, and then a line
+    /// of an hour ago is read now. So the moment of the event is put in the
+    /// words of the event, and the two can be told apart.
+    static func theMoment(of date: Date) -> String {
+        compactFormatter.string(from: date)
+    }
 }
 
 // Follows the unified log and hands over the lines as they come.

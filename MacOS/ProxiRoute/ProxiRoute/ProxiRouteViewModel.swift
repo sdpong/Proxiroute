@@ -4344,6 +4344,33 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         var newActivity: [ActivityLog] = []
         var trafficChanged = false
         for line in lines {
+            // The configuration of the dns proxy was removed.
+            //
+            // The extension says it in the provider's stop callback, and the
+            // app reads that line out of the unified log. The app says it out
+            // loud in its own log, with the moment of it: the log of the app
+            // is then a book of what happened to the entry and not only of
+            // what the app did to it. It is the other half of the line the
+            // app writes when it takes the entry out itself.
+            //
+            // The line says what happened and not who asked for it: the app
+            // takes the entry out of the system now and then, and the system
+            // tells the provider the same thing when it does. The reader can
+            // tell that one apart by the other line - the one that says that
+            // the app did it.
+            //
+            // But it is only that one. The app takes the entry out on three
+            // paths and two of them leave no mark in the unified log: the
+            // command of the app writes in its own output and the repair of
+            // the tunnel writes in the window. So the absence of the mark of
+            // the app is not the proof that the system did it.
+            //
+            // The moment that is written down is the moment of the event and
+            // not the moment of the notice: the log is read again when the
+            // app comes up, and then the two are two different moments.
+            if line.theConfigurationWasRemoved {
+                AppLog.write("the configuration of the dns proxy was removed: the extension said \"\(line.text)\" at \(ExtensionLogReader.theMoment(of: line.date))")
+            }
             if let connection = line.connection {
                 if let c = makeConnectionLog(connection, date: line.date) { newConnections.append(c) }
                 // every connection that was decided counts towards the proxy it went through
