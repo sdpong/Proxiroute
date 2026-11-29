@@ -76,35 +76,64 @@ t("the resolver that is asked through the proxy is still known under its name",
 //
 // This is the whole of the fault of the round 74: the road was walked all at
 // once, and a question of the machine opened six connections.
+//
+// The walk of the rest of the road happens on more than one lane at the
+// same time, so the counting of it is done under a lock: two lanes that
+// write the same array at the same time do not write it, they break it.
+// That is not a guess: this test was killed by a segmentation fault on the
+// 29th of November 2026 (the report of the crash is in the evidence of the
+// round 105), in the middle of the append of the second lane.
+let walkLock = NSLock()
 var asked: [String] = []
+func noteAsked(_ address: String) {
+    walkLock.lock()
+    asked.append(address)
+    walkLock.unlock()
+}
+func theWalk() -> [String] {
+    walkLock.lock()
+    defer { walkLock.unlock() }
+    return asked
+}
 let answer = Data([0x2A])
 let got = DNSOverTLS.askFirst(query: Data([0x01]), endpoints: roadOfProgram,
                                timeout: 1.2, restTimeout: 0.8, untilAllGiveUp: true,
                                askOne: { endpoint, _ in
-                                   asked.append(endpoint.address)
+                                   noteAsked(endpoint.address)
                                    return answer
                                })
 t("the question is answered", got != nil)
 t("the answer is the answer of the first resolver", got?.endpoint.address == "223.5.5.5")
-t("the road is asked one resolver at a time", asked.count == 1)
+t("the road is asked one resolver at a time", theWalk().count == 1)
 t("the only resolver that was asked is the first one of the road",
-  asked.count == 1 && asked.first == "223.5.5.5")
+  theWalk().count == 1 && theWalk().first == "223.5.5.5")
 
 // The first resolver does not answer: the others are asked, at the same time.
+let walkLockAfter = NSLock()
 var askedAfter: [String] = []
+func noteAskedAfter(_ address: String) {
+    walkLockAfter.lock()
+    askedAfter.append(address)
+    walkLockAfter.unlock()
+}
+func theWalkAfter() -> [String] {
+    walkLockAfter.lock()
+    defer { walkLockAfter.unlock() }
+    return askedAfter
+}
 let gotAfter = DNSOverTLS.askFirst(query: Data([0x01]), endpoints: roadOfProgram,
                                    timeout: 1.2, restTimeout: 0.8, untilAllGiveUp: true,
                                    askOne: { endpoint, _ in
-                                       askedAfter.append(endpoint.address)
+                                       noteAskedAfter(endpoint.address)
                                        if endpoint.address == "1.12.12.12" { return answer }
                                        return nil
                                    })
 t("the question is answered by one of the others", gotAfter != nil)
 t("the answer is the answer of the resolver that answered",
   gotAfter?.endpoint.address == "1.12.12.12")
-t("the first resolver was asked first", askedAfter.first == "223.5.5.5")
+t("the first resolver was asked first", theWalkAfter().first == "223.5.5.5")
 t("every resolver of the road was asked when the first one did not answer",
-  askedAfter.count == roadOfProgram.count)
+  theWalkAfter().count == roadOfProgram.count)
 
 // ------------------------------------------------- the shape of the program
 
