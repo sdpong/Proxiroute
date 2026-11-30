@@ -32,7 +32,7 @@ dnspairbook_tests.swift 33 a7effcba8d50c209
 dnsparser_tests.swift 87 e724d5ac16e67e67
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
 dnsprobe_tests.swift 18 f1e07e337fff2577
-dnsproviderbook_tests.swift 31 98c390ac8f0967d5
+dnsproviderbook_tests.swift 45 4d1fec986fb38242
 dnsproviderrevival_tests.swift 106 5ab810f9b79d0517
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
@@ -62,7 +62,7 @@ gateway_fakedns_tests.swift 32 5b0608e2c82f3baa
 gateway_filterorder_tests.swift 11 7a486a8d1950d271
 gateway_flowrows_tests.swift 22 ad6b7f4c494f602a
 gateway_installer_tests.swift 63 da0390e06ccd5b26
-gateway_pffiles_tests.swift 86 1e521d81d11bc90c
+gateway_pffiles_tests.swift 86 4cac312baa96cdbf
 gateway_pfwatch_tests.swift 34 502de86bc7a8555c
 gateway_putback_tests.swift 14 27236ebe409e81ad
 gateway_routing_tests.swift 25 966ec23690c04bc7
@@ -79,7 +79,7 @@ helperoffer_tests.swift 35 f6edddbd61955b8b
 installedextension_tests.swift 39 a636a0a1b01a279a
 interfacelist_tests.swift 11 f2f9fcf063589d19
 ipv6_tests.swift 25 28a2ce91092d971f
-l10n_tests.swift 15 1563e2ef5f626213
+l10n_tests.swift 15 d3220b980afbb05d
 liveflow_tests.swift 30 2d6895590768b3bd
 liveflowrows_tests.swift 20 84f7b7283d36fa0a
 localaddress_tests.swift 46 83fa4e64165587ff

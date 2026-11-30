@@ -3362,6 +3362,27 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             addLog("INFO", L10n.t("The DNS proxy is answering again: the entry is turned on."))
             AppLog.write("the dns proxy is answering again: the entry is turned on", level: "INFO")
             applyDNSProxy(from: "the provider")
+        case .turnItOffWhileTheProviderAnswers:
+            // The provider answers and the machine has no name.
+            //
+            // The entry is on, and what it answers is a failure: every client
+            // behind the gateway gets an empty answer. The entry in that shape
+            // is a door that opens onto nothing, so it goes off, and the
+            // machine asks the resolver of the network again.
+            //
+            // The clock of the chance is NOT forgotten: the hold of the
+            // provider is not a new hold - the provider is there - and the
+            // chance is the only way out of the hold. Forgetting the clock
+            // here would make the chance come at once and again, and the
+            // entry would be on and off every thirty seconds.
+            //
+            // It was measured on this machine on the thirtieth of November
+            // 2026: the entry was on from 21:34:25 to 21:36:39 while the
+            // provider was answering and the machine had no name, and the
+            // extension counted 2524 questions and 8 answers in that time.
+            AppLog.write("the provider of the dns proxy answers and the machine has no name: the entry goes off, the clock of the chance is not forgotten", level: "WARN")
+            addLog("WARN", L10n.t("The DNS proxy is answering, but this machine has no name. The entry is turned off, so the names are asked of the network again."))
+            applyDNSProxy(from: "the provider")
         }
     }
 

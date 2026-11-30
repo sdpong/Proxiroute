@@ -619,6 +619,7 @@ enum L10n {
         "The system would not say whether the DNS proxy entry is on.": "系统没有回答 DNS 代理项是开是关。",
         "The DNS proxy did not answer and this machine has no name. The entry is turned off, so the names come from the network again.": "DNS 代理没有应答，而且这台机器没有域名。条目被关掉，域名重新走网络来拿。",
         "The DNS proxy is answering again: the entry is turned on.": "DNS 代理又在应答了：条目被打开。",
+        "The DNS proxy is answering, but this machine has no name. The entry is turned off, so the names are asked of the network again.": "DNS 代理在应答，可是这台机器没有域名。条目被关掉，域名重新走网络来拿。",
 
         // the tabs and the notices of the main window
         "Statistics": "统计",

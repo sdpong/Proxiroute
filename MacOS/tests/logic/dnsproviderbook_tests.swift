@@ -88,6 +88,57 @@ check(book.silences == 0, "the silences are forgotten")
 check(book.note(providerAnswers: true, machineHasAName: true) == .none,
       "everything is well: nothing is to be done")
 
+// ---------------------------------------------------------------- the provider that answers and the machine is in the dark
+
+// The provider is there and it answers, and what it answers is a failure: the
+// machine has no name for anything. The entry is on, and every client behind
+// the gateway gets an empty answer.
+//
+// One dark answer is not enough: the entry is not turned off on one of them.
+//
+// It was measured on this machine on the thirtieth of November 2026: the
+// entry was on from 21:34:25 to 21:36:39 while the provider was answering and
+// the machine had no name, and the extension counted 2524 questions and 8
+// answers in that time.
+var third = DNSProviderBook.Book()
+check(third.note(providerAnswers: true, machineHasAName: false) == .none,
+      "a provider that answers and a machine without a name: nothing is to be done on the first dark answer")
+check(third.darksWhileTheProviderAnswers == 1,
+      "the dark answer is counted")
+check(!third.isHolding(),
+      "one dark answer does not hold the entry off")
+check(third.note(providerAnswers: true, machineHasAName: false) == .turnItOffWhileTheProviderAnswers,
+      "two dark answers in a row while the provider answers: the entry goes off")
+check(third.isHolding(),
+      "the entry is held off")
+check(third.darksWhileTheProviderAnswers == 0,
+      "the darks are counted again after the entry went off")
+
+// the way back: the provider answers and the machine has a name
+check(third.note(providerAnswers: true, machineHasAName: true) == .turnItOn,
+      "a provider that answers and a machine with a name: the entry goes on")
+check(!third.isHolding(),
+      "the entry is not held off any more")
+
+// a dark answer and then a machine with a name: the row of the darks ends
+var fourth = DNSProviderBook.Book()
+_ = fourth.note(providerAnswers: true, machineHasAName: false)
+check(fourth.note(providerAnswers: true, machineHasAName: true) == .none,
+      "the machine has a name: nothing is to be done")
+check(fourth.darksWhileTheProviderAnswers == 0,
+      "the row of the darks ends when the machine has a name")
+check(fourth.note(providerAnswers: true, machineHasAName: false) == .none,
+      "the darks start over: one dark answer is not enough")
+check(fourth.darksWhileTheProviderAnswers == 1,
+      "the dark answer is counted again")
+
+// the choice of the person forgets the darks as well
+var fifth = DNSProviderBook.Book()
+_ = fifth.note(providerAnswers: true, machineHasAName: false)
+fifth.forget()
+check(fifth.darksWhileTheProviderAnswers == 0,
+      "the choice of the person forgets the darks")
+
 // ---------------------------------------------------------------- the choice of the person
 
 // the person turns the dns off and on: everything is forgotten, and the entry
@@ -162,6 +213,8 @@ check((viewModel.contains("!providerBook.isHolding()")
       "the entry is not written while the book holds it off")
 check(viewModel.contains("self?.checkTheDNSProxyAnswers()"),
       "the provider is asked even when the entry is off")
+check(viewModel.contains("case .turnItOffWhileTheProviderAnswers"),
+      "the app knows what to do when the provider answers and the machine has no name")
 check(gui.contains("processInfo.disableAutomaticTermination("),
       "the app says that macOS must not take it away on its own")
 check(settings.contains("case .absent") && settings.contains("case .silent")

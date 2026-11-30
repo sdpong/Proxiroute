@@ -40,6 +40,13 @@ enum DNSProviderBook {
         // the entry of the dns proxy has to be turned off: the provider is
         // not there and the machine is in the dark
         case turnItOff
+        // the entry of the dns proxy has to be turned off: the provider is
+        // there, and the machine is in the dark - the entry is on and what it
+        // answers is a failure
+        //
+        // The clock of the chance is not forgotten for this one: the hold is
+        // not a new hold, the provider is there.
+        case turnItOffWhileTheProviderAnswers
         // the entry of the dns proxy has to be turned on again: the provider
         // is there and the machine has a name
         case turnItOn
@@ -47,8 +54,22 @@ enum DNSProviderBook {
 
     struct Book {
 
+        // How many dark answers in a row while the provider answers.
+        //
+        // The provider is there and it answers, and what it answers is a
+        // failure: the machine has no name for anything. The entry is on, and
+        // every client behind the gateway gets an empty answer.
+        //
+        // One dark answer is not enough - a road can be closed for a moment,
+        // and the entry is not turned off on one dark answer. It is the same
+        // rule as the hold of the fallback: two darks in a row.
+        static let darksToTurnTheEntryOff = 2
+
         // How many silences in a row were seen.
         private(set) var silences = 0
+
+        // How many dark answers in a row were seen while the provider answered.
+        private(set) var darksWhileTheProviderAnswers = 0
 
         // Is the entry off because the provider was not there?
         private(set) var holding = false
@@ -88,17 +109,49 @@ enum DNSProviderBook {
         mutating func note(providerAnswers: Bool, machineHasAName: Bool) -> Decision {
             if providerAnswers {
                 silences = 0
-                guard holding else { return .none }
-                guard machineHasAName else { return .none }
-                holding = false
-                return .turnItOn
+                if machineHasAName {
+                    // The machine has a name: it is not in the dark, and the
+                    // row of the darks ends here.
+                    darksWhileTheProviderAnswers = 0
+                    guard holding else { return .none }
+                    holding = false
+                    return .turnItOn
+                }
+                // The provider answers and the machine has no name.
+                //
+                // The entry is on, and what it answers is a failure: every
+                // client behind the gateway gets an empty answer. The entry
+                // in that shape is a door that opens onto nothing, and the
+                // way out of it is the way out of the provider being gone:
+                // the entry goes off, and the machine asks the resolver of
+                // the network again.
+                //
+                // It was measured on this machine on the thirtieth of
+                // November 2026: the provider was answering and the machine
+                // had no name from 21:34:25 to 21:36:39, and the extension
+                // counted 2524 questions and 8 answers in that time - the
+                // clients behind the gateway got an empty answer.
+                //
+                // The hold of the provider is not a new hold here: the
+                // provider is there. The clock of the chance is not forgotten
+                // for this, or the chance would come at once and again.
+                darksWhileTheProviderAnswers += 1
+                guard darksWhileTheProviderAnswers >= Book.darksToTurnTheEntryOff else { return .none }
+                darksWhileTheProviderAnswers = 0
+                holding = true
+                return .turnItOffWhileTheProviderAnswers
             }
             silences += 1
             // The provider does not answer. The machine is asked as well, and
             // only a machine without a name says that the provider is gone.
-            guard !machineHasAName else { return .none }
+            guard !machineHasAName else {
+                // The machine has a name: the machine is not in the dark.
+                darksWhileTheProviderAnswers = 0
+                return .none
+            }
             guard !holding else { return .none }
             silences = 0
+            darksWhileTheProviderAnswers = 0
             holding = true
             return .turnItOff
         }
@@ -157,6 +210,7 @@ enum DNSProviderBook {
         // hold the dns proxy off behind their back.
         mutating func forget() {
             silences = 0
+            darksWhileTheProviderAnswers = 0
             holding = false
         }
     }
