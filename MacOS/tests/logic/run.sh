@@ -235,6 +235,10 @@ run_test dnsnetworkfallback_tests.swift "$EXT/DNSNetworkFallback.swift"
 run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsproviderbook_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
 run_test dnsthedarksofthemachine_tests.swift "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProviderBook.swift" "$APP/DNSFallbackBook.swift"
+# The answer of the machine that comes back late: the entry of the dns proxy
+# can be written while the question is on its way, and an answer about the
+# entry as it was before that write must not decide what the entry is now.
+run_test dnsstaleness_tests.swift "$APP/DNSTheAnswerOfTheMachine.swift" "$APP/DNSEntryState.swift"
 # The way out of the hold of the provider book: the entry is written on again
 # from time to time, and the system is asked whether the provider answers.
 # The log of the app is in the list of the sources: the revival says in it

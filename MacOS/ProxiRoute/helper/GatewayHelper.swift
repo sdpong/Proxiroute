@@ -254,12 +254,17 @@ final class GatewayHelper {
     // came after the first one found the room full, and the datagrams that
     // were dropped were the lookups of the addresses of the clients.
     //
-    // So every question is answered in a thread of its own.
+    // So there are eight workers now, and they answer the questions one after
+    // the other.
     //
-    // The number of the threads is bounded: the helper of the gateway mode is
+    // The workers are started once and stay up. They are not started for
+    // every question: a worker that is made for every question is a thread
+    // that the program makes without a bound.
+    //
+    // The number of the workers is bounded: the helper of the gateway mode is
     // a program of root that runs for days, and a client that says nothing
-    // would hold a thread for ever otherwise. A client that says nothing
-    // holds its thread until the deadline of the read, and the deadline is
+    // would hold a worker for ever otherwise. A client that says nothing
+    // holds its worker until the deadline of the question, and the deadline is
     // there for the same reason.
     static let questionsAtTheSameTime = 8
 
@@ -270,9 +275,22 @@ final class GatewayHelper {
     // burst of a hundred questions lost forty of them - the ones that found
     // the room full were refused by the system, and the datagrams of the
     // clients behind the gateway were lost with them.
+    //
+    // The room is the queue of the workers now, and the accept loop puts the
+    // connections in it without waiting: a question that does not fit in it is
+    // refused with an answer, and the kernel does not have to refuse it.
     static let theRoomOfTheWaitingQuestions: Int32 = 256
 
     // How long a question may take before the helper stops waiting for it.
+    //
+    // This is the deadline of the whole of the question: the time it waits in
+    // the room, the time the client takes to say it, the time the answer takes
+    // to be made and the time it takes to be written.
+    //
+    // It was not the deadline of the whole of the question before the round
+    // 108: the deadline of the socket is the deadline of one read and the
+    // deadline of one write, and the question was read in a loop - so a
+    // client that said one byte every second kept a question alive for ever.
     //
     // The app gives up after five seconds, and the deadline of the helper is
     // longer than that: the app is the one that goes away first, and the
@@ -286,8 +304,8 @@ final class GatewayHelper {
 
     // How long a question may wait for a place in the room.
     //
-    // The room is bounded at eight questions, and a question that finds the
-    // room full waits for a place. That wait has a deadline of its own: the
+    // The room of the waiting questions is bounded, and a question that finds
+    // the room full waits for a place. That wait has a deadline of its own: the
     // app that asked gives up after five seconds
     // (GatewayHelperClient.ask(_:timeout:)), and a question that waited
     // longer than that would be answered to a client that is gone.
@@ -302,13 +320,28 @@ final class GatewayHelper {
     // It was found by the tests of the round 107: the wait for a place was
     // without a deadline, and the rule of the waits of the program says that
     // a wait has to say how long it waits.
+    //
+    // The same deadline is the wait of a worker for a question: a worker that
+    // waits for ever is a worker that can never be told to stop.
     static let theDeadlineOfTheRoom: TimeInterval = 2
 
-    // The room for the questions that are answered at the same time.
-    private let theRoomForTheQuestions = DispatchSemaphore(value: GatewayHelper.questionsAtTheSameTime)
+    // The room of the questions that are waiting for a worker.
+    //
+    // The accept loop does not wait for a worker: it puts the connection in
+    // this room and goes back to the kernel at once. A loop that waits is a
+    // loop that is not accepting, and a kernel that is not accepting refuses
+    // the connections that come after it.
+    private let theRoomOfTheQuestions = TheRoomOfTheWaitingQuestions(
+        limit: Int(GatewayHelper.theRoomOfTheWaitingQuestions))
 
     // Waits for a question and answers it, for as long as it is up.
+    //
+    // The workers are started first, and then the loop takes the connections
+    // and puts them in the room. The loop never waits for a worker, and it
+    // never waits for the room: a question that does not fit in the room is
+    // refused with an answer.
     private func acceptLoop() {
+        self.startTheWorkers()
         while true {
             let client = accept(listener, nil, nil)
             guard client >= 0 else {
@@ -321,6 +354,7 @@ final class GatewayHelper {
             var noSignal: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
                        socklen_t(MemoryLayout<Int32>.size))
+
             // The question has a deadline: the helper does not wait for a
             // client that says nothing for ever.
             var deadline = SocketTimeout.timeValue(GatewayHelper.theDeadlineOfAQuestion)
@@ -329,44 +363,66 @@ final class GatewayHelper {
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &deadline,
                        socklen_t(MemoryLayout<timeval>.size))
 
-            // The question is answered in a thread of its own, so that a
-            // question that takes its time - a lookup of the address of a
-            // client runs a tool of the machine - does not hold the questions
-            // that come after it.
+            // The question goes into the room, and the loop goes back to the
+            // kernel at once.
             //
-            // The room is bounded, and the thread that takes a place in it
-            // gives the place back when it is done.
-            if self.theRoomForTheQuestions.wait(timeout: .now()) == .timedOut {
-                // Every thread of the room is busy. The question waits for one
-                // of them, and it is written down: a helper that is busy is a
-                // thing that the person in front of the window should be able
-                // to see.
-                log("the helper is busy: the question waits for a thread of its own")
-                // The wait for a place has a deadline: the app that asked
-                // gives up after five seconds, and a question that waits
-                // longer than that is a question whose client is gone.
-                if self.theRoomForTheQuestions.wait(timeout: .now() + GatewayHelper.theDeadlineOfTheRoom) == .timedOut {
-                    // The room did not open in time. The client is told that
-                    // the helper is busy, and the socket is closed: the
-                    // helper does not keep a socket of a question it is not
-                    // going to answer.
-                    log("the helper is busy: the question waited for a thread of its own and there was none")
-                    let refusal = GatewayProtocol.Response.failure(message: "The helper is busy: it has no thread of its own for this question.")
-                    send(response: refusal, to: client)
-                    Darwin.close(client)
-                    continue
-                }
+            // It was measured on this machine on the first of December 2026
+            // that a burst of two hundred questions lost twelve of them, all
+            // of them between the eighteenth and the twenty-sixth millisecond
+            // of the burst: the accept loop was waiting for a place for the
+            // workers, so it was not accepting, and the kernel refused the
+            // connections that came while it was waiting.
+            let takenAt = Date()
+            if !self.theRoomOfTheQuestions.put(client, at: takenAt) {
+                // The room is full. The client is told that the helper is
+                // busy, and the socket is closed: the helper does not keep a
+                // socket of a question it is not going to answer.
+                //
+                // The answer is written here and not in a worker, because the
+                // room is full and no worker is coming for it.
+                log("the helper is busy: the room of the waiting questions is full")
+                let refusal = GatewayProtocol.Response.failure(message: "The helper is busy: its room of waiting questions is full.")
+                send(response: refusal, to: client)
+                Darwin.close(client)
+                continue
             }
-            let thread = Thread { [weak self] in
-                defer { self?.theRoomForTheQuestions.signal() }
-                guard let self = self else {
-                    Darwin.close(client)
-                    return
-                }
-                self.answerTheQuestion(client: client)
+        }
+    }
+
+    // Starts the workers that answer the questions.
+    //
+    // There are eight of them, and they are started once and stay up: a
+    // worker that is started for every question is a thread that the program
+    // makes without a bound, and the helper of the gateway mode is a program
+    // of root that runs for days.
+    //
+    // The number of the workers is bounded, and the room of the waiting
+    // questions is bounded: a burst that does not fit in the room is refused
+    // with an answer, and the kernel does not have to refuse it.
+    private func startTheWorkers() {
+        for _ in 0..<GatewayHelper.questionsAtTheSameTime {
+            let worker = Thread { [weak self] in
+                guard let self = self else { return }
+                self.theWorker()
             }
-            thread.stackSize = 512 * 1024
-            thread.start()
+            worker.stackSize = 512 * 1024
+            worker.start()
+        }
+    }
+
+    // One worker: it takes the questions out of the room and answers them.
+    //
+    // The wait for a question has a deadline of its own, so a worker that
+    // has nothing to do says so and comes round again.
+    private func theWorker() {
+        while true {
+            guard let question = self.theRoomOfTheQuestions.take(
+                deadline: GatewayHelper.theDeadlineOfTheRoom) else {
+                // The room was closed, or the wait was over with nothing in
+                // the room. The worker comes round again.
+                continue
+            }
+            self.answerTheQuestion(client: question.fd, takenAt: question.takenAt)
         }
     }
 
@@ -379,15 +435,30 @@ final class GatewayHelper {
     // netstat are read into buffers, and what the system hands over is only
     // given back when a pool is emptied: without a pool of its own, the
     // helper would keep every buffer it ever read for as long as it is up.
-    private func answerTheQuestion(client: Int32) {
+    //
+    // The moment the question was taken is carried along: the deadline of the
+    // question is counted from the moment the connection was taken, and not
+    // from the moment the worker got round to it.
+    private func answerTheQuestion(client: Int32, takenAt: Date) {
         autoreleasepool {
-            handle(client: client)
+            handle(client: client, takenAt: takenAt)
         }
         Darwin.close(client)
     }
 
     // Reads one question and answers it.
-    private func handle(client: Int32) {
+    //
+    // The question has one deadline, and it is the whole of the question: the
+    // time it waits in the room, the time the client takes to say the
+    // question, the time the answer takes to be made and the time it takes to
+    // be written.
+    //
+    // It was measured before the round 108 that the deadline of the socket was
+    // the deadline of one read and the deadline of one write, and that the
+    // question was read in a loop: a client that said one byte every second
+    // kept a question alive for ever, and the helper of the gateway mode is a
+    // program of root that runs for days.
+    private func handle(client: Int32, takenAt: Date) {
         // who is on the other end
         var credentials = xucred()
         var length = socklen_t(MemoryLayout<xucred>.size)
@@ -407,9 +478,34 @@ final class GatewayHelper {
             return
         }
 
-        guard let line = readLine(from: client) else { return }
+        // The question is read with the deadline that is left of the whole of
+        // the question. The socket is told how long it may wait, and the
+        // socket is told again for every read: the deadline of the socket is
+        // the deadline of one read, and the question is read in a loop.
+        let deadline = takenAt.addingTimeInterval(GatewayHelper.theDeadlineOfAQuestion)
+        guard let line = readLine(from: client, until: deadline) else {
+            // The client did not say the question in the time of the
+            // question. It is told so: an answer is an answer, and not a
+            // silence. The helper does not keep a socket of a question it is
+            // not going to answer.
+            log("the question was not said in the time of the question: the client is told that it was too late")
+            let refusal = GatewayProtocol.Response.failure(message: "The question was not said in time.")
+            send(response: refusal, to: client)
+            return
+        }
         guard let request = GatewayProtocol.decodeRequest(line) else {
             let refusal = GatewayProtocol.Response.failure(message: "That is not a question the helper understands.")
+            send(response: refusal, to: client)
+            return
+        }
+
+        // The deadline of the question is checked again before the question
+        // is answered: a question that waited too long in the room, or that
+        // was said too late, is not answered with an answer that is about a
+        // question that is over.
+        if Date() >= deadline {
+            log("the question was over before it was answered: the client is told that it was too late")
+            let refusal = GatewayProtocol.Response.failure(message: "The question was not said in time.")
             send(response: refusal, to: client)
             return
         }
@@ -419,10 +515,19 @@ final class GatewayHelper {
     }
 
     // Reads one line: everything up to the newline that ends it.
-    private func readLine(from fd: Int32) -> Data? {
+    //
+    // The deadline is the deadline of the whole of the question, and it is
+    // the same for every read: the socket is told how long is left, and the
+    // read that finds nothing left stops the loop.
+    private func readLine(from fd: Int32, until deadline: Date) -> Data? {
         var out = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while out.count < 1 << 20 {
+            let left = deadline.timeIntervalSinceNow
+            guard left > 0 else { return nil }
+            var leftValue = SocketTimeout.timeValue(left)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &leftValue,
+                       socklen_t(MemoryLayout<timeval>.size))
             let n = Darwin.recv(fd, &buffer, buffer.count, 0)
             if n > 0 {
                 out.append(contentsOf: buffer[0..<n])

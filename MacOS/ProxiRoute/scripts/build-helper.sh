@@ -43,6 +43,10 @@ trap 'rm -rf "$WORK"' EXIT
 SWIFT_SOURCES=(
     "$HELPER_DIR/main.swift"
     "$HELPER_DIR/GatewayHelper.swift"
+    # The room of the questions that are waiting for a worker: the accept loop
+    # puts the connections in it and the workers take them out of it, and it
+    # has a lock because both of them touch it.
+    "$HELPER_DIR/GatewayTheRoomOfTheWaitingQuestions.swift"
     "$HELPER_DIR/GatewayFilter.swift"
     "$HELPER_DIR/GatewayAnchor.swift"
     "$HELPER_DIR/GatewayNetwork.swift"

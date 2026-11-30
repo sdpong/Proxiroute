@@ -3058,12 +3058,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func theProviderIsNotThere() {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
+        // The generation of the entry of the dns proxy at the moment the
+        // question goes out: the answer is compared with it when it comes
+        // back.
+        let question = DNSTheAnswerOfTheMachine.theQuestionNow(book: self.theBookOfTheEntry)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
             let dark = cameBack.isDark
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
+                // An answer that comes back after a write of the entry landed
+                // says what the entry was before that write: it is thrown
+                // away, and it does not decide what the entry is now.
+                guard !self.theAnswerOfTheMachineIsStale(question, from: .theProviderIsNotThere) else { return }
                 self.noteHowTheMachineCameBack(cameBack, from: .theProviderIsNotThere)
                 let darks = self.noteWhatTheMachineSaid(dark, from: .theProviderIsNotThere)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: false,
@@ -3094,12 +3102,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func theProviderWasNotAsked() {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
+        // The generation of the entry of the dns proxy at the moment the
+        // question goes out: the answer is compared with it when it comes
+        // back.
+        let question = DNSTheAnswerOfTheMachine.theQuestionNow(book: self.theBookOfTheEntry)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
             let dark = cameBack.isDark
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
+                // An answer that comes back after a write of the entry landed
+                // says what the entry was before that write: it is thrown
+                // away, and it does not decide what the entry is now.
+                guard !self.theAnswerOfTheMachineIsStale(question, from: .theEntryIsOff) else { return }
                 self.noteHowTheMachineCameBack(cameBack, from: .theEntryIsOff)
                 self.noteWhatTheMachineSaid(dark, from: .theEntryIsOff)
                 let decision = self.providerBook.noteTheEntryIsOff(machineHasAName: !dark)
@@ -3210,6 +3226,27 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             AppLog.write("two dark answers in a row: the machine has no name (the road: \(road.rawValue))", level: "WARN")
         }
         return darks
+    }
+
+    // Is the answer of the machine stale?
+    //
+    // The question of the machine goes out on a thread of its own and the
+    // answer comes back on the main thread, and the entry of the dns proxy can
+    // be written in between. An answer that comes back after such a write
+    // says what the entry was before that write, and it must not decide what
+    // the entry is now: it does not go into the row of the darks, it does not
+    // go into the book of the provider, and it does not go through the
+    // decision of the provider.
+    //
+    // The generation of the entry is the number of the writes of the book of
+    // the entry, and the log says both of the numbers: they say how far the
+    // entry moved while the question was on its way.
+    private func theAnswerOfTheMachineIsStale(_ question: DNSTheAnswerOfTheMachine.Question,
+                                               from road: TheRoadThatAsked) -> Bool {
+        let book = self.theBookOfTheEntry
+        guard DNSTheAnswerOfTheMachine.theWorthOfTheAnswer(of: question, book: book) == .itIsNotUsed else { return false }
+        AppLog.write(DNSTheAnswerOfTheMachine.theWordsOfTheStaleAnswer(question, book: book, road: road.rawValue), level: "WARN")
+        return true
     }
 
     // The clock of the chance that the provider of the dns proxy is given.
@@ -3413,12 +3450,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard providerBook.isHolding() else { return }
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
+        // The generation of the entry of the dns proxy at the moment the
+        // question goes out: the answer is compared with it when it comes
+        // back.
+        let question = DNSTheAnswerOfTheMachine.theQuestionNow(book: self.theBookOfTheEntry)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
             let dark = cameBack.isDark
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
+                // An answer that comes back after a write of the entry landed
+                // says what the entry was before that write: it is thrown
+                // away, and it does not decide what the entry is now.
+                guard !self.theAnswerOfTheMachineIsStale(question, from: .theCheckOfTheProvider) else { return }
                 self.noteHowTheMachineCameBack(cameBack, from: .theCheckOfTheProvider)
                 let darks = self.noteWhatTheMachineSaid(dark, from: .theCheckOfTheProvider)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
@@ -3652,11 +3697,25 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func askTheMachine(from road: TheRoadThatAsked, _ done: @escaping (Bool) -> Void) {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
+        // The generation of the entry of the dns proxy at the moment the
+        // question goes out: the answer is compared with it when it comes
+        // back.
+        let question = DNSTheAnswerOfTheMachine.theQuestionNow(book: self.theBookOfTheEntry)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let cameBack = DNSProxyProbe.whatCameBackFromTheMachine()
             let dark = cameBack.isDark
             DispatchQueue.main.async {
                 self?.theMachineIsBeingAsked = false
+                // An answer that comes back after a write of the entry landed
+                // says what the entry was before that write: it is thrown
+                // away whole, and the road that asked it is told that nothing
+                // came of it. The road that is not called is the chance of
+                // the provider and the check of the way out, and neither of
+                // them writes the entry of the dns proxy on a dark answer
+                // that is stale.
+                if let self = self, self.theAnswerOfTheMachineIsStale(question, from: road) {
+                    return
+                }
                 self?.noteHowTheMachineCameBack(cameBack, from: road)
                 done(dark)
             }
