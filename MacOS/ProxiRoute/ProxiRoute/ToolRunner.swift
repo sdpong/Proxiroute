@@ -111,8 +111,21 @@ enum ToolRunner {
         close(pipe.fileHandleForReading)
         close(pipe.fileHandleForWriting)
 
+        // The text of the tool is decoded without throwing the whole of it
+        // away.
+        //
+        // It was measured on this machine on the thirtieth of November 2026:
+        // the answer of "ps" has one line with a byte that is not UTF-8 in it
+        // (a terminal of a person has an escape sequence in its title), and
+        // the whole answer was thrown away for that one line - the helper
+        // looked for the programs of the machine by their name and found
+        // none of them, and the test that says so was red.
+        //
+        // The bytes that are not UTF-8 become the mark of the replacement: the
+        // name that is looked for is the name of another program, and it is
+        // still there.
         return Answer(status: process.terminationStatus,
-                      text: String(data: data, encoding: .utf8) ?? "")
+                      text: String(decoding: data, as: UTF8.self))
     }
 }
 
