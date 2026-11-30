@@ -284,6 +284,26 @@ final class GatewayHelper {
     // that runs for days.
     static let theDeadlineOfAQuestion: TimeInterval = 10
 
+    // How long a question may wait for a place in the room.
+    //
+    // The room is bounded at eight questions, and a question that finds the
+    // room full waits for a place. That wait has a deadline of its own: the
+    // app that asked gives up after five seconds
+    // (GatewayHelperClient.ask(_:timeout:)), and a question that waited
+    // longer than that would be answered to a client that is gone.
+    //
+    // Two seconds is enough for a burst: a question is answered in
+    // milliseconds, and the burst of a hundred questions was answered whole
+    // with the eight places of the room.
+    //
+    // When the deadline is reached the client is told that the helper is
+    // busy: an answer is an answer, and not a silence.
+    //
+    // It was found by the tests of the round 107: the wait for a place was
+    // without a deadline, and the rule of the waits of the program says that
+    // a wait has to say how long it waits.
+    static let theDeadlineOfTheRoom: TimeInterval = 2
+
     // The room for the questions that are answered at the same time.
     private let theRoomForTheQuestions = DispatchSemaphore(value: GatewayHelper.questionsAtTheSameTime)
 
@@ -322,7 +342,20 @@ final class GatewayHelper {
                 // thing that the person in front of the window should be able
                 // to see.
                 log("the helper is busy: the question waits for a thread of its own")
-                self.theRoomForTheQuestions.wait()
+                // The wait for a place has a deadline: the app that asked
+                // gives up after five seconds, and a question that waits
+                // longer than that is a question whose client is gone.
+                if self.theRoomForTheQuestions.wait(timeout: .now() + GatewayHelper.theDeadlineOfTheRoom) == .timedOut {
+                    // The room did not open in time. The client is told that
+                    // the helper is busy, and the socket is closed: the
+                    // helper does not keep a socket of a question it is not
+                    // going to answer.
+                    log("the helper is busy: the question waited for a thread of its own and there was none")
+                    let refusal = GatewayProtocol.Response.failure(message: "The helper is busy: it has no thread of its own for this question.")
+                    send(response: refusal, to: client)
+                    Darwin.close(client)
+                    continue
+                }
             }
             let thread = Thread { [weak self] in
                 defer { self?.theRoomForTheQuestions.signal() }

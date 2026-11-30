@@ -385,6 +385,10 @@ run_test loginstart_tests.swift "$APP/UpstreamWait.swift" "$APP/ToolRunner.swift
 run_test profilesafety_tests.swift
 run_test interfacelist_tests.swift "$APP/InterfaceList.swift"
 run_shared_test sockettimeout_tests.swift
+# The questions of the helper of the gateway mode: a thread of its own for
+# every question, a bounded number of them, and a deadline for every wait.
+# The deadline of the wait for a place in the room was found by these tests.
+run_shared_test helperquestions_tests.swift
 # The books of the door: the line of the road that speaks tls is said when the
 # road is skipped and not only when it is asked, and the waits of the ones that
 # were answered and the waits of the ones that were not are kept apart.

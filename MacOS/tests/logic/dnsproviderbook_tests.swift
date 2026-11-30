@@ -128,6 +128,32 @@ check(fourth.note(providerAnswers: true, machineHasAName: false, darksInARow: 1)
 check(fourth.note(providerAnswers: true, machineHasAName: false, darksInARow: 2) == .turnItOffWhileTheProviderAnswers,
       "two dark answers in a row while the provider answers: the entry goes off again")
 
+// ---------------------------------------------------------------- the row of the machine
+
+// The row of the darks comes from the machine now, and not from this book.
+// Two branches came with it, and they could not be reached before.
+//
+// The row can say two while the machine has a name. The row is one row for
+// every road, and a road that saw the light did not reset the row of a road
+// that did not. A full row must not turn the entry off when the machine has
+// a name: the name is what the machine says about itself, and it is the last
+// word.
+var sixth = DNSProviderBook.Book()
+check(sixth.note(providerAnswers: true, machineHasAName: true, darksInARow: 2) == .none,
+      "a full row of darks does not turn the entry off when the machine has a name")
+check(!sixth.isHolding(),
+      "the entry is not held off by a full row of darks")
+
+// The provider that does not answer and a machine without a name: the way out
+// is the way out of the provider being gone, and not the way out of the
+// provider that answers. The row of the darks does not change this one: the
+// provider is not there, and the chance of the provider comes at once.
+var seventh = DNSProviderBook.Book()
+check(seventh.note(providerAnswers: false, machineHasAName: false, darksInARow: 2) == .turnItOff,
+      "a provider that does not answer and a machine without a name: the entry goes off by the silence")
+check(seventh.isHolding(),
+      "the entry is held off by the silence of the provider")
+
 // the choice of the person forgets the darks as well
 var fifth = DNSProviderBook.Book()
 _ = fifth.note(providerAnswers: true, machineHasAName: false, darksInARow: 1)

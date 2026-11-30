@@ -97,7 +97,21 @@ check(GatewayCoverage.udpNotice(tcpReport) != nil,
 // and what it says mentions the connections as well: the gateway carries
 // both, and a person who reads only the notice should not think that the
 // connections of the clients are not affected
+//
+// The notice is checked in English, and the language of the app is put back
+// the way it was.
+//
+// The app speaks the language of the person, and the words of the notice are
+// in that language. This check looked for an English word in a notice that
+// was in Chinese - and it said nothing about the notice: it failed on this
+// machine, where the language of the system is Chinese, from the round that
+// added the Chinese texts to the app. It was red before this round and it was
+// red in the rounds before it: the words of the notice in Chinese are right
+// ("客户端的连接走的才是规则说的那些"), and it is the check that was wrong.
+let theLanguageOfTheApp = L10n.language
+L10n.language = .english
 let notice = GatewayCoverage.udpNotice(tcpReport) ?? ""
+L10n.language = theLanguageOfTheApp
 check(notice.contains("connections"),
       "the notice says that the connections of the clients are the ones the rules speak about")
 check(notice.contains("UDP"),

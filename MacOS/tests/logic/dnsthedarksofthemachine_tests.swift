@@ -36,6 +36,8 @@ func source(_ name: String) -> String {
 let viewModelSource = source("ProxiRouteViewModel.swift")
 let bookSource = source("DNSTheDarksOfTheMachine.swift")
 let entrySource = source("DNSEntryState.swift")
+let providerBookSource = source("DNSProviderBook.swift")
+let fallbackBookSource = source("DNSFallbackBook.swift")
 
 // How many times a thing is said in a text.
 func said(_ needle: String, in text: String) -> Int {
@@ -95,12 +97,23 @@ t("the alarm of the machine is written down in that one place",
   said("self.lastTheMachineWasDark = dark", in: viewModelSource) == 1)
 
 // The books are given the row of the machine, and not a row of their own.
+//
+// These checks read the two books themselves. The check before this one read
+// the file of the row of the darks - the row of the machine - and it said
+// something about the books that look at it: it could not fail whatever the
+// books did, because the books are not in that file. It was read off the
+// wrong file, and a check that cannot fail is not a check.
+t("the row of the darks is in one file of its own",
+  said("enum DNSTheDarksOfTheMachine", in: bookSource) == 1)
 t("the book of the fallback is given the row",
   viewModelSource.contains("dnsFallback.note(darksInARow: darks"))
 t("the book of the provider is given the row",
   viewModelSource.contains("darksInARow: darks"))
 t("the book of the provider keeps no row of its own",
-  !bookSource.contains("darksWhileTheProviderAnswers"))
+  !providerBookSource.contains("darksWhileTheProviderAnswers")
+    && !providerBookSource.contains("var darks"))
+t("the book of the fallback keeps no row of its own",
+  !fallbackBookSource.contains("var darks"))
 
 // The question of the provider is asked with the state of the system, and not
 // with the state that the app wants.
