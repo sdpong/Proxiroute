@@ -592,7 +592,15 @@ final class PfWatchReader {
         while true {
             let data = handle.availableData
             if data.isEmpty { break }
-            let text = String(data: data, encoding: .utf8) ?? ""
+            // The bytes are read as they are: one byte that is not utf-8 does
+            // not make the whole of the reading go away.
+            //
+            // It did on this machine on the thirtieth of November 2026: the
+            // watch of the rules read one line with a byte that is not utf-8
+            // in it, and the reading of that moment was empty - and the watch
+            // of the rules is the watch that puts the rules of the gateway
+            // back when the machine takes them away.
+            let text = String(decoding: data, as: UTF8.self)
             for line in text.split(separator: "\n") {
                 onLine(String(line))
             }

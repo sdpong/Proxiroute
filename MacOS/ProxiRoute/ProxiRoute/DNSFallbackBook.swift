@@ -91,32 +91,34 @@ enum DNSFallbackBook {
         // Is the dns proxy held off right now?
         private(set) var holding = false
 
-        // How many dark answers in a row were seen.
-        private(set) var darks = 0
-
         // When the next try may be made.
         private(set) var nextTryAt = Date.distantPast
 
         // How long the next try has to wait.
         private var trialWait: TimeInterval = Book.firstTrialWait
 
-        // What the machine said about the way out.
+        // The machine said what it said about the way out.
         //
-        // dark: nobody answered the question.
+        // darksInARow: how many dark answers in a row the machine has given.
+        // The row is the row of the book of the darks of the machine, and
+        // every road that asks the machine writes in it. It was not so
+        // before: the row of this book was the row of this book only, and the
+        // darks of two different roads never added up to two. It was measured
+        // on this machine on the thirtieth of November 2026 that the provider
+        // was answering and the machine had no name from 21:34:25 to
+        // 21:35:05, and the two darks of that time were seen by two roads, so
+        // that no book reached its two and the entry stayed on.
+        //
+        // The number two means that two dark answers in a row were seen just
+        // now: the row of the darks starts over then.
         //
         // While the dns proxy is held off the machine is asked through the
         // resolver of the network, and that answer says nothing about the way
         // out of this app - so a note in this state is of no use, and the
         // tries are made by noteTrial instead.
-        mutating func note(dark: Bool, now: Date) -> Decision {
+        mutating func note(darksInARow: Int, now: Date) -> Decision {
             guard !holding else { return .none }
-            guard dark else {
-                darks = 0
-                return .none
-            }
-            darks += 1
-            guard darks >= Book.darksToHold else { return .none }
-            darks = 0
+            guard darksInARow >= Book.darksToHold else { return .none }
             holding = true
             trialWait = Book.firstTrialWait
             nextTryAt = now.addingTimeInterval(trialWait)
@@ -137,7 +139,6 @@ enum DNSFallbackBook {
         // seconds apart, a minute and three quarters of darkness after every
         // write.
         mutating func noteTheWriteLeftTheMachineInTheDark(now: Date) -> Decision {
-            darks = 0
             holding = true
             trialWait = Book.firstTrialWait
             nextTryAt = now.addingTimeInterval(trialWait)
@@ -181,7 +182,6 @@ enum DNSFallbackBook {
                 return .hold
             }
             holding = false
-            darks = 0
             trialWait = Book.firstTrialWait
             nextTryAt = Date.distantPast
             return .release
@@ -194,7 +194,6 @@ enum DNSFallbackBook {
         // hold the dns proxy off behind their back.
         mutating func forget() {
             holding = false
-            darks = 0
             trialWait = Book.firstTrialWait
             nextTryAt = Date.distantPast
         }

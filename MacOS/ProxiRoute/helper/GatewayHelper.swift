@@ -222,7 +222,19 @@ final class GatewayHelper {
         // everybody
         chmod(path, 0o666)
 
-        guard Darwin.listen(fd, 16) == 0 else {
+        // The room of the waiting questions is big.
+        //
+        // It was sixteen, and the helper answered one question at a time: the
+        // questions that came after the sixteenth one found the room full and
+        // were refused by the system. It was measured on this machine on the
+        // thirtieth of November 2026 that nine datagrams were lost at
+        // 21:47:50 - the app asked the helper nine questions in sixty six
+        // milliseconds, and the questions that were dropped were the lookups
+        // of the addresses of the clients.
+        //
+        // The room is big enough for a burst, and the questions that are in it
+        // are answered one after the other, in threads of their own.
+        guard Darwin.listen(fd, GatewayHelper.theRoomOfTheWaitingQuestions) == 0 else {
             Darwin.close(fd)
             return -1
         }
@@ -230,6 +242,50 @@ final class GatewayHelper {
         listener = fd
         return fd
     }
+
+    // How many questions are answered at the same time.
+    //
+    // The helper answered one question at a time, and the app asks it
+    // something every second. It was measured on this machine on the
+    // thirtieth of November 2026 that nine datagrams were lost at 21:47:50:
+    // the app asked the helper nine questions in sixty six milliseconds, the
+    // socket of the helper had room for sixteen waiting questions, and the
+    // questions were answered one after the other - so the questions that
+    // came after the first one found the room full, and the datagrams that
+    // were dropped were the lookups of the addresses of the clients.
+    //
+    // So every question is answered in a thread of its own.
+    //
+    // The number of the threads is bounded: the helper of the gateway mode is
+    // a program of root that runs for days, and a client that says nothing
+    // would hold a thread for ever otherwise. A client that says nothing
+    // holds its thread until the deadline of the read, and the deadline is
+    // there for the same reason.
+    static let questionsAtTheSameTime = 8
+
+    // How many questions may wait for the system at the same time.
+    //
+    // The room of the socket is the queue of the questions that the system
+    // has accepted and the helper has not taken yet. It was sixteen, and a
+    // burst of a hundred questions lost forty of them - the ones that found
+    // the room full were refused by the system, and the datagrams of the
+    // clients behind the gateway were lost with them.
+    static let theRoomOfTheWaitingQuestions: Int32 = 256
+
+    // How long a question may take before the helper stops waiting for it.
+    //
+    // The app gives up after five seconds, and the deadline of the helper is
+    // longer than that: the app is the one that goes away first, and the
+    // helper only stops waiting for a client that is still there and says
+    // nothing.
+    //
+    // It is not a wait for ever: a client that says nothing holds a thread
+    // of the room, and the helper of the gateway mode is a program of root
+    // that runs for days.
+    static let theDeadlineOfAQuestion: TimeInterval = 10
+
+    // The room for the questions that are answered at the same time.
+    private let theRoomForTheQuestions = DispatchSemaphore(value: GatewayHelper.questionsAtTheSameTime)
 
     // Waits for a question and answers it, for as long as it is up.
     private func acceptLoop() {
@@ -239,27 +295,62 @@ final class GatewayHelper {
                 if errno == EINTR { continue }
                 return
             }
-            // Every question is answered inside a pool of its own.
-            //
-            // The helper is a program of root that runs for days, and the app
-            // asks it something every second. The answer of pfctl and the
-            // answer of netstat are read into buffers, and what the system
-            // hands over is only given back when a pool is emptied: without a
-            // pool of its own, the helper would keep every buffer it ever read
-            // for as long as it is up.
-            //
             // The socket of the client is told not to raise a signal when it
             // is written to and the other end is gone: the answer then does
             // not arrive anywhere, and the helper stays where it is.
             var noSignal: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
                        socklen_t(MemoryLayout<Int32>.size))
+            // The question has a deadline: the helper does not wait for a
+            // client that says nothing for ever.
+            var deadline = SocketTimeout.timeValue(GatewayHelper.theDeadlineOfAQuestion)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &deadline,
+                       socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &deadline,
+                       socklen_t(MemoryLayout<timeval>.size))
 
-            autoreleasepool {
-                handle(client: client)
+            // The question is answered in a thread of its own, so that a
+            // question that takes its time - a lookup of the address of a
+            // client runs a tool of the machine - does not hold the questions
+            // that come after it.
+            //
+            // The room is bounded, and the thread that takes a place in it
+            // gives the place back when it is done.
+            if self.theRoomForTheQuestions.wait(timeout: .now()) == .timedOut {
+                // Every thread of the room is busy. The question waits for one
+                // of them, and it is written down: a helper that is busy is a
+                // thing that the person in front of the window should be able
+                // to see.
+                log("the helper is busy: the question waits for a thread of its own")
+                self.theRoomForTheQuestions.wait()
             }
-            Darwin.close(client)
+            let thread = Thread { [weak self] in
+                defer { self?.theRoomForTheQuestions.signal() }
+                guard let self = self else {
+                    Darwin.close(client)
+                    return
+                }
+                self.answerTheQuestion(client: client)
+            }
+            thread.stackSize = 512 * 1024
+            thread.start()
         }
+    }
+
+    // Answers one question and closes the socket of the client.
+    //
+    // Every question is answered inside a pool of its own.
+    //
+    // The helper is a program of root that runs for days, and the app asks
+    // it something every second. The answer of pfctl and the answer of
+    // netstat are read into buffers, and what the system hands over is only
+    // given back when a pool is emptied: without a pool of its own, the
+    // helper would keep every buffer it ever read for as long as it is up.
+    private func answerTheQuestion(client: Int32) {
+        autoreleasepool {
+            handle(client: client)
+        }
+        Darwin.close(client)
     }
 
     // Reads one question and answers it.
@@ -739,6 +830,14 @@ final class GatewayHelper {
     // The helper remembers what it took away, so that the card of the machine
     // is put back the way it was when the entry goes off.
     private func resolvers(_ request: GatewayProtocol.Request) -> GatewayProtocol.Response {
+        // The card is changed under the lock.
+        //
+        // The questions are answered at the same time now, and two of them
+        // that change the card would fight over it: the memory of the card is
+        // written down before the card is changed, and the card is changed
+        // after that.
+        stateLock.lock()
+        defer { stateLock.unlock() }
         let mode = request.resolverMode ?? "state"
         let card = DNSResolvers.theCard()
         let memory = DNSResolvers.readMemory()

@@ -32,7 +32,7 @@ dnspairbook_tests.swift 33 a7effcba8d50c209
 dnsparser_tests.swift 87 e724d5ac16e67e67
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
 dnsprobe_tests.swift 18 f1e07e337fff2577
-dnsproviderbook_tests.swift 45 4d1fec986fb38242
+dnsproviderbook_tests.swift 43 944d3b23cf3fca16
 dnsproviderrevival_tests.swift 106 5ab810f9b79d0517
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
@@ -42,6 +42,7 @@ dnsroad_tests.swift 43 5b7539bb26f44eb4
 dnsroad_tls_tests.swift 28 9f17994dfe90aa1d
 dnsroadprobe_tests.swift 24 f898ab418677049f
 dnsstatus_tests.swift 40 52b6369acd0d2122
+dnsthedarksofthemachine_tests.swift 25 6a36e7d481858933
 entrystate_tests.swift 46 686d3a04702c726a
 entrywritegate_tests.swift 30 c506e3b72900ee34
 extensioncleanup_tests.swift 9 19238c110b96c0a6
@@ -62,7 +63,7 @@ gateway_fakedns_tests.swift 32 5b0608e2c82f3baa
 gateway_filterorder_tests.swift 11 7a486a8d1950d271
 gateway_flowrows_tests.swift 22 ad6b7f4c494f602a
 gateway_installer_tests.swift 63 da0390e06ccd5b26
-gateway_pffiles_tests.swift 86 4cac312baa96cdbf
+gateway_pffiles_tests.swift 86 1e521d81d11bc90c
 gateway_pfwatch_tests.swift 34 502de86bc7a8555c
 gateway_putback_tests.swift 14 27236ebe409e81ad
 gateway_routing_tests.swift 25 966ec23690c04bc7
@@ -105,7 +106,7 @@ rulepattern_tests.swift 29 7f88b2ef94c551f9
 ruleusage_tests.swift 22 4c3cfca31acd0970
 runtimemode_tests.swift 9 755d54349c227f6e
 signature_tests.swift 22 a6ba5101d6d4064e
-sockettimeout_tests.swift 46 79dacb0224e01c4a
+sockettimeout_tests.swift 46 895637558430dfa5
 socks4_tests.swift 28 591b66adf2eae538
 socks5dns_tests.swift 115 72e1aae5ecf81edf
 socks5relay_tests.swift 58 6b880cb6fb95e7e1

@@ -188,13 +188,13 @@ t("the app takes the verdict out of the reading",
 // The books are given the verdict and not the reason: the books of the
 // fallback and of the provider are not changed by this round.
 t("the book of the darkness is given the verdict",
-  callsIt(viewModelSource, "dnsFallback.note(dark: dark"))
+  callsIt(viewModelSource, "dnsFallback.note(darksInARow: darks"))
 t("the book of the provider is given the verdict",
   callsIt(viewModelSource, "machineHasAName: !dark"))
 
 // The reason is written down, and it is said out loud.
 t("the app writes the reason down",
-  callsIt(viewModelSource, "noteHowTheMachineCameBack(cameBack)"))
+  callsIt(viewModelSource, "noteHowTheMachineCameBack(cameBack, from:"))
 t("the app says the reason out loud",
   viewModelSource.contains("the machine is in the dark: \\(cameBack.theWords)"))
 

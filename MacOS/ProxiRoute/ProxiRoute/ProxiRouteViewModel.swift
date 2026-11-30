@@ -596,6 +596,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         dnsOnHold = false
         dnsFallback.forget()
         providerBook.forget()
+        // The row of the darks starts over as well: the machine is asked
+        // again, and the answer of that question is the first of a new row.
+        theDarksOfTheMachine.forget()
         applyDNSProxy(from: "the switch")
     }
 
@@ -2867,7 +2870,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             case .checkTheProvider:
                 // The entry is there. That is not the same as the provider
                 // running, and the difference is asked about further down.
-                self.checkTheDNSProxyAnswers()
+                self.checkTheDNSProxyAnswers(entryIsOnInTheSystem: manager.isEnabled)
             case .leaveItOff:
                 // The entry is off because the hold wants it off. Nothing is
                 // written, and nothing is said about it.
@@ -2939,7 +2942,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // proxy that has answered once was left alone afterwards, and that had a
     // hole in it - the system can stop calling the provider at any time, and
     // then nothing says anything about it any more.
+    // The provider is asked every fifteen seconds, whatever the entry says.
+    //
+    // The state of the entry is the newest one that is known: the check of
+    // the entry reads it from the system every thirty seconds, and a write
+    // that lands puts it in the book as well. It is the state of the system
+    // and not the state that the app wants - see the note of the state in
+    // the function below.
     private func checkTheDNSProxyAnswers() {
+        self.checkTheDNSProxyAnswers(entryIsOnInTheSystem: self.theBookOfTheEntry.theEntryIsOnInTheSystem)
+    }
+
+    private func checkTheDNSProxyAnswers(entryIsOnInTheSystem: Bool) {
         // The question is asked again and again, and not only until the first
         // yes.
         //
@@ -2953,18 +2967,30 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the resolver of this machine, and the answer of this proxy is told
         // apart from the answer of the resolver of the network.
         //
-        // The state of the entry is read here, and not on the queue that
-        // asks: the answer of the provider says something about the provider
-        // only while the system calls it, and the state has to be the one of
-        // the moment of the question.
+        // The state of the entry is the state of the system, and not the state
+        // the app wants.
         //
-        // It is the state of the entry as the app has it: the app is the one
-        // that writes the entry, and what it has is what it last wrote. The
-        // reading of the entry in the system is at most thirty seconds old,
-        // and a state that is thirty seconds old would ask the question of
-        // the provider for thirty seconds after the entry was turned off -
-        // which is the very thing this state is here to stop.
-        let entryIsOn = self.whatTheDNSEntryHasToBe()
+        // The question is "is the system calling the provider?", and the
+        // system calls it while the entry of the dns proxy is on in the
+        // system. The state that the app wants is a different thing: the app
+        // may have decided that the entry goes off - the hold of the provider
+        // is open - and the write of that decision may not have landed yet,
+        // or the chance of the provider may have written the entry on again
+        // in the meantime.
+        //
+        // It was measured on this machine on the thirtieth of November 2026
+        // that this difference was the whole of a window of five minutes: the
+        // chance of the provider wrote the entry on again at 21:34:21, and
+        // the app still believed that the entry was off - the hold of the
+        // provider was open - so it never asked the provider whether it
+        // answered, and it never learned that the provider was answering
+        // while the machine had no name. The clients behind the gateway got
+        // an empty answer until 21:39:39, and the extension counted 2524
+        // questions and 8 answers in that time.
+        //
+        // So the state is the one of the system, and it is read at the moment
+        // of the check - the moment of the question.
+        let entryIsOn = entryIsOnInTheSystem
         DispatchQueue.global(qos: .utility).async { [weak self] in
             // The provider is asked only while the entry of the dns proxy is
             // on.
@@ -3038,9 +3064,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
-                self.noteHowTheMachineCameBack(cameBack)
+                self.noteHowTheMachineCameBack(cameBack, from: .theProviderIsNotThere)
+                let darks = self.noteWhatTheMachineSaid(dark, from: .theProviderIsNotThere)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: false,
-                                                                     machineHasAName: !dark))
+                                                                     machineHasAName: !dark,
+                                                                     darksInARow: darks))
             }
         }
     }
@@ -3072,7 +3100,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
-                self.noteHowTheMachineCameBack(cameBack)
+                self.noteHowTheMachineCameBack(cameBack, from: .theEntryIsOff)
+                self.noteWhatTheMachineSaid(dark, from: .theEntryIsOff)
                 let decision = self.providerBook.noteTheEntryIsOff(machineHasAName: !dark)
                 if decision == .turnItOff {
                     // The log of the app says what really happened: the
@@ -3109,7 +3138,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // of the machine is not the line of an event any more.
     private var howTheMachineCameBack: DNSProxyProbe.WhatCameBack?
 
-    private func noteHowTheMachineCameBack(_ cameBack: DNSProxyProbe.WhatCameBack) {
+    private func noteHowTheMachineCameBack(_ cameBack: DNSProxyProbe.WhatCameBack, from road: TheRoadThatAsked) {
         guard cameBack.isDark else {
             // The machine has a name: the reason of the last dark is
             // forgotten, so that the next dark is said out loud again.
@@ -3118,7 +3147,69 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
         guard self.howTheMachineCameBack != cameBack else { return }
         self.howTheMachineCameBack = cameBack
-        AppLog.write("the machine is in the dark: \(cameBack.theWords)", level: "WARN")
+        AppLog.write("the machine is in the dark: \(cameBack.theWords) (the road: \(road.rawValue))", level: "WARN")
+    }
+
+    // Which road asked the machine.
+    //
+    // The log says it, because a dark that one road sees and another road
+    // does not is the whole trouble the row of the darks was made for.
+    private enum TheRoadThatAsked: String {
+        // the check of the provider: the entry is on and the provider is asked
+        // whether it answers.
+        case theCheckOfTheProvider = "the check of the provider"
+        // the chance of the provider: the entry was written on again, and the
+        // machine is asked whether it can get a name now.
+        case theChanceOfTheProvider = "the chance of the provider"
+        // the provider is not there: the entry is on and the provider does not
+        // answer.
+        case theProviderIsNotThere = "the provider is not there"
+        // the entry is off: the system does not call the provider, and the
+        // machine is asked through the resolver of the network.
+        case theEntryIsOff = "the entry is off"
+        // the check of the way out: the app asks the machine now and then
+        // whether it can get an answer for a name.
+        case theWayOut = "the check of the way out"
+    }
+
+    // The row of the darks of the machine.
+    //
+    // One row, and every road that asks the machine writes in it.
+    private var theDarksOfTheMachine = DNSTheDarksOfTheMachine.Book()
+
+    // The one place where the dark of the machine is written down.
+    //
+    // Every road that asks the machine comes here: the check of the provider,
+    // the chance of the provider, and the check of the way out.
+    //
+    // It was not so before. Each road had a row of its own - the book of the
+    // fallback had one and the book of the provider had another - and a dark
+    // that one road saw the other road did not. It was measured on this
+    // machine on the thirtieth of November 2026: the provider was answering
+    // and the machine had no name from 21:34:25 to 21:35:05, and the two
+    // darks of that time were seen by two different roads, so that no book
+    // reached its two and the entry stayed on. The clients behind the gateway
+    // got an empty answer for the whole of that time: the extension counted
+    // 2524 questions and 8 answers between 21:34:25 and 21:36:39.
+    //
+    // The road that saw the dark is written down with it, so that the log
+    // says which road it was.
+    //
+    // What comes back is the number of the row: the number two means that two
+    // dark answers in a row were seen just now, and the row starts over then.
+    private func noteWhatTheMachineSaid(_ dark: Bool, from road: TheRoadThatAsked) -> Int {
+        let darks = self.theDarksOfTheMachine.note(dark: dark, now: Date())
+        // The machine that is in the dark is asked more often: the question
+        // comes every thirty seconds instead of every minute.
+        //
+        // It was not so before: the road of the provider wrote this down for
+        // itself only, so a machine that the provider road found in the dark
+        // was still asked as if nothing had happened.
+        self.lastTheMachineWasDark = dark
+        if darks >= DNSTheDarksOfTheMachine.Book.darksToCallItDark {
+            AppLog.write("two dark answers in a row: the machine has no name (the road: \(road.rawValue))", level: "WARN")
+        }
+        return darks
     }
 
     // The clock of the chance that the provider of the dns proxy is given.
@@ -3292,9 +3383,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                             AppLog.write("the system refused \(half.whatItIs) of the step \(step): the provider is there all the same", level: "WARN")
                         }
                         self.addLog("INFO", L10n.t("The provider of the DNS proxy is back. The entry is on, and the machine is asked whether it can get a name."))
-                        self.askTheMachine { dark in
+                        self.askTheMachine(from: .theChanceOfTheProvider) { dark in
+                            let darks = self.noteWhatTheMachineSaid(dark, from: .theChanceOfTheProvider)
                             self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
-                                                                                 machineHasAName: !dark))
+                                                                                 machineHasAName: !dark,
+                                                                                 darksInARow: darks))
                         }
                     } else {
                         // The provider is still not there: the entry goes off
@@ -3326,9 +3419,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.theMachineIsBeingAsked = false
-                self.noteHowTheMachineCameBack(cameBack)
+                self.noteHowTheMachineCameBack(cameBack, from: .theCheckOfTheProvider)
+                let darks = self.noteWhatTheMachineSaid(dark, from: .theCheckOfTheProvider)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
-                                                                     machineHasAName: !dark))
+                                                                     machineHasAName: !dark,
+                                                                     darksInARow: darks))
             }
         }
     }
@@ -3481,6 +3576,24 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // again instead: the entry is written again and the machine is
             // asked whether it can get an answer now.
             guard dnsFallback.mayTry(now: now) else { return }
+            // The try is not made while the hold of the provider is open.
+            //
+            // The try writes the entry of the dns proxy on and asks the
+            // machine whether it can get a name. But the hold of the provider
+            // says that the entry is off, and the write of the try is not the
+            // one that wins: the entry stays off, and the questions of the try
+            // go to the resolver of the network and not to the road of the
+            // provider. The try would then measure the network and not the
+            // way out of this app.
+            //
+            // It was measured on this machine on the thirtieth of November
+            // 2026: the try of 22:54:47 asked six questions in ninety seconds
+            // and the entry was off the whole time - a minute and a half of
+            // the machine asking a road that was not there.
+            //
+            // The way out of the hold of the provider is the chance of the
+            // provider, and the chance comes on its own time.
+            guard !providerBook.isHolding() else { return }
             // A try that is on its way is left alone. The try asks the road
             // for a minute and a half now, and the check of the machine comes
             // every fifteen seconds: without this the entry of the dns proxy
@@ -3508,10 +3621,20 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func askTheMachineNow() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isDNSEnabled else { return }
+            // The clock of the question only moves when the question is
+            // asked.
+            //
+            // It did not before: the clock moved before the question, and a
+            // question that was not asked - another road was asking the
+            // machine at that moment - held the next one back for a whole
+            // interval. The machine that is in the dark was then asked every
+            // minute instead of every thirty seconds, and the window that
+            // this round is about was longer than it had to be.
+            guard !self.theMachineIsBeingAsked else { return }
             self.lastTheMachineWasAskedAt = Date()
-            self.askTheMachine { dark in
-                self.lastTheMachineWasDark = dark
-                let decision = self.dnsFallback.note(dark: dark, now: Date())
+            self.askTheMachine(from: .theWayOut) { dark in
+                let darks = self.noteWhatTheMachineSaid(dark, from: .theWayOut)
+                let decision = self.dnsFallback.note(darksInARow: darks, now: Date())
                 self.applyTheDecision(decision)
             }
         }
@@ -3526,7 +3649,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // Only one question is on its way at a time: the answer of a question that
     // is not there yet is not needed, and two of them at once would say
     // nothing about the road that one of them is about.
-    private func askTheMachine(_ done: @escaping (Bool) -> Void) {
+    private func askTheMachine(from road: TheRoadThatAsked, _ done: @escaping (Bool) -> Void) {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -3534,7 +3657,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             let dark = cameBack.isDark
             DispatchQueue.main.async {
                 self?.theMachineIsBeingAsked = false
-                self?.noteHowTheMachineCameBack(cameBack)
+                self?.noteHowTheMachineCameBack(cameBack, from: road)
                 done(dark)
             }
         }
@@ -3603,6 +3726,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // 22nd of November 2026 was.
     private func holdTheDNSProxy() {
         dnsOnHold = true
+        // The row of the darks is over: the hold opens on two dark answers in
+        // a row, and the row starts over then.
+        theDarksOfTheMachine.forget()
         // what the extension said about its road is of no use any more: the
         // provider is stopped while the hold is on, and the road of a provider
         // that is not running is not there.
@@ -3615,6 +3741,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The dns proxy is on again: the machine gets an answer for a name again.
     private func releaseTheDNSProxy() {
         dnsOnHold = false
+        // The machine sees the light again: the row of the darks is over, and
+        // the next dark answer is the first of a new row.
+        theDarksOfTheMachine.forget()
         addLog("INFO", L10n.t("The DNS proxy is on again: this machine gets an answer for a name again."))
         AppLog.write("the dns proxy is on again", level: "INFO")
     }
@@ -3665,6 +3794,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     AppLog.write("the dns proxy is answering the machine: the entry is left on")
                 case .hold:
                     AppLog.write("the DNS proxy was written and its provider did not come back: the entry is turned off", level: "ERROR")
+                    // The row of the darks is over: the machine had no name
+                    // right after the write, and the row starts over.
+                    self.theDarksOfTheMachine.forget()
                     let book = self.dnsFallback.noteTheWriteLeftTheMachineInTheDark(now: Date())
                     self.applyTheDecision(book)
                 }

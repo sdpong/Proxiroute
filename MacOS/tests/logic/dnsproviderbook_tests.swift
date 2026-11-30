@@ -42,9 +42,9 @@ print("dns provider book tests:")
 
 var book = DNSProviderBook.Book()
 
-check(book.note(providerAnswers: true, machineHasAName: true) == .none,
+check(book.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .none,
       "a provider that answers and a machine with a name: nothing is to be done")
-check(book.note(providerAnswers: true, machineHasAName: false) == .none,
+check(book.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "a provider that answers and a machine without a name: nothing is to be done")
 check(!book.isHolding(), "the entry is not held")
 check(book.silences == 0, "no silence was counted")
@@ -53,20 +53,20 @@ check(book.silences == 0, "no silence was counted")
 
 // The queue of the provider was measured to stand for ninety two seconds: a
 // provider that is busy answers late, and a silence on its own is not enough.
-check(book.note(providerAnswers: false, machineHasAName: true) == .none,
+check(book.note(providerAnswers: false, machineHasAName: true, darksInARow: 0) == .none,
       "a provider that does not answer and a machine with a name: nothing is to be done")
 check(!book.isHolding(), "the entry is not held by one silence")
 check(book.silences == 1, "the silence was counted")
 
 // ---------------------------------------------------------------- the provider that is gone
 
-check(book.note(providerAnswers: false, machineHasAName: false) == .turnItOff,
+check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .turnItOff,
       "a provider that does not answer and a machine without a name: the entry goes off")
 check(book.isHolding(), "the entry is held")
 check(book.silences == 0, "the silences are counted again after the entry went off")
 
 // the entry that is off stays off: a second silence does not turn it off again
-check(book.note(providerAnswers: false, machineHasAName: false) == .none,
+check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .none,
       "the entry that is off is not turned off again")
 check(book.isHolding(), "the entry is still held")
 
@@ -74,18 +74,18 @@ check(book.isHolding(), "the entry is still held")
 
 // the provider is there but cannot answer a real name yet: the entry stays
 // off, because a machine that is in the dark is what is being prevented
-check(book.note(providerAnswers: true, machineHasAName: false) == .none,
+check(book.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "a provider that answers while the machine is in the dark does not open the entry")
 check(book.isHolding(), "the entry is still held")
 
 // the provider is there and the machine has a name: the entry goes on
-check(book.note(providerAnswers: true, machineHasAName: true) == .turnItOn,
+check(book.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .turnItOn,
       "a provider that answers and a machine with a name again: the entry goes on")
 check(!book.isHolding(), "the entry is not held any more")
 check(book.silences == 0, "the silences are forgotten")
 
 // the entry is on and everything is well: nothing is to be done
-check(book.note(providerAnswers: true, machineHasAName: true) == .none,
+check(book.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .none,
       "everything is well: nothing is to be done")
 
 // ---------------------------------------------------------------- the provider that answers and the machine is in the dark
@@ -101,55 +101,51 @@ check(book.note(providerAnswers: true, machineHasAName: true) == .none,
 // the machine had no name, and the extension counted 2524 questions and 8
 // answers in that time.
 var third = DNSProviderBook.Book()
-check(third.note(providerAnswers: true, machineHasAName: false) == .none,
+check(third.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "a provider that answers and a machine without a name: nothing is to be done on the first dark answer")
-check(third.darksWhileTheProviderAnswers == 1,
-      "the dark answer is counted")
 check(!third.isHolding(),
       "one dark answer does not hold the entry off")
-check(third.note(providerAnswers: true, machineHasAName: false) == .turnItOffWhileTheProviderAnswers,
+check(third.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
+      "one dark answer is one dark answer, whichever road saw it")
+check(third.note(providerAnswers: true, machineHasAName: false, darksInARow: 2) == .turnItOffWhileTheProviderAnswers,
       "two dark answers in a row while the provider answers: the entry goes off")
 check(third.isHolding(),
       "the entry is held off")
-check(third.darksWhileTheProviderAnswers == 0,
-      "the darks are counted again after the entry went off")
 
 // the way back: the provider answers and the machine has a name
-check(third.note(providerAnswers: true, machineHasAName: true) == .turnItOn,
+check(third.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .turnItOn,
       "a provider that answers and a machine with a name: the entry goes on")
 check(!third.isHolding(),
       "the entry is not held off any more")
 
 // a dark answer and then a machine with a name: the row of the darks ends
 var fourth = DNSProviderBook.Book()
-_ = fourth.note(providerAnswers: true, machineHasAName: false)
-check(fourth.note(providerAnswers: true, machineHasAName: true) == .none,
+_ = fourth.note(providerAnswers: true, machineHasAName: false, darksInARow: 1)
+check(fourth.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .none,
       "the machine has a name: nothing is to be done")
-check(fourth.darksWhileTheProviderAnswers == 0,
-      "the row of the darks ends when the machine has a name")
-check(fourth.note(providerAnswers: true, machineHasAName: false) == .none,
+check(fourth.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "the darks start over: one dark answer is not enough")
-check(fourth.darksWhileTheProviderAnswers == 1,
-      "the dark answer is counted again")
+check(fourth.note(providerAnswers: true, machineHasAName: false, darksInARow: 2) == .turnItOffWhileTheProviderAnswers,
+      "two dark answers in a row while the provider answers: the entry goes off again")
 
 // the choice of the person forgets the darks as well
 var fifth = DNSProviderBook.Book()
-_ = fifth.note(providerAnswers: true, machineHasAName: false)
+_ = fifth.note(providerAnswers: true, machineHasAName: false, darksInARow: 1)
 fifth.forget()
-check(fifth.darksWhileTheProviderAnswers == 0,
-      "the choice of the person forgets the darks")
+check(!fifth.isHolding(),
+      "the choice of the person forgets the hold")
 
 // ---------------------------------------------------------------- the choice of the person
 
 // the person turns the dns off and on: everything is forgotten, and the entry
 // is not held behind their back
 var second = DNSProviderBook.Book()
-_ = second.note(providerAnswers: false, machineHasAName: false)
+_ = second.note(providerAnswers: false, machineHasAName: false, darksInARow: 0)
 check(second.isHolding(), "the entry is held")
 second.forget()
 check(!second.isHolding(), "the choice of the person forgets the hold")
 check(second.silences == 0, "the choice of the person forgets the silences")
-check(second.note(providerAnswers: false, machineHasAName: true) == .none,
+check(second.note(providerAnswers: false, machineHasAName: true, darksInARow: 0) == .none,
       "after the forget, one silence is not enough")
 
 // ---------------------------------------------------------------- the decision is a value

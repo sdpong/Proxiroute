@@ -126,6 +126,28 @@ final class DNSEntryBook {
                                         theNumberOfTheWrites: _theNumberOfTheWrites)
     }
 
+    /// Is the entry of the dns proxy on in the system, as it was last known?
+    ///
+    /// It is the newest state that is known: a read of the entry puts it in
+    /// the book, and so does a write that lands. It can be up to thirty
+    /// seconds old - the check of the entry comes every thirty seconds - and
+    /// a state that is old is still better than the state that the app wants.
+    ///
+    /// The state that the app wants is a different thing, and it is not the
+    /// one to ask the provider about: the app may have decided that the entry
+    /// goes off - the hold of the provider is open - while the system has the
+    /// entry on, and it is the system that calls the provider. It was
+    /// measured on this machine on the thirtieth of November 2026 that the
+    /// difference was the whole of a window of five minutes: the chance of
+    /// the provider wrote the entry on again at 21:34:21, and the app
+    /// believed that the entry was off, so it never asked the provider
+    /// whether it answered.
+    var theEntryIsOnInTheSystem: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _theNewestState?.isOn ?? false
+    }
+
     /// Is this state old?
     ///
     /// It is old when a write of the entry has landed since it was taken: the

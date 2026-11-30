@@ -55,6 +55,10 @@ SWIFT_SOURCES=(
     "$HELPER_DIR/GatewaySocket.swift"
     "$HELPER_DIR/../ProxiRoute/GatewayProtocol.swift"
     "$HELPER_DIR/../ProxiRoute/ToolRunner.swift"
+    # The time that a socket waits is one rule for the app, for the extension
+    # and for the helper: the helper gives its questions a deadline, and the
+    # deadline goes through the same place as every other one.
+    "$HELPER_DIR/../shared/SocketTimeout.swift"
 )
 
 for source in "${SWIFT_SOURCES[@]}"; do

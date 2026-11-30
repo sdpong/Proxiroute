@@ -56,23 +56,23 @@ print("probe off tests:")
 // machine, and what it says about itself is information about it.
 var book = DNSProviderBook.Book()
 
-check(book.note(providerAnswers: true, machineHasAName: true) == .none,
+check(book.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .none,
       "the entry is on and the provider answers and the machine has a name: nothing is to be done")
 check(!book.isHolding(), "the entry is not held")
 check(book.silences == 0, "no silence was counted")
 
-check(book.note(providerAnswers: true, machineHasAName: false) == .none,
+check(book.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "the entry is on and the provider answers while the machine is in the dark: nothing is to be done")
 check(!book.isHolding(), "the entry is not held")
 
 // A provider that is busy answers late: a silence on its own is not enough.
-check(book.note(providerAnswers: false, machineHasAName: true) == .none,
+check(book.note(providerAnswers: false, machineHasAName: true, darksInARow: 0) == .none,
       "the entry is on and the provider does not answer and the machine has a name: nothing is to be done")
 check(!book.isHolding(), "the entry is not held by one silence")
 check(book.silences == 1, "the silence of the provider was counted")
 
 // The provider is gone and the machine is in the dark: the entry goes off.
-check(book.note(providerAnswers: false, machineHasAName: false) == .turnItOff,
+check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .turnItOff,
       "the entry is on and the provider does not answer and the machine has no name: the entry goes off")
 check(book.isHolding(), "the entry is held")
 
@@ -97,7 +97,7 @@ check(off.isHolding(),
 // The silence of the provider is not a silence while the entry is off: it is
 // what the provider does by definition, and it is not counted.
 var counted = DNSProviderBook.Book()
-_ = counted.note(providerAnswers: false, machineHasAName: true)
+_ = counted.note(providerAnswers: false, machineHasAName: true, darksInARow: 0)
 check(counted.silences == 1, "the silence of the provider was counted while the entry was on")
 _ = counted.noteTheEntryIsOff(machineHasAName: true)
 check(counted.silences == 1,
@@ -119,10 +119,10 @@ var wayBack = DNSProviderBook.Book()
 check(wayBack.noteTheEntryIsOff(machineHasAName: false) == .turnItOff,
       "the entry is off and the machine has no name: the entry is turned off")
 check(wayBack.isHolding(), "the entry is off and the machine has no name: the hold is opened")
-check(wayBack.note(providerAnswers: true, machineHasAName: false) == .none,
+check(wayBack.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "the provider answers while the machine is still in the dark: the entry is not turned on")
 check(wayBack.isHolding(), "the provider answers while the machine is still in the dark: the hold is still there")
-check(wayBack.note(providerAnswers: true, machineHasAName: true) == .turnItOn,
+check(wayBack.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .turnItOn,
       "the provider answers and the machine has a name again: the entry is turned on")
 check(!wayBack.isHolding(), "the hold is let go")
 
@@ -145,7 +145,7 @@ check(chosen.isHolding(), "the entry is held")
 chosen.forget()
 check(!chosen.isHolding(), "the choice of the person forgets the hold")
 check(chosen.silences == 0, "the choice of the person forgets the silences")
-check(chosen.note(providerAnswers: false, machineHasAName: true) == .none,
+check(chosen.note(providerAnswers: false, machineHasAName: true, darksInARow: 0) == .none,
       "after the forget, one silence is not enough")
 
 // ---------------------------------------------------------------- the probe
@@ -199,7 +199,7 @@ check(!viewModel.isEmpty, "the source of the app is there to be looked at")
 
 if !bookSource.isEmpty && !probeSource.isEmpty && !viewModel.isEmpty {
     // The book has two doors now, and the new one is for the entry being off.
-    check(bookSource.contains("mutating func note(providerAnswers: Bool, machineHasAName: Bool) -> Decision"),
+    check(bookSource.contains("mutating func note(providerAnswers: Bool, machineHasAName: Bool, darksInARow: Int) -> Decision"),
           "the book still has the door of the entry being on")
     check(bookSource.contains("mutating func noteTheEntryIsOff(machineHasAName: Bool) -> Decision"),
           "the book has a door of its own for the entry being off")

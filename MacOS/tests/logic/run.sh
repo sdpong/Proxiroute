@@ -232,8 +232,9 @@ run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProb
 # side of the world is dark: the extension asks a resolver that the policy
 # names, in plain text, and answers the program with what it says.
 run_test dnsnetworkfallback_tests.swift "$EXT/DNSNetworkFallback.swift"
-run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
+run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsproviderbook_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
+run_test dnsthedarksofthemachine_tests.swift "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProviderBook.swift" "$APP/DNSFallbackBook.swift"
 # The way out of the hold of the provider book: the entry is written on again
 # from time to time, and the system is asked whether the provider answers.
 # The log of the app is in the list of the sources: the revival says in it
@@ -267,7 +268,7 @@ run_test dnslatesay_tests.swift "$APP/DNSAnswer.swift"
 # system does not call the provider then, so the question is not asked and
 # its silence is not a silence. The machine is asked all the same, and the
 # hold of the book still opens when the machine has no name.
-run_test probeoff_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProviderBook.swift" "$APP/DNSProxyProbe.swift"
+run_test probeoff_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProviderBook.swift" "$APP/DNSProxyProbe.swift"
 # The state of the entry of the dns proxy, and the number of the writes that
 # landed: the half that comes late has to know whether the state it has is
 # the newest one.
@@ -314,7 +315,7 @@ run_test writetiming_tests.swift "$APP/AppLog.swift"
 run_test refusalwitness_tests.swift "$APP/AppLog.swift"
 # The reading of the answer of the machine, and the reason in it: the dark has
 # more than one cause, and the app said the same words for all of them.
-run_test darknesswitness_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$APP/AppLog.swift"
+run_test darknesswitness_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProxyProbe.swift" "$APP/AppLog.swift"
 run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
 run_test socks5dns_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
 run_test udp_routes_tests.swift "$EXT/UDPRouteTable.swift"

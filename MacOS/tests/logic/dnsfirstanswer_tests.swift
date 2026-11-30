@@ -166,19 +166,20 @@ t("the way out is not tried again at once",
 // The count of the dark answers starts at zero again: the question that was
 // asked was one question, and the next one is the first one again.
 var book2 = DNSFallbackBook.Book()
-_ = book2.note(dark: true, now: start)
+_ = book2.note(darksInARow: 1, now: start)
 _ = book2.noteTheWriteLeftTheMachineInTheDark(now: start)
-t("the count of the dark answers is back to zero", book2.darks == 0)
+t("the count of the dark answers is back to zero",
+  book2.holding && !book2.mayTry(now: start.addingTimeInterval(59)))
 t("the hold is still on", book2.holding)
 t("a dark answer while it holds changes nothing",
-  book2.note(dark: true, now: start) == .none)
+  book2.note(darksInARow: 2, now: start) == .none)
 
 // The hold of the book is the same hold: the machine is asked through the
 // resolver of the network while it is on.
 var book3 = DNSFallbackBook.Book()
 _ = book3.noteTheWriteLeftTheMachineInTheDark(now: start)
 t("a note from the machine is of no use while it holds",
-  book3.note(dark: false, now: start) == .none)
+  book3.note(darksInARow: 0, now: start) == .none)
 
 // MARK: - the wait for the provider
 

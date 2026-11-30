@@ -37,27 +37,27 @@ let start = Date(timeIntervalSince1970: 1_700_000_000)
 // answered again. A machine that is in the dark for one question is not a
 // machine that is in the dark.
 var book = DNSFallbackBook.Book()
-t("one dark answer holds nothing", book.note(dark: true, now: start) == .none)
+t("one dark answer holds nothing", book.note(darksInARow: 1, now: start) == .none)
 t("the book does not hold after one dark answer", !book.holding)
 t("two dark answers in a row hold the dns proxy",
-  book.note(dark: true, now: start.addingTimeInterval(30)) == .hold)
+  book.note(darksInARow: 2, now: start.addingTimeInterval(30)) == .hold)
 t("the book holds now", book.holding)
 
 // A light answer in between puts the count back to zero.
 var book2 = DNSFallbackBook.Book()
-t("a dark answer followed by a light one holds nothing", book2.note(dark: true, now: start) == .none)
-t("the light answer says nothing", book2.note(dark: false, now: start) == .none)
-t("so the next dark answer is the first one again", book2.note(dark: true, now: start) == .none)
-t("and the one after that holds", book2.note(dark: true, now: start) == .hold)
+t("a dark answer followed by a light one holds nothing", book2.note(darksInARow: 1, now: start) == .none)
+t("the light answer says nothing", book2.note(darksInARow: 0, now: start) == .none)
+t("so the next dark answer is the first one again", book2.note(darksInARow: 1, now: start) == .none)
+t("and the one after that holds", book2.note(darksInARow: 2, now: start) == .hold)
 
 // While the dns proxy is held off the machine is asked through the resolver of
 // the network, and that answer says nothing about the way out of this app.
 var held = DNSFallbackBook.Book()
-_ = held.note(dark: true, now: start)
-_ = held.note(dark: true, now: start)
+_ = held.note(darksInARow: 1, now: start)
+_ = held.note(darksInARow: 2, now: start)
 t("the hold is on", held.holding)
 t("a note from the machine is of no use while it holds",
-  held.note(dark: false, now: start) == .none)
+  held.note(darksInARow: 0, now: start) == .none)
 t("the hold is still on", held.holding)
 
 // The first try waits a minute: the road may open again in a moment.
@@ -90,8 +90,8 @@ t("the book does not hold any more", !held.holding)
 
 // One dark answer is not enough: the machine is let go.
 var oneDark = DNSFallbackBook.Book()
-_ = oneDark.note(dark: true, now: start)
-_ = oneDark.note(dark: true, now: start)
+_ = oneDark.note(darksInARow: 1, now: start)
+_ = oneDark.note(darksInARow: 2, now: start)
 t("the hold is on before the try", oneDark.holding)
 t("one dark answer lets the machine go",
   oneDark.noteTrial(darkAnswers: 1, now: start.addingTimeInterval(61)) == .release)
@@ -99,8 +99,8 @@ t("and the book does not hold any more", !oneDark.holding)
 
 // The wait starts again from the beginning after a try that worked.
 var again = DNSFallbackBook.Book()
-_ = again.note(dark: true, now: start)
-_ = again.note(dark: true, now: start)
+_ = again.note(darksInARow: 1, now: start)
+_ = again.note(darksInARow: 2, now: start)
 _ = again.noteTrial(darkAnswers: 2, now: start)
 _ = again.noteTrial(darkAnswers: 0, now: start)
 t("the machine is let go", !again.holding)
@@ -108,13 +108,13 @@ t("and the wait starts again", !again.mayTry(now: start.addingTimeInterval(2000 
 
 // The choice of the person is the choice of the person.
 var forgotten = DNSFallbackBook.Book()
-_ = forgotten.note(dark: true, now: start)
-_ = forgotten.note(dark: true, now: start)
+_ = forgotten.note(darksInARow: 1, now: start)
+_ = forgotten.note(darksInARow: 2, now: start)
 t("the book holds before it is forgotten", forgotten.holding)
 forgotten.forget()
 t("the book does not hold after it is forgotten", !forgotten.holding)
 t("and it holds nothing behind the back of the person",
-  forgotten.note(dark: true, now: start) == .none)
+  forgotten.note(darksInARow: 0, now: start) == .none)
 
 // MARK: - the reading of an answer
 
@@ -398,7 +398,7 @@ t("the app does not ask the machine in the old way",
 // And it does something with the answer: the book says when the dns proxy is
 // turned off and when it is turned on again.
 t("the app gives the answer to the book of the darkness",
-  callsIt(viewModelSource, "dnsFallback.note(dark: dark"))
+  callsIt(viewModelSource, "dnsFallback.note(darksInARow: darks"))
 t("the app holds the dns proxy off when the book says so",
   callsIt(viewModelSource, "case .hold:"))
 t("the app lets the dns proxy go when the book says so",
@@ -574,9 +574,9 @@ t("an entry that is there and off is left alone while the hold is on",
 // restarted, and nothing needs the switch of the person.
 var doorBook = DNSFallbackBook.Book()
 t("the door starts open", !doorBook.holding)
-t("one dark answer does not close the door", doorBook.note(dark: true, now: start) == .none)
+t("one dark answer does not close the door", doorBook.note(darksInARow: 1, now: start) == .none)
 t("two dark answers close the door",
-  doorBook.note(dark: true, now: start.addingTimeInterval(30)) == .hold)
+  doorBook.note(darksInARow: 2, now: start.addingTimeInterval(30)) == .hold)
 t("the door is closed now", doorBook.holding)
 t("the entry that is gone while the door is closed is written again and stays off",
   DNSFallbackBook.decide(entryIsThere: false, entryIsOn: false, hold: doorBook.holding) == .writeItOff)
@@ -591,8 +591,8 @@ t("the entry is written again and turned on after the road came back",
 //
 // The door is judged by the same rule as the try: two dark answers in a row.
 var doorAfterOneDark = DNSFallbackBook.Book()
-_ = doorAfterOneDark.note(dark: true, now: start)
-_ = doorAfterOneDark.note(dark: true, now: start)
+_ = doorAfterOneDark.note(darksInARow: 1, now: start)
+_ = doorAfterOneDark.note(darksInARow: 2, now: start)
 t("the door is closed before the try", doorAfterOneDark.holding)
 t("one dark answer in the try does not close it again",
   doorAfterOneDark.noteTrial(darkAnswers: 1, now: start.addingTimeInterval(90)) == .release)
