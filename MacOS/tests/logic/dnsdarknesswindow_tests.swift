@@ -206,6 +206,20 @@ check(provider.contains("askInPlainText(query: query, clientID: clientID, target
 check(provider.contains("DirectUDPSession(host: target.host, port: target.port"),
       "the question to the resolvers of this machine goes out in plain text: it is a direct udp question")
 
+// The answer of the machine that is already in the cache is given out
+// without asking the machine again: the name is not sent a second time.
+//
+// That is the other way in which the name can be out in plain text without
+// a question being sent right now: the question went out when the answer was
+// first made, and this time the answer is given out of the cache.
+if let cacheAt = provider.range(of: "DNSNetworkFallback.Cache.shared.answer(for: key, fingerprint: mark)"),
+   let askAt = provider.range(of: "ask(0)") {
+    check(cacheAt.lowerBound < askAt.lowerBound,
+          "the cache of the machine is looked at before the machine is asked: the name is not sent a second time")
+} else {
+    check(false, "the cache of the machine is looked at before the machine is asked: the name is not sent a second time")
+}
+
 // The answer of the machine is not put into the cache of the provider: the
 // cache of the provider is the cache of the roads of the other side of the
 // world, and an answer that came from this machine does not belong in it.

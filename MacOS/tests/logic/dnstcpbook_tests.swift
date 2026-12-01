@@ -256,48 +256,6 @@ check(tcpSource.contains("failuresInARow.removeValue(forKey: pair)"),
 check(!tcpSource.contains("failuresInARow[pair] = 0"),
       "the row of the failures in a row is not written with a zero: a zero is still a row")
 
-// ---------------------------------------------------------------- one failure is counted once
-
-// The note that leaves a server alone was moved into the wait of the road
-// over tcp, and that wait can go round many times: every twenty milliseconds
-// it asks whether the answer is there.  So the same failure could be counted
-// again and again, and each count would push the wait of that server further
-// out.
-//
-// It is not counted again: a server that is already left alone is not left
-// alone for longer, and the count of the failures in a row is only moved when
-// the server is not left alone at that moment.  The shape of the code is
-// checked here so that the property does not disappear with a refactoring.
-check(remote.contains("if let until = pausedUntil[endpoint], until > now { return }"),
-      "a server that is already left alone is not left alone for longer: one failure is counted once")
-
-// ---------------------------------------------------------------- the memory is emptied with the book
-
-DNSTCPBook.shared.reset()
-DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: false,
-                        reason: "the connection could not be opened", ms: 0,
-                        theServerIsNotThere: true)
-check(DNSTCPBook.shared.isLeftAlone(pair: "relay -> 9.9.9.9:53"),
-      "the pair is left alone")
-DNSTCPBook.shared.reset()
-check(!DNSTCPBook.shared.isLeftAlone(pair: "relay -> 9.9.9.9:53"),
-      "the memory is emptied with the book")
-
-// ---------------------------------------------------------------- the memory is of the pair
-
-// The road over tcp asks four resolvers of the same server. They are four
-// pairs, and one pair that failed does not say anything about the other three.
-DNSTCPBook.shared.reset()
-DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: false,
-                        reason: "the connection could not be opened", ms: 0,
-                        theServerIsNotThere: true)
-check(DNSTCPBook.shared.isLeftAlone(pair: "relay -> 9.9.9.9:53"),
-      "the pair that failed is left alone")
-for other in ["relay -> 223.5.5.5:53", "relay -> 8.8.8.8:53", "relay -> 1.1.1.1:53"] {
-    check(!DNSTCPBook.shared.isLeftAlone(pair: other),
-          "the other pair of the same server is asked: \(other)")
-}
-
 // ---------------------------------------------------------------- the shape of the code
 
 // The memory has to be read where the question goes out, and not only
@@ -366,6 +324,74 @@ if let waitLoop = waitLoop, let pauseInLoop = pauseInLoop, let earlyInLoop = ear
           "the server that is not there is left alone before the wait of the road over tcp returns")
 } else {
     check(false, "the server that is not there is left alone before the wait of the road over tcp returns")
+}
+
+// ---------------------------------------------------------------- one failure is counted once
+
+// The note that leaves a server alone was moved into the wait of the road
+// over tcp, and that wait can go round many times: every twenty milliseconds
+// it asks whether the answer is there.  So the same failure could be counted
+// again and again, and each count would push the wait of that server further
+// out.
+//
+// It is not counted again: a server that is already left alone is not left
+// alone for longer, and the count of the failures in a row is only moved when
+// the server is not left alone at that moment.  The shape of the code is
+// checked here so that the property does not disappear with a refactoring.
+check(remote.contains("if let until = pausedUntil[endpoint], until > now { return }"),
+      "a server that is already left alone is not left alone for longer: one failure is counted once")
+
+// The early return is only the thing that stops the count if the window of
+// the server is longer than the wait of the road over tcp.  If the window
+// ended while the road was still waiting, the next turn of that wait would
+// count the same failure again.
+//
+// The two numbers are read out of the source and compared here: a check that
+// only looks for the line of the early return says that it is there, and not
+// that it is the thing that stops the count.
+func seconds(after marker: String, in text: String) -> Double? {
+    guard let at = text.range(of: marker) else { return nil }
+    let tail = text[at.upperBound...]
+    let digits = tail.prefix { $0.isNumber || $0 == "." }
+    return digits.isEmpty ? nil : Double(String(digits))
+}
+let pauseForBlock109 = remote.components(separatedBy: "private static func pauseFor").last ?? ""
+let firstWait109 = seconds(after: "case 1: return ", in: pauseForBlock109)
+let openWait109 = seconds(after: "static let openWait: TimeInterval = ", in: remote)
+let answerWait109 = seconds(after: "static let answerWait: TimeInterval = ", in: remote)
+check(firstWait109 != nil && openWait109 != nil && answerWait109 != nil,
+      "the wait of a server that is left alone and the wait of the road over tcp can be read out of the source")
+if let first = firstWait109, let open = openWait109, let answer = answerWait109 {
+    let budget = open + answer + 0.5
+    check(first > budget,
+          "the window of a server that is left alone (\(first) seconds) is longer than the wait of the road over tcp (\(budget) seconds): one failure cannot be counted twice")
+}
+
+// ---------------------------------------------------------------- the memory is emptied with the book
+
+DNSTCPBook.shared.reset()
+DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: false,
+                        reason: "the connection could not be opened", ms: 0,
+                        theServerIsNotThere: true)
+check(DNSTCPBook.shared.isLeftAlone(pair: "relay -> 9.9.9.9:53"),
+      "the pair is left alone")
+DNSTCPBook.shared.reset()
+check(!DNSTCPBook.shared.isLeftAlone(pair: "relay -> 9.9.9.9:53"),
+      "the memory is emptied with the book")
+
+// ---------------------------------------------------------------- the memory is of the pair
+
+// The road over tcp asks four resolvers of the same server. They are four
+// pairs, and one pair that failed does not say anything about the other three.
+DNSTCPBook.shared.reset()
+DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: false,
+                        reason: "the connection could not be opened", ms: 0,
+                        theServerIsNotThere: true)
+check(DNSTCPBook.shared.isLeftAlone(pair: "relay -> 9.9.9.9:53"),
+      "the pair that failed is left alone")
+for other in ["relay -> 223.5.5.5:53", "relay -> 8.8.8.8:53", "relay -> 1.1.1.1:53"] {
+    check(!DNSTCPBook.shared.isLeftAlone(pair: other),
+          "the other pair of the same server is asked: \(other)")
 }
 
 print("the road over tcp remembers its failures: ok")
