@@ -69,11 +69,25 @@ check(!book.isHolding(), "the entry is not held")
 check(book.note(providerAnswers: false, machineHasAName: true, darksInARow: 0) == .none,
       "the entry is on and the provider does not answer and the machine has a name: nothing is to be done")
 check(!book.isHolding(), "the entry is not held by one silence")
-check(book.silences == 1, "the silence of the provider was counted")
+// The silence of a provider that is busy is not counted in the row of the
+// silences.
+//
+// It was counted before the round 109, and it was counted wrong: the provider
+// was busy a moment before the machine went into the dark, so the row was
+// already at one when the dark began, and the first silence of the dark was
+// the second one - and the entry went off on it. The row of the silences is
+// a row of the silences of a machine that was in the dark.
+check(book.silences == 0,
+      "the silence of a provider that is busy is not counted in the row of the silences")
 
 // The provider is gone and the machine is in the dark: the entry goes off.
+//
+// Two silences in a row are a provider that is gone, and not one.
+check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .none,
+      "the entry is on and the provider does not answer and the machine has no name: one silence is not enough")
+check(book.silences == 1, "the silence of the machine in the dark was counted")
 check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .turnItOff,
-      "the entry is on and the provider does not answer and the machine has no name: the entry goes off")
+      "two silences in a row turn the entry off")
 check(book.isHolding(), "the entry is held")
 
 // ---------------------------------------------------------------- the entry is off
@@ -98,9 +112,10 @@ check(off.isHolding(),
 // what the provider does by definition, and it is not counted.
 var counted = DNSProviderBook.Book()
 _ = counted.note(providerAnswers: false, machineHasAName: true, darksInARow: 0)
-check(counted.silences == 1, "the silence of the provider was counted while the entry was on")
+check(counted.silences == 0,
+      "the silence of a provider that is busy is not counted in the row of the silences")
 _ = counted.noteTheEntryIsOff(machineHasAName: true)
-check(counted.silences == 1,
+check(counted.silences == 0,
       "the entry is off: the silence of the provider is not counted, and the row of the silences is not touched")
 check(!counted.isHolding(), "the entry is off and the machine has a name: the hold is not opened")
 

@@ -239,6 +239,17 @@ run_test dnsthedarksofthemachine_tests.swift "$APP/DNSTheDarksOfTheMachine.swift
 # can be written while the question is on its way, and an answer about the
 # entry as it was before that write must not decide what the entry is now.
 run_test dnsstaleness_tests.swift "$APP/DNSTheAnswerOfTheMachine.swift" "$APP/DNSEntryState.swift"
+# The road over tcp has to remember that a pair failed: the road over udp has
+# had that since the beginning and the road over tcp did not, so the same dead
+# proxy was asked over tcp seven hundred and twelve times in sixty one
+# milliseconds.
+run_test dnstcpbook_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
+# The verdict of the book of the provider: the two branches of it have to ask
+# for the same number, and the head of the book says two.
+run_test dnsproviderverdict_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
+# The road of the other side of the world is dark: the names of the machine
+# must not go out in plain text, and the shape of that way out is in the code.
+run_test dnsdarknesswindow_tests.swift "$EXT/DNSNetworkFallback.swift"
 # The way out of the hold of the provider book: the entry is written on again
 # from time to time, and the system is asked whether the provider answers.
 # The log of the app is in the list of the sources: the revival says in it

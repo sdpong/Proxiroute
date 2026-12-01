@@ -917,10 +917,24 @@ enum RemoteDNS {
                     box.setFirst(answer, from: server, road: .tcp)
                 }
             }
-            // the answer is waited for, but the wait ends as soon as there is one:
+            // The answer is waited for, but the wait ends as soon as there is one:
             // the udp road may have answered in the meantime, and that answer is
             // as good as this one
             while group.wait(timeout: .now() + 0.02) == .timedOut {
+                // The server is not there: it is left alone for a while, and
+                // the question goes to the next server.
+                //
+                // It is said before the two ways out of this loop, and not
+                // after it. The two ways out return from the whole function,
+                // and the note of the server that is not there was after them
+                // - so a server that was not there was not left alone when the
+                // answer came in the meantime or when the deadline was
+                // reached. The next name asked it again and waited for it
+                // again.
+                //
+                // It was found by reading the sources on the fifth of December
+                // 2026.
+                if outcome.isGone { RemoteDNS.pause(server) }
                 if box.value != nil { return }
                 if Date() >= deadline { return }
             }

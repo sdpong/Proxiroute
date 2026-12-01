@@ -56,36 +56,61 @@ check(book.silences == 0, "no silence was counted")
 check(book.note(providerAnswers: false, machineHasAName: true, darksInARow: 0) == .none,
       "a provider that does not answer and a machine with a name: nothing is to be done")
 check(!book.isHolding(), "the entry is not held by one silence")
-check(book.silences == 1, "the silence was counted")
+// The silence of a provider that is busy is not counted in the row of the
+// silences: the row is a row of the silences of a machine that was in the
+// dark. It was counted before the round 109, and it was counted wrong - the
+// provider was busy a moment before the machine went into the dark, so the
+// first silence of the dark was the second one and the entry went off on it.
+check(book.silences == 0,
+      "the silence of a provider that is busy is not counted in the row of the silences")
 
 // ---------------------------------------------------------------- the provider that is gone
 
-check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .turnItOff,
-      "a provider that does not answer and a machine without a name: the entry goes off")
-check(book.isHolding(), "the entry is held")
-check(book.silences == 0, "the silences are counted again after the entry went off")
+// Two silences in a row turn the entry off, and not one.
+//
+// It was one before the round 109: the branch of the provider that does not
+// answer turned the entry off on the first silence, while the branch of the
+// provider that answers needed two dark answers in a row. The head of the
+// book of the provider said two silences and that branch did one. The rule
+// is one rule now, and the two branches ask for the same number.
+//
+// A book of its own: the one above has a silence in it already, and the
+// silences are counted in a row.
+var gone = DNSProviderBook.Book()
+check(gone.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .none,
+      "one silence does not turn the entry off")
+check(!gone.isHolding(), "the entry is not held by one silence")
+check(gone.silences == 1, "the silence was counted")
+check(gone.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .turnItOff,
+      "two silences in a row turn the entry off")
+check(gone.isHolding(), "the entry is held")
+check(gone.silences == 0, "the silences are counted again after the entry went off")
 
-// the entry that is off stays off: a second silence does not turn it off again
-check(book.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .none,
+// the entry that is off stays off: a third silence does not turn it off again
+check(gone.note(providerAnswers: false, machineHasAName: false, darksInARow: 0) == .none,
       "the entry that is off is not turned off again")
-check(book.isHolding(), "the entry is still held")
+check(gone.isHolding(), "the entry is still held")
 
 // ---------------------------------------------------------------- the way back
 
 // the provider is there but cannot answer a real name yet: the entry stays
 // off, because a machine that is in the dark is what is being prevented
-check(book.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
+//
+// The book that is held is the one of the provider that is gone: the entry
+// went off because of two silences in a row, and it is that entry that has
+// to stay off while the machine is still in the dark.
+check(gone.note(providerAnswers: true, machineHasAName: false, darksInARow: 1) == .none,
       "a provider that answers while the machine is in the dark does not open the entry")
-check(book.isHolding(), "the entry is still held")
+check(gone.isHolding(), "the entry is still held")
 
 // the provider is there and the machine has a name: the entry goes on
-check(book.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .turnItOn,
+check(gone.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .turnItOn,
       "a provider that answers and a machine with a name again: the entry goes on")
-check(!book.isHolding(), "the entry is not held any more")
-check(book.silences == 0, "the silences are forgotten")
+check(!gone.isHolding(), "the entry is not held any more")
+check(gone.silences == 0, "the silences are forgotten")
 
 // the entry is on and everything is well: nothing is to be done
-check(book.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .none,
+check(gone.note(providerAnswers: true, machineHasAName: true, darksInARow: 0) == .none,
       "everything is well: nothing is to be done")
 
 // ---------------------------------------------------------------- the provider that answers and the machine is in the dark
@@ -148,9 +173,16 @@ check(!sixth.isHolding(),
 // is the way out of the provider being gone, and not the way out of the
 // provider that answers. The row of the darks does not change this one: the
 // provider is not there, and the chance of the provider comes at once.
+//
+// The row of the silences is read the same way the row of the darks is read:
+// two in a row, and not one. A full row of darks does not make the silence
+// count by itself, and one silence does not turn the entry off even when the
+// darks are many.
 var seventh = DNSProviderBook.Book()
+check(seventh.note(providerAnswers: false, machineHasAName: false, darksInARow: 2) == .none,
+      "a full row of darks does not turn the entry off by itself")
 check(seventh.note(providerAnswers: false, machineHasAName: false, darksInARow: 2) == .turnItOff,
-      "a provider that does not answer and a machine without a name: the entry goes off by the silence")
+      "two silences in a row turn the entry off by the silence")
 check(seventh.isHolding(),
       "the entry is held off by the silence of the provider")
 
@@ -166,6 +198,9 @@ check(!fifth.isHolding(),
 // the person turns the dns off and on: everything is forgotten, and the entry
 // is not held behind their back
 var second = DNSProviderBook.Book()
+// Two silences in a row, and not one: the rule of the two branches is one
+// rule now.
+_ = second.note(providerAnswers: false, machineHasAName: false, darksInARow: 0)
 _ = second.note(providerAnswers: false, machineHasAName: false, darksInARow: 0)
 check(second.isHolding(), "the entry is held")
 second.forget()

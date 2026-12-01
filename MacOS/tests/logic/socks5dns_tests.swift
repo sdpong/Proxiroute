@@ -766,7 +766,7 @@ let theAnswerLine = providerSource.range(of: "DNS answer from the proxy: \\(doma
 t("the line of the answer is written before the name is counted",
   theAnswerLine != nil && theCounting != nil && theAnswerLine!.lowerBound < theCounting!.lowerBound)
 t("every way of not answering goes through one place",
-  tcpSource.contains("private func fail(_ pair: String, _ reason: String)"))
+  tcpSource.contains("private func fail(_ pair: String, _ reason: String,"))
 t("the answer that did not come in time is one of the reasons",
   tcpSource.contains("the answer did not come in time"))
 t("the book of the road over tcp is written into the status of the provider",

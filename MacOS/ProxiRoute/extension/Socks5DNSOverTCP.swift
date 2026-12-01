@@ -30,6 +30,61 @@ final class DNSTCPBook {
     private let lock = NSLock()
     // every pair of a server and a resolver
     private var pairs: [String: Pair] = [:]
+    // the pairs that failed and when they failed
+    //
+    // This is the thing the road over udp has and the road over tcp did not
+    // have. It was found by reading the sources on the fifth of December 2026:
+    // the udp road keeps a list of the servers that did not answer
+    // (pausedUntil), and the road over tcp reads that very list - but the
+    // road over tcp only ever wrote to it when the connection could not be
+    // opened at all. The answer that did not come in time, which is the way
+    // this road misses most often, said nothing to anybody.
+    //
+    // What it cost was measured on the twentieth of November 2026 and written
+    // down in the report of the round 68: the same dead proxy was asked over
+    // tcp seven hundred and twelve times in sixty one milliseconds, while the
+    // udp road knocked on it four times and remembered. The udp road was asked
+    // the same question and it learned from it; the tcp road asked the same
+    // question seven hundred times and learned nothing, because it had nowhere
+    // to put what it learned.
+    //
+    // That number is what the report of the round 68 measured on that day. It
+    // was not measured again on this machine, and the round 109 did not
+    // reproduce it: the round 109 changed the code and did not run the load of
+    // the round 68.
+    //
+    // So the memory is here now, and it is a memory of the pair and not of
+    // the name: a pair that failed is asked again after a while, and a pair
+    // that answers is asked right away.
+    private var failedAt: [String: TimeInterval] = [:]
+    // how many times in a row a pair failed
+    //
+    // It is a row of its own and not the difference between the questions and
+    // the answers: that difference is the number of the failures since the
+    // pair was first asked, and it does not go back to zero when the pair
+    // answers.
+    private var failuresInARow: [String: Int] = [:]
+    // How many pairs are remembered at the same time.
+    //
+    // The memory is a memory and not a store: a pair that is left alone is
+    // asked again after its wait, and a pair that is not asked any more does
+    // not have to be remembered. Without a limit the memory would grow with
+    // every name that ever failed, and the names of a machine are many.
+    //
+    // The oldest pair is dropped when the list is full: the pair that has
+    // been failing the longest is the one that has been left alone the
+    // longest, and its wait has grown the most.
+    private static let memoryLimit = 64
+    // How long a pair that failed is left alone.
+    //
+    // It is not for ever: a proxy that comes back has to be asked again, and
+    // a pair that is left alone for ever is a pair that is never used again.
+    // The wait grows with the number of failures in a row, the same way the
+    // wait of the udp road grows, so that a dead proxy is asked less and less
+    // and a proxy that comes back is asked sooner.
+    private static let firstWait: TimeInterval = 3
+    private static let secondWait: TimeInterval = 10
+    private static let lastWait: TimeInterval = 30
     // the names that the udp road of the relay answered
     private var namesByUDP = 0
     // the names that the tcp road answered
@@ -50,7 +105,25 @@ final class DNSTCPBook {
     //
     // The reason is nil when the answer came; when it is nil the answer did
     // not come and the reason says why.
-    func note(pair: String, answered: Bool, reason: String?, ms: Double) {
+    //
+    // TheServerIsNotThere says that the server itself is the thing that did
+    // not work: the connection could not be opened, the greeting was not
+    // answered, the request for the tunnel was not answered. Those are the
+    // failures of a server, and a server that fails like that is not asked
+    // again for a while.
+    //
+    // The other failures are the failures of a name: the tunnel was opened
+    // and the resolver did not answer in time, or the answer was cut in
+    // half, or the answer was about another question. The server is there
+    // for those, and the next name may well be answered by it. The road over
+    // udp makes the same difference: a server that could not be reached is
+    // left alone, and a server that got the question and had no answer for
+    // it is asked again.
+    //
+    // Before the round 109 every failure was the same, and every one of them
+    // left the pair alone.
+    func note(pair: String, answered: Bool, reason: String?, ms: Double,
+              theServerIsNotThere: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         var entry = pairs[pair] ?? Pair()
@@ -59,10 +132,63 @@ final class DNSTCPBook {
             entry.answered += 1
             entry.times.append(ms)
             if entry.times.count > limit { entry.times.removeFirst() }
+            // The pair answered: it is not left alone, and the next failure of
+            // it is a new one.
+            //
+            // The row of the failures in a row starts over here. It is a row
+            // of its own and not the difference between the questions and the
+            // answers: that difference is the number of the failures since
+            // the pair was first asked, and it does not go back to zero when
+            // the pair answers. It was found by the test of the round 109:
+            // the wait of a pair that had failed and answered was the wait of
+            // the second failure, because the difference was still one.
+            failedAt.removeValue(forKey: pair)
+            failuresInARow[pair] = 0
         } else if let reason {
             entry.reasons[reason] = (entry.reasons[reason] ?? 0) + 1
+            // The pair failed. Only the failure of the server itself leaves
+            // the pair alone: the failure of a name does not, because the
+            // server is there and the next name may well be answered by it.
+            if theServerIsNotThere {
+                // The pair is left alone for a while, and the row of the
+                // failures in a row grows.
+                //
+                // The clock is the clock of the machine that has been up, and
+                // not the clock of the wall: the wall can be moved by hand and
+                // by the system that keeps the time, and a wait that is
+                // measured with it can be made longer or shorter from the
+                // outside. The road over udp uses this clock for the same
+                // thing.
+                failedAt[pair] = ProcessInfo.processInfo.systemUptime
+                failuresInARow[pair] = (failuresInARow[pair] ?? 0) + 1
+                // The memory has a limit: the pair that has been failing the
+                // longest is the one that is dropped when the list is full.
+                if failedAt.count > DNSTCPBook.memoryLimit,
+                   let oldest = failedAt.min(by: { $0.value < $1.value })?.key {
+                    failedAt.removeValue(forKey: oldest)
+                    failuresInARow.removeValue(forKey: oldest)
+                }
+            }
         }
         pairs[pair] = entry
+    }
+
+    // Is this pair left alone for a moment?
+    //
+    // The wait is not the same for every pair: it grows with the number of
+    // failures in a row, the same way the wait of the udp road grows.
+    func isLeftAlone(pair: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let failed = failedAt[pair] else { return false }
+        let count = failuresInARow[pair] ?? 1
+        let wait: TimeInterval
+        switch count {
+        case ...1: wait = DNSTCPBook.firstWait
+        case 2: wait = DNSTCPBook.secondWait
+        default: wait = DNSTCPBook.lastWait
+        }
+        return now - failed < wait
     }
 
     // A name that the other side of the world answered, and the road it came
@@ -86,6 +212,8 @@ final class DNSTCPBook {
     func reset() {
         lock.lock()
         pairs.removeAll()
+        failedAt.removeAll()
+        failuresInARow.removeAll()
         namesByUDP = 0
         namesByTCP = 0
         fallbacks = 0
@@ -222,6 +350,19 @@ final class Socks5DNSOverTCP {
     func ask(query: Data, destination: String, port: UInt16, timeout: TimeInterval) -> Data? {
         let pair = "\(endpoint.label) -> \(destination):\(port)"
         let started = Date()
+        // The pair is left alone for a moment: it failed a moment ago, and
+        // asking it again now would cost the whole timeout again and learn
+        // nothing.
+        //
+        // This is the thing the road over udp has had since the beginning and
+        // this road did not have: the udp road remembers that a server that
+        // did not answer is not asked again for a while. The tcp road counted
+        // the failures and forgot them, so it asked the same dead proxy once
+        // for every name - seven hundred and twelve times in sixty one
+        // milliseconds, measured on the twentieth of November 2026.
+        guard !DNSTCPBook.shared.isLeftAlone(pair: pair) else {
+            return nil
+        }
         guard let control = Socks5UDPRelay.openTCP(host: endpoint.host,
                                                    port: endpoint.port,
                                                    timeout: timeout) else {
@@ -232,7 +373,7 @@ final class Socks5DNSOverTCP {
                                      atMostEvery: 30, key: "tcpgone:\(endpoint.label)")
             // the server is not there: the caller has to know it
             onTheServerIsNotThere?()
-            return fail(pair, "the connection could not be opened")
+            return fail(pair, "the connection could not be opened", theServerIsNotThere: true)
         }
         defer { Darwin.close(control.socket) }
         let socket = control.socket
@@ -248,14 +389,14 @@ final class Socks5DNSOverTCP {
               methodReply.count == 2, methodReply[0] == 0x05 else {
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the greeting",
                                      atMostEvery: 30, key: "tcpgreet:\(endpoint.label)")
-            return fail(pair, "the greeting was not answered")
+            return fail(pair, "the greeting was not answered", theServerIsNotThere: true)
         }
         let method = methodReply[1]
         if method == 0xFF {
             // the server does not accept any method this client knows
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) accepts no method this client knows",
                                      atMostEvery: 30, key: "tcpmethod:\(endpoint.label)")
-            return fail(pair, "the server accepts no method this client knows")
+            return fail(pair, "the server accepts no method this client knows", theServerIsNotThere: true)
         }
         if method == 0x02 {
             // the name and the password (RFC 1929)
@@ -271,7 +412,7 @@ final class Socks5DNSOverTCP {
                   authReply.count == 2, authReply[1] == 0x00 else {
                 ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the name and the password",
                                          atMostEvery: 30, key: "tcppass:\(endpoint.label)")
-                return fail(pair, "the name and the password were refused")
+                return fail(pair, "the name and the password were refused", theServerIsNotThere: true)
             }
         }
 
@@ -288,7 +429,7 @@ final class Socks5DNSOverTCP {
               head.count == 4, head[0] == 0x05 else {
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the request for a tunnel",
                                      atMostEvery: 30, key: "tcpreq:\(endpoint.label)")
-            return fail(pair, "the request for the tunnel was not answered")
+            return fail(pair, "the request for the tunnel was not answered", theServerIsNotThere: true)
         }
         guard head[1] == 0x00 else {
             // the server refused the tunnel
@@ -364,8 +505,14 @@ final class Socks5DNSOverTCP {
     //
     // The reason is counted for the pair of the server and the resolver, so
     // that the road says which of its pairs is the one that is quiet.
-    private func fail(_ pair: String, _ reason: String) -> Data? {
-        DNSTCPBook.shared.note(pair: pair, answered: false, reason: reason, ms: 0)
+    //
+    // TheServerIsNotThere says that the server is the thing that did not
+    // work: those failures leave the pair alone for a while, and the
+    // failures of a name do not.
+    private func fail(_ pair: String, _ reason: String,
+                      theServerIsNotThere: Bool = false) -> Data? {
+        DNSTCPBook.shared.note(pair: pair, answered: false, reason: reason, ms: 0,
+                               theServerIsNotThere: theServerIsNotThere)
         return nil
     }
 

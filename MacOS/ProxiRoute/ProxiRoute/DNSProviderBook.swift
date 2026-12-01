@@ -65,6 +65,18 @@ enum DNSProviderBook {
         // rule as the hold of the fallback: two darks in a row.
         static let darksToTurnTheEntryOff = 2
 
+        // How many silences in a row mean that the provider is gone.
+        //
+        // It is the same number as the darks, and it is the same rule: the
+        // provider was measured to be busy for ninety two seconds on this
+        // machine, so one silence is a provider that is slow, and two
+        // silences in a row are a provider that is gone.
+        //
+        // Before, this branch turned the entry off on the first silence, while
+        // the other branch of the same rule needed two. The head of this file
+        // said two and this branch did one.
+        static let silencesToTurnTheEntryOff = 2
+
         // How many silences in a row were seen.
         private(set) var silences = 0
 
@@ -150,14 +162,73 @@ enum DNSProviderBook {
                 holding = true
                 return .turnItOffWhileTheProviderAnswers
             }
-            silences += 1
             // The provider does not answer. The machine is asked as well, and
             // only a machine without a name says that the provider is gone.
+            //
+            // The entry is already off because the provider was not there, and
+            // the silence is not counted here: while the entry is off the
+            // system does not call the provider at all, so the silence of the
+            // provider is not a silence of the provider - it is the silence of
+            // a provider that was not asked. It is the same thing that
+            // noteTheEntryIsOff says about the row of the silences.
+            //
+            // It was counted before, and it was counted wrong: the row grew
+            // while the entry was off, and when the entry came on again the
+            // row was already at its end, so the first silence after the way
+            // back turned the entry off again. The row of the silences has to
+            // be a row of the silences of a provider that was on the road of
+            // the machine.
+            guard !holding else { return .none }
+            // The machine is looked at before the silence is counted.
+            //
+            // The silence of a provider that is busy is not a silence of a
+            // machine that is in the dark: the provider was measured to be
+            // busy for ninety two seconds on this machine, so a silence with
+            // a machine that has a name is a busy provider and nothing else.
+            //
+            // It was counted before, and it was counted wrong. The provider
+            // was busy a moment before the machine went into the dark, so the
+            // row of the silences was already at one when the dark began -
+            // and the first silence of the dark was the second one, and the
+            // entry went off on it. The row has to be a row of the silences
+            // of a machine that was in the dark.
+            //
+            // So the silence of a provider that is busy is not counted here.
+            // This is a change of the rule of the round 109, and it says so
+            // in the book of the tests: the test that said that the silence
+            // of the provider was counted while the entry was on was
+            // changed with it.
             guard !machineHasAName else {
-                // The machine has a name: the machine is not in the dark.
+                // The machine has a name: the machine is not in the dark, and
+                // the silence of the provider is a provider that is busy.
                 return .none
             }
-            guard !holding else { return .none }
+            silences += 1
+            // Two silences in a row are a provider that is gone, and not one.
+            //
+            // It was not so before. The rule was written down in the head of
+            // this file and it said what it says now: "one silence is not
+            // enough, the queue of the provider was measured to stand for
+            // ninety two seconds, and a provider that is busy answers late:
+            // one silence is a provider that is slow, two silences in a row
+            // are a provider that is gone".
+            //
+            // The branch above - the one where the provider answers - was
+            // already asking for two, and it asked for them in the row of the
+            // darks of the machine. This branch asked for one, and it asked in
+            // a row of its own: the row of the silences of the provider.
+            //
+            // So one rule had two thresholds, and the entry of the dns proxy
+            // went off either way. What the branch that turned the entry off
+            // on one silence could not say is that the provider was busy: the
+            // head of this file says it was measured to be busy for ninety two
+            // seconds on this machine.
+            //
+            // The row of the silences is read the same way the row of the
+            // darks is read now: two in a row, and not one. A provider that is
+            // busy answers late, and a machine that is busy is a machine that
+            // has no name for a moment.
+            guard silences >= Book.silencesToTurnTheEntryOff else { return .none }
             silences = 0
             holding = true
             return .turnItOff
