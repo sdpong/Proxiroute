@@ -19,8 +19,11 @@
 //     under, and it is not given out when the policy is a different one
 //   - the answer of the machine is not put into the cache of the provider: it
 //     belongs to the machine and not to the road
-//   - the road is asked first when the machine does not answer either, and the
-//     name does not go out in plain text in that case
+//   - the road is asked first when the machine does not answer either, and a
+//     failure is written when the machine does not answer either
+//   - the name is asked in plain text of the resolvers of this machine when
+//     the way out of the provider is taken: "the machine did not answer" says
+//     that the answer did not come, and not that the name was held back
 //   - the shape of the code has to say where the road is judged dark
 
 import Foundation
@@ -182,10 +185,26 @@ check(provider.contains("if policy.askTheNetworkWhenTheRoadIsDark"),
 check(provider.contains("guard policy.askTheNetworkWhenTheRoadIsDark else"),
       "the way out of the provider asks the policy before it asks anything")
 
-// When neither road answers and the machine does not answer either, the name
-// does not go out in plain text: a failure is written instead.
+// When neither road answers and the machine does not answer either, a failure
+// is written: the program that asked gets nothing that could be mistaken for
+// an answer.
 check(provider.contains("writeFailure(query: query, name: name, to: server, on: flow)"),
-      "the name does not go out in plain text when the machine does not answer either")
+      "a failure is written when the machine does not answer either")
+
+// But the name has already gone out by then.
+//
+// The way out of the provider asks the resolvers of this machine in plain
+// text, and that question is on the wire before any answer could come back.
+// "The machine did not answer" says that the answer did not come, and it does
+// not say that the name was held back.  A check that says otherwise would
+// make the opposite of the truth look like a property of the program.
+//
+// The number of the two is not the same number: how long the name was out in
+// plain text is not measured here.
+check(provider.contains("askInPlainText(query: query, clientID: clientID, target: target)"),
+      "the name is asked in plain text of the resolvers of this machine when the way out of the provider is taken")
+check(provider.contains("DirectUDPSession(host: target.host, port: target.port"),
+      "the question to the resolvers of this machine goes out in plain text: it is a direct udp question")
 
 // The answer of the machine is not put into the cache of the provider: the
 // cache of the provider is the cache of the roads of the other side of the

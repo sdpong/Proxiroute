@@ -256,6 +256,21 @@ check(tcpSource.contains("failuresInARow.removeValue(forKey: pair)"),
 check(!tcpSource.contains("failuresInARow[pair] = 0"),
       "the row of the failures in a row is not written with a zero: a zero is still a row")
 
+// ---------------------------------------------------------------- one failure is counted once
+
+// The note that leaves a server alone was moved into the wait of the road
+// over tcp, and that wait can go round many times: every twenty milliseconds
+// it asks whether the answer is there.  So the same failure could be counted
+// again and again, and each count would push the wait of that server further
+// out.
+//
+// It is not counted again: a server that is already left alone is not left
+// alone for longer, and the count of the failures in a row is only moved when
+// the server is not left alone at that moment.  The shape of the code is
+// checked here so that the property does not disappear with a refactoring.
+check(remote.contains("if let until = pausedUntil[endpoint], until > now { return }"),
+      "a server that is already left alone is not left alone for longer: one failure is counted once")
+
 // ---------------------------------------------------------------- the memory is emptied with the book
 
 DNSTCPBook.shared.reset()
