@@ -26,6 +26,8 @@
 //     server is asked
 //   - the memory is emptied with the book
 //   - the memory has a limit
+//   - the limit is on the whole memory and not on one of its two rows: the
+//     pairs that answered do not make it grow
 //   - the memory is measured with the clock of the machine that has been up
 //   - the road over tcp asks the question of the pair that is left alone
 //     nowhere: the shape of the code has to say where the memory is read
@@ -190,6 +192,69 @@ check(!DNSTCPBook.shared.isLeftAlone(pair: "relay -> 10.0.0.0:53"),
 // and the ones that failed last are still remembered
 check(DNSTCPBook.shared.isLeftAlone(pair: "relay -> 10.0.0.79:53"),
       "the pair that failed last is still remembered")
+
+// ---------------------------------------------------------------- the limit is on the whole memory
+
+// The limit has to be on the memory and not on one of its two rows.
+//
+// The memory is made of two rows: the row of the pairs that are left alone
+// and the row of the failures in a row. The row of the failures in a row used
+// to be written as a zero for every pair that answered, and a zero is still a
+// row: so a pair that never failed at all got a row of its own, and the
+// memory grew with every name of the machine while the limit did not see it.
+// The limit was on one row and the memory was two rows.
+//
+// The book that keeps what every pair did is a different thing and it is not
+// in this test: that one grows with the names of the machine and it is meant
+// to.
+DNSTCPBook.shared.reset()
+for i in 0..<80 {
+    DNSTCPBook.shared.note(pair: "relay -> 10.0.0.\(i):53", answered: false,
+                            reason: "the connection could not be opened", ms: 0,
+                            theServerIsNotThere: true)
+}
+let afterFailures = DNSTCPBook.shared.sizeOfTheMemory()
+check(afterFailures.leftAlone == 64,
+      "the memory that is full holds 64 pairs of the ones that failed")
+check(afterFailures.failures == afterFailures.leftAlone,
+      "the two rows of the memory hold the same pairs: the row of the failures in a row is not bigger than the row of the pairs that are left alone")
+
+// and the pairs that answered and never failed do not get a row at all
+DNSTCPBook.shared.reset()
+for i in 0..<80 {
+    DNSTCPBook.shared.note(pair: "relay -> 10.0.1.\(i):53", answered: true, reason: nil, ms: 120)
+}
+let afterAnswers = DNSTCPBook.shared.sizeOfTheMemory()
+check(afterAnswers.leftAlone == 0,
+      "the memory does not grow with the pairs that answered: it holds none of them")
+check(afterAnswers.failures == 0,
+      "the row of the failures in a row does not grow with the pairs that answered either")
+
+// and a pair that failed and then answered is forgotten by both rows
+DNSTCPBook.shared.reset()
+DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: false,
+                        reason: "the connection could not be opened", ms: 0,
+                        theServerIsNotThere: true)
+DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: true, reason: nil, ms: 120)
+let afterAnswer = DNSTCPBook.shared.sizeOfTheMemory()
+check(afterAnswer.leftAlone == 0,
+      "a pair that answered is not in the memory any more")
+check(afterAnswer.failures == 0,
+      "the row of the failures in a row forgets the pair that answered as well")
+
+// and the next failure of it is the first one again, not the second
+DNSTCPBook.shared.note(pair: "relay -> 9.9.9.9:53", answered: false,
+                        reason: "the connection could not be opened", ms: 0,
+                        theServerIsNotThere: true)
+check(DNSTCPBook.shared.sizeOfTheMemory().failures == 1,
+      "the next failure of a pair that answered is the first failure in a row")
+
+// and the shape of the code says it: the answer takes the row out of it, it
+// does not write a zero into it
+check(tcpSource.contains("failuresInARow.removeValue(forKey: pair)"),
+      "the pair that answered is taken out of the row of the failures in a row")
+check(!tcpSource.contains("failuresInARow[pair] = 0"),
+      "the row of the failures in a row is not written with a zero: a zero is still a row")
 
 // ---------------------------------------------------------------- the memory is emptied with the book
 

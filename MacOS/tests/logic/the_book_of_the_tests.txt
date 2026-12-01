@@ -45,7 +45,7 @@ dnsroad_tls_tests.swift 28 9f17994dfe90aa1d
 dnsroadprobe_tests.swift 24 f898ab418677049f
 dnsstaleness_tests.swift 20 25ae6c9a531878b0
 dnsstatus_tests.swift 40 52b6369acd0d2122
-dnstcpbook_tests.swift 36 fcba049692020f5b
+dnstcpbook_tests.swift 45 ebe9eb5e5cf52320
 dnsthedarksofthemachine_tests.swift 27 25068357d6fa07d5
 entrystate_tests.swift 46 686d3a04702c726a
 entrywritegate_tests.swift 30 c506e3b72900ee34

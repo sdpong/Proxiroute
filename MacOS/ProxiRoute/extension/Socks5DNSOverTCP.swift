@@ -74,6 +74,10 @@ final class DNSTCPBook {
     // The oldest pair is dropped when the list is full: the pair that has
     // been failing the longest is the one that has been left alone the
     // longest, and its wait has grown the most.
+    //
+    // It is a limit on the memory and not on one of its two rows: the two
+    // rows have the same keys at all times, and the pair that is dropped
+    // goes out of both of them.
     private static let memoryLimit = 64
     // How long a pair that failed is left alone.
     //
@@ -142,8 +146,17 @@ final class DNSTCPBook {
             // the pair answers. It was found by the test of the round 109:
             // the wait of a pair that had failed and answered was the wait of
             // the second failure, because the difference was still one.
+            //
+            // Both rows go out here, and not only one of them. A pair that is
+            // not left alone is in neither of them, and a pair that is left
+            // alone is in both of them. The two rows have the same keys at
+            // all times, and that is what keeps the memory bounded: the row
+            // of the failures in a row was written as a zero for every pair
+            // that answered, and a zero is still a row - so a pair that never
+            // failed at all got a row of its own, and the memory grew with
+            // every name of the machine while the limit did not see it.
             failedAt.removeValue(forKey: pair)
-            failuresInARow[pair] = 0
+            failuresInARow.removeValue(forKey: pair)
         } else if let reason {
             entry.reasons[reason] = (entry.reasons[reason] ?? 0) + 1
             // The pair failed. Only the failure of the server itself leaves
@@ -189,6 +202,24 @@ final class DNSTCPBook {
         default: wait = DNSTCPBook.lastWait
         }
         return now - failed < wait
+    }
+
+    // How many pairs are in the memory of the failures.
+    //
+    // It is the size of the memory and not the size of the book: the book
+    // keeps what every pair did and that grows with the names of the
+    // machine. The memory is the part that says "this pair is left alone",
+    // and that part has a limit.
+    //
+    // The two numbers are the two rows of the memory, and they are the same
+    // number: a pair that is left alone is in both rows and a pair that is
+    // not left alone is in neither of them. The test of the round 109 asks
+    // for both of them, because a limit that is only on one of the two rows
+    // is not a limit on the memory.
+    func sizeOfTheMemory() -> (leftAlone: Int, failures: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (failedAt.count, failuresInARow.count)
     }
 
     // A name that the other side of the world answered, and the road it came
