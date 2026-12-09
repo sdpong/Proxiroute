@@ -88,15 +88,32 @@ t("a program name keeps its spaces in the check", programProblems("Google Chrome
 eq("the stored form puts the entries in one line",
   RulePatternValidator.storedForm("github.com\ngitlab.com", separators: RulePatternValidator.hostSeparators, keepRangesTogether: true),
   "github.com; gitlab.com")
-eq("the display form puts the entries on their own lines",
-  RulePatternValidator.displayForm("github.com; gitlab.com", separators: RulePatternValidator.hostSeparators, keepRangesTogether: true),
-  "github.com\ngitlab.com")
-eq("the display form of a stored program list keeps the spaces in the names",
-  RulePatternValidator.displayForm("Google Chrome Helper; curl", separators: RulePatternValidator.programSeparators),
-  "Google Chrome Helper\ncurl")
 eq("the stored form of a program list",
   RulePatternValidator.storedForm("curl\nSafari", separators: RulePatternValidator.programSeparators),
   "curl; Safari")
+
+// The box of the editor shows what the person wrote, and both ways of
+// separating the names are read the same way: a line break and a semicolon
+// are the same separator, and the name that is saved is the same name.
+eq("a line break and a semicolon are the same separator",
+  RulePatternValidator.storedForm("curl\nSafari", separators: RulePatternValidator.programSeparators),
+  RulePatternValidator.storedForm("curl; Safari", separators: RulePatternValidator.programSeparators))
+eq("the names of a mixed text are all read",
+  RulePatternValidator.entries("curl\nSafari; wget",
+                               separators: RulePatternValidator.programSeparators)
+    .map { $0.text },
+  ["curl", "Safari", "wget"])
+eq("a name with spaces is one name in a mixed text",
+  RulePatternValidator.entries("Google Chrome Helper\ncurl; wget",
+                               separators: RulePatternValidator.programSeparators)
+    .map { $0.text },
+  ["Google Chrome Helper", "curl", "wget"])
+eq("the range of the addresses stays one entry",
+  RulePatternValidator.entries("10.0.0.1 - 10.0.0.254\n127.0.0.1",
+                               separators: RulePatternValidator.hostSeparators,
+                               keepRangesTogether: true)
+    .map { $0.text },
+  ["10.0.0.1 - 10.0.0.254", "127.0.0.1"])
 
 if fails > 0 {
     print("\(fails) test(s) failed")

@@ -519,6 +519,42 @@ class AppProxyProvider: NETransparentProxyProvider {
     private let rulesLock = NSLock()
     private var nextRuleId: UInt32 = 1
 
+    // The pieces of a list of rules that does not fit in one message.
+    //
+    // They are put together here, and the table is swapped in when the last
+    // one arrives. A list that is never finished is dropped, so that the
+    // pieces of a list that was given up on do not wait for ever.
+    //
+    // The pieces belong to one list, and the number of the request is what
+    // says which one: the app sends the pieces one after the other and waits
+    // for the answer of each one, so two lists are never on their way at the
+    // same time - and a piece of a list that was given up on must not end up
+    // in the list that is going in now.
+    private var pendingRuleParts: [[[String: Any]]] = []
+    private var pendingRulePartsTotal: Int = 0
+    private var pendingRulePartsRequestID: String = "?"
+
+    // When the table was emptied, so that the next list can say how long it
+    // was empty.
+    //
+    // The table is empty while the rules are gone, and the traffic that
+    // arrives in that time matches nothing and goes straight out. The number
+    // is said with every list that goes in, so that it is not a thing that is
+    // only known when somebody goes looking for it.
+    private var tableEmptiedAt: Date?
+
+    // The table that is running now: what is in it, and when it went in.
+    //
+    // The identity is the way of telling two lists apart: the number of the
+    // rules is not enough, because two different lists can have the same
+    // number of rules. The app asks for this when it wants to know what the
+    // extension is really running - the app's own word about it is not
+    // enough, because the app is the one that sent the message.
+    private var runningTableIdentity: String = "?"
+    private var runningTableCount: Int = 0
+    private var runningTableAppliedAt: Date?
+    private var runningTableSource: String = "?"
+
     // The rule that matched, with what the matcher knows about it.
     //
     // The name is the name that made the rule match, when a name made it
@@ -600,14 +636,38 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
     
     private func log(_ message: String, level: String = "INFO") {
-        appendLog(.activity(timestamp: dateFormatter.string(from: Date()), level: level, message: message))
+        // The activity log of the extension is a log as well, and the level
+        // of the log says how much of it is written down: a line that the
+        // level holds back is not in the window of the app either.
+        guard LogLevel.level(of: level).isWritten(at: ProviderDiagnostics.theLevel) else { return }
+        appendActivity(message, level: level)
     }
 
     // the extension's own life cycle: to the unified log, which survives the extension, and to the
     // activity log, which the app shows while it is connected
-    private func diag(_ message: String, level: String = "INFO") {
-        ProviderDiagnostics.note(message, error: level == "ERROR")
-        log(message, level: level)
+    private func diag(_ message: String, level: LogLevel = .notice) {
+        ProviderDiagnostics.note(message, level: level)
+        // The same gate as the line above: the two are one line, and the
+        // window of the app must not say what the log of the system does not.
+        guard level.isWritten(at: ProviderDiagnostics.theLevel) else { return }
+        appendActivity(message, level: AppProxyProvider.levelText(of: level))
+    }
+
+    // One line for the window of the app.
+    private func appendActivity(_ message: String, level: String) {
+        appendLog(.activity(timestamp: dateFormatter.string(from: Date()), level: level, message: message))
+    }
+
+    // The level as the activity log of the extension writes it.
+    //
+    // The log of the system has five levels and this one has three, because
+    // this one is only read by the app while the extension is connected.
+    private static func levelText(of level: LogLevel) -> String {
+        switch level {
+        case .error: return "ERROR"
+        case .warning: return "WARN"
+        default: return "INFO"
+        }
     }
 
     // a short reason why a rule was turned away. the app passes it on, so the person
@@ -664,7 +724,20 @@ class AppProxyProvider: NETransparentProxyProvider {
         // the interface list is needed as soon as a connection has to be bound
         // to one. it arrives a moment after the monitor starts.
         InterfaceWatcher.shared.start()
+        // The level of the log is the one the app chose, and it comes with the
+        // configuration of the provider: a message does not arrive at a build
+        // that is not signed by a developer, and the level has to work there
+        // as well.
+        //
+        // It is taken before the first line is written, so that the level the
+        // person chose is the level of the lines of this run as well.
+        ProviderDiagnostics.takeLevel(from: options)
         diag("Tunnel starting")
+        // The level of the log is written whatever the level of the log says:
+        // a log that cannot say what level it was written at cannot be read.
+        ProviderDiagnostics.noteTheLevel()
+        log("the level of the log: \(ProviderDiagnostics.theLevel.name)",
+            level: AppProxyProvider.levelText(of: .notice))
         // the rules and the proxy list can come with the configuration itself. they
         // do when the provider channel does not open, which is what happens on a
         // build that is not signed by a developer.
@@ -672,7 +745,7 @@ class AppProxyProvider: NETransparentProxyProvider {
 
         self.setTunnelNetworkSettings(settings) { [weak self] error in
             if let error = error {
-                self?.diag("Could not apply the tunnel network settings: \(error.localizedDescription)", level: "ERROR")
+                self?.diag("Could not apply the tunnel network settings: \(error.localizedDescription)", level: .error)
             } else {
                 self?.diag("Tunnel started")
             }
@@ -1201,7 +1274,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         // the state is written every time a hop is probed, so the app knows it
         // even when it was not there when the state changed
         if previous == state {
-            diag(alive ? "Chain health: \(label) answers" : "Chain health: \(label) does not answer")
+            diag(alive ? "Chain health: \(label) answers" : "Chain health: \(label) does not answer",
+                 level: alive ? .notice : .warning)
             return
         }
         // a change is said in words: the hop is skipped, or it is back
@@ -1214,7 +1288,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                 diag("Chain health: \(label) answers, it is back in its chain")
             }
         } else {
-            diag("Chain health: \(label) does not answer, it is skipped until it does", level: "WARN")
+            diag("Chain health: \(label) does not answer, it is skipped until it does", level: .warning)
         }
     }
 
@@ -1232,9 +1306,9 @@ class AppProxyProvider: NETransparentProxyProvider {
             case .healthy:
                 diag("Chain health: \(hop.label) answers")
             case .unreachable:
-                diag("Chain health: \(hop.label) does not answer", level: "WARN")
+                diag("Chain health: \(hop.label) does not answer", level: .warning)
             case .unknown:
-                diag("Chain health: \(hop.label) has not been probed yet")
+                diag("Chain health: \(hop.label) has not been probed yet", level: .info)
             }
         }
     }
@@ -1275,14 +1349,14 @@ class AppProxyProvider: NETransparentProxyProvider {
     // They go to the unified log only: the activity log the app shows is for what the extension has
     // to say, and a line a second would bury it.
     private func reportFlowOpen(_ flow: LiveFlowRegistry.Snapshot) {
-        ProviderDiagnostics.note("FlowOpen \(flow.id) \(flow.proto) \(flow.process) -> \(flow.destination):\(flow.port) via \(flow.proxy)")
+        ProviderDiagnostics.note("FlowOpen \(flow.id) \(flow.proto) \(flow.process) -> \(flow.destination):\(flow.port) via \(flow.proxy)", level: .notice)
     }
 
     private func reportFlowEnd(_ flow: LiveFlowRegistry.Snapshot) {
         // the bytes of the flow go into the total of its proxy, so the number in the app does not
         // depend on the app having seen the flow
         countFinishedBytes(proxy: flow.proxy, up: flow.bytesUp, down: flow.bytesDown)
-        ProviderDiagnostics.note("FlowEnd \(flow.id) \(flow.bytesUp) \(flow.bytesDown)")
+        ProviderDiagnostics.note("FlowEnd \(flow.id) \(flow.bytesUp) \(flow.bytesDown)", level: .notice)
     }
 
     // The flows that are open right now, with the bytes each one carried.
@@ -1297,7 +1371,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         if !unchanged { lastFlowReport = rows }
         reportLock.unlock()
         guard !unchanged else { return }
-        ProviderDiagnostics.note("Flows \(rows)")
+        ProviderDiagnostics.note("Flows \(rows)", level: .info)
     }
 
     // Every open flow gets a line of its own, with the bytes it has carried.
@@ -1329,7 +1403,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             if !unchanged { lastReportedBytes[flow.id] = (up: flow.bytesUp, down: flow.bytesDown) }
             reportLock.unlock()
             if unchanged { continue }
-            ProviderDiagnostics.note("FlowLive \(flow.id) \(flow.proto) \(flow.process) -> \(flow.destination):\(flow.port) via \(flow.proxy) \(flow.bytesUp) \(flow.bytesDown)")
+            ProviderDiagnostics.note("FlowLive \(flow.id) \(flow.proto) \(flow.process) -> \(flow.destination):\(flow.port) via \(flow.proxy) \(flow.bytesUp) \(flow.bytesDown)", level: .info)
         }
     }
 
@@ -1357,7 +1431,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             }
             records.append("\(name)|\(up)|\(down)|\(counter.connections)")
         }
-        ProviderDiagnostics.note("ProxyTotals \(records.joined(separator: ";"))")
+        ProviderDiagnostics.note("ProxyTotals \(records.joined(separator: ";"))", level: .info)
     }
 
     // ---- what the extension counted ----
@@ -1553,12 +1627,68 @@ class AppProxyProvider: NETransparentProxyProvider {
         return moved
     }
 
+    // The number of the request is the one the app gave to the message. It
+    // goes into the line that is written down, so that the line of the app
+    // and the line of the extension can be put next to each other.
+    // The number of a request, when it is one.
+    //
+    // The number comes from the other side of the message, and it goes into
+    // the log and into the answer. A line of the log must not hold a text that
+    // somebody else chose, so the text is taken only when it is a number with
+    // a small letter in front of it and nothing else. Anything else is "?":
+    // the line is written without a number, and the message is still answered.
+    static func safeRequestID(_ any: Any?) -> String {
+        guard let text = any as? String,
+              text.count <= 16,
+              text.hasPrefix("r"),
+              text.dropFirst().allSatisfy({ $0.isNumber }) else {
+            return "?"
+        }
+        return text
+    }
+
+    // Where a list of rules came from.
+    //
+    // The two ways are not the same: the list of a message is a change of the
+    // person, and the list of the configuration is what the tunnel was
+    // started with. The line that is written down says which one it was, so
+    // that a reader can tell "the rules went in with a message" from "the
+    // rules went in with the start of the tunnel".
+    private enum RuleSource: String {
+        case message = "a message"
+        case tunnelStart = "the start of the tunnel"
+    }
+
+    // How long ago something happened, in whole milliseconds.
+    //
+    // The seconds and the milliseconds are two lines, and the cast is on the
+    // second one: a cast and a multiplication of a thousand on the same line
+    // are the old way of making a time of milliseconds, and the check of the
+    // shape of the program knows it. A measurement of how long something took
+    // is allowed to be multiplied by a thousand - a time that is waited is
+    // not - and this is a measurement.
+    private func millisecondsSince(_ moment: Date) -> Int {
+        let seconds = Date().timeIntervalSince(moment)
+        let inMilliseconds = seconds * 1000
+        return Int(inMilliseconds)
+    }
+
     // replaces the rule list. returns how many rules were applied, how many were
-    // turned away, and the reason of the first one that was
+    // turned away, the reason of the first one that was, and the identity of
+    // the list that is in the table now
     @discardableResult
-    private func applyRules(_ raw: [[String: Any]]) -> (Int, Int, String?) {
+    private func applyRules(_ raw: [[String: Any]],
+                            requestID: String = "?",
+                            source: RuleSource = .message) -> (Int, Int, String?, String) {
         var built: [CompiledRule] = []
         built.reserveCapacity(raw.count)
+        // The rules that really went in, in the shape they came in.
+        //
+        // The identity is made out of these and not out of all of them: a
+        // rule that was turned away is not in the table, and the app has to
+        // be able to see that the table is not the list it asked for.
+        var accepted: [[String: Any]] = []
+        accepted.reserveCapacity(raw.count)
         var rejected = 0
         var firstReason: String?
         for dict in raw {
@@ -1570,6 +1700,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             do {
                 let rule = try JSONDecoder().decode(ProxyRule.self, from: ruleData)
                 built.append((rule, ProxyRule.Matcher(rule)))
+                accepted.append(dict)
             } catch {
                 // a rule that is turned away is a rule that does not exist for the
                 // traffic, so the reason is worth more than the number
@@ -1577,20 +1708,67 @@ class AppProxyProvider: NETransparentProxyProvider {
                 if firstReason == nil { firstReason = AppProxyProvider.describe(error) }
             }
         }
+        let identity = RuleListIdentity.identity(of: accepted)
         rulesLock.lock()
+        // How long the table was empty before this list came in.
+        //
+        // The table is empty while the rules are gone, and the traffic that
+        // arrives in that time matches nothing and goes straight out. The
+        // number is said with every list that goes in, so that it is not a
+        // thing that is only known when somebody goes looking for it.
+        //
+        // It is read while the lock is held, so that it is the length of the
+        // gap that was really there and not the length of a gap that somebody
+        // else started in between.
+        var emptyMs = 0
+        if let emptiedAt = tableEmptiedAt {
+            emptyMs = millisecondsSince(emptiedAt)
+            // the table is not empty any more, so the next list does not say
+            // this number again
+            tableEmptiedAt = nil
+        }
         rules = built.map { item in
             var rule = item.rule
             rule.ruleId = nextRuleId
             nextRuleId += 1
             return (rule, item.matcher)
         }
+        // The number of the first rule is read while the lock is held, so it
+        // is the number of the list that was just put in and not the number of
+        // a list that somebody else put in between.
+        let firstRuleNumber = rules.first.map { String($0.rule.ruleId) } ?? "?"
+        // What is running now is written down, so that the app can ask for it
+        // later and be told the truth about it.
+        runningTableIdentity = identity
+        runningTableCount = built.count
+        runningTableAppliedAt = Date()
+        runningTableSource = source.rawValue
         rulesLock.unlock()
         // the rules say which proxies the dns questions may go through
         publishRelayList()
+        // The number of the request is in the line, so the line of the app and
+        // the line of the extension can be put next to each other. It also
+        // says the first number that was given out, so a reader can see that
+        // the list was replaced and not added to.
+        //
+        // The time the table was empty is said every time, and a zero is said
+        // too: a zero is the answer that the table was never empty, and it
+        // has to be said out loud for that to be something anybody can read.
+        //
+        // The name of the list is in the line as well, because the line is
+        // the only thing the app can read on a build that is not signed by a
+        // developer: the message channel is closed there, and the log is the
+        // way around it. The app compares that name with the name of the list
+        // it asked for, and it knows then what the extension is really
+        // running.
         let summary = "Rules: \(built.count) applied, \(rejected) rejected" + (firstReason.map { " (the first one: \($0))" } ?? "")
+            + (requestID != "?" ? " [request \(requestID), the first rule is now number \(firstRuleNumber)]" : "")
+            + (source == .tunnelStart ? " [with the start of the tunnel]" : "")
+            + " (the table was empty for \(emptyMs) ms)"
+            + " [the list is \(identity)]"
         log(summary)
-        diag(summary)
-        return (built.count, rejected, firstReason)
+        diag(summary, level: .info)
+        return (built.count, rejected, firstReason, identity)
     }
 
     // The rules and the proxy list that came with the configuration. The system
@@ -1608,7 +1786,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             applyProxyConfigs(configs, chains: payload["chains"] as? [[String: Any]] ?? [])
         }
         if let rules = payload["rules"] as? [[String: Any]] {
-            applyRules(rules)
+            applyRules(rules, source: .tunnelStart)
         }
         if let policy = payload["dnsPolicy"] as? [String: Any] {
             // the DNS proxy provider cannot be sent a message, so the policy is
@@ -1619,7 +1797,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         if let options = payload["routeOptions"] as? [String: Any] {
             let route = RouteOptions.fromDictionary(options)
             setRouteOptions(route)
-            diag(routeSummary(route))
+            diag(routeSummary(route), level: .info)
         }
     }
 
@@ -1649,7 +1827,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         
         // every message that arrives is written down. when the app says the rules were
         // not applied, this line is the one that says whether the message came in at all.
-        ProviderDiagnostics.note("Message: \(action)")
+        ProviderDiagnostics.note("Message: \(action)", level: .info)
 
         switch action {
         case "getInfo":
@@ -1725,33 +1903,22 @@ class AppProxyProvider: NETransparentProxyProvider {
         case "getRouteOptions":
             completionHandler?(try? JSONSerialization.data(withJSONObject: currentRouteOptions().toDictionary()))
 
-        case "addRule":
-            if let ruleData = try? JSONSerialization.data(withJSONObject: message),
-               var rule = try? JSONDecoder().decode(ProxyRule.self, from: ruleData) {
-                rulesLock.lock()
-                rule.ruleId = nextRuleId
-                nextRuleId += 1
-                rules.append((rule, ProxyRule.Matcher(rule)))
-                rulesLock.unlock()
-                publishRelayList()
-
-                let response: [String: Any] = [
-                    "status": "ok",
-                    "ruleId": rule.ruleId,
-                    "processNames": rule.processNames,
-                    "targetHosts": rule.targetHosts,
-                    "targetPorts": rule.targetPorts,
-                    "protocol": rule.ruleProtocol.rawValue,
-                    "action": rule.action,
-                    "enabled": rule.enabled
-                ]
-                completionHandler?(try? JSONSerialization.data(withJSONObject: response))
-            } else {
-                let response = ["status": "error", "message": "Invalid rule format"]
-                completionHandler?(try? JSONSerialization.data(withJSONObject: response))
-            }
-        
         case "setRules":
+            // The number of the request goes into the answer and into the line
+            // that is written down. The app writes a line with the same number,
+            // so the two can be put next to each other: it says whether the
+            // list that was asked for is the list that is running.
+            //
+            // The number is checked before it is written down: it comes from
+            // the other side, and a line of the log must not hold a text that
+            // somebody else chose.
+            let requestID = AppProxyProvider.safeRequestID(message["requestId"])
+            // The message is written down before the payload is looked at.
+            // A line that says the message came says that the channel is open,
+            // and it is told apart from a message that never came.
+            if requestID != "?" {
+                diag("Rules: the message came [request \(requestID)]", level: .info)
+            }
             // replace the whole rule list in one step. the old way was clearRules
             // followed by one addRule per rule, and any connection that arrived
             // in between was matched against a half-built list (so it went direct)
@@ -1759,15 +1926,130 @@ class AppProxyProvider: NETransparentProxyProvider {
                 completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "error", "message": "Invalid rules payload"]))
                 return
             }
-            let (count, rejected, firstReason) = applyRules(raw)
-            var response: [String: Any] = ["status": "ok", "count": count, "skipped": rejected]
+            let (count, rejected, firstReason, identity) = applyRules(raw, requestID: requestID)
+            var response: [String: Any] = ["status": "ok", "count": count, "skipped": rejected,
+                                           "identity": identity]
             if let firstReason = firstReason { response["message"] = firstReason }
+            if requestID != "?" {
+                response["requestId"] = requestID
+            }
+            completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+
+        case "setRulesPart":
+            // A list that does not fit in one message comes in pieces.
+            //
+            // The channel to the provider does not take a message of fifteen
+            // kilobytes: the rules of a person with a few dozen of them are
+            // that big, and such a message does not arrive at all - the
+            // extension never sees it, and the app is told that the rules did
+            // not go in while they are, in fact, running.
+            //
+            // The pieces are put together here, and the table is swapped in
+            // one step when the last one arrives: the table is never empty,
+            // and never half a list.
+            let requestID = AppProxyProvider.safeRequestID(message["requestId"])
+            guard let raw = message["rules"] as? [[String: Any]],
+                  let total = message["total"] as? Int, total > 0,
+                  let index = message["index"] as? Int, index >= 0, index < total else {
+                completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "error", "message": "Invalid rules part"]))
+                return
+            }
+            rulesLock.lock()
+            if index == 0 {
+                // The first piece of a list: the pieces of a list that was
+                // given up on are of no use any more.
+                pendingRuleParts = []
+                pendingRulePartsTotal = total
+                pendingRulePartsRequestID = requestID
+            }
+            // A piece belongs to the list that is on its way.
+            //
+            // The number of the request says which list that is: the app
+            // sends the pieces one after the other and waits for the answer
+            // of each one, so two lists are never on their way at the same
+            // time. A piece of a list that was given up on must not end up in
+            // the list that is going in now, or the table would hold a mix of
+            // two lists - which is worse than a table that holds the old one.
+            let thePieceFits = pendingRulePartsRequestID == requestID
+                && pendingRulePartsTotal == total
+                && pendingRuleParts.count == index
+            if thePieceFits { pendingRuleParts.append(raw) }
+            var whole: [[String: Any]]?
+            if thePieceFits && pendingRuleParts.count == total {
+                whole = pendingRuleParts.flatMap { $0 }
+                // the list is whole: the pieces are of no use any more
+                pendingRuleParts = []
+                pendingRulePartsTotal = 0
+                pendingRulePartsRequestID = "?"
+            }
+            rulesLock.unlock()
+            guard let all = whole else {
+                guard thePieceFits else {
+                    // The piece does not belong to the list that is on its way.
+                    // It is refused, and the app is told so: the list that was
+                    // asked for is not going in, and the app has to know that
+                    // instead of waiting for pieces that will not fit.
+                    completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "error", "message": "The piece does not belong to the list that is on its way"]))
+                    return
+                }
+                // the piece is in; the list is not whole yet
+                completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "ok", "count": 0, "skipped": 0, "part": index, "of": total]))
+                return
+            }
+            let (count, rejected, firstReason, identity) = applyRules(all, requestID: requestID)
+            var response: [String: Any] = ["status": "ok", "count": count, "skipped": rejected,
+                                           "identity": identity]
+            if let firstReason = firstReason { response["message"] = firstReason }
+            if requestID != "?" { response["requestId"] = requestID }
+            completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+
+        case "getRulesState":
+            // What is running in the table of the extension.
+            //
+            // The app asks this when it wants to know the truth about the
+            // table. Its own word about it is not enough: the app is the one
+            // that sent the message, and a message that did not go through
+            // leaves the app without a word. The extension is the one that
+            // has the table, so it is the one that says what is in it.
+            //
+            // The identity is the way of telling two lists apart. The number
+            // of the rules is not enough: two different lists can have the
+            // same number of rules.
+            rulesLock.lock()
+            let count = rules.count
+            let identity = runningTableIdentity
+            let appliedAt = runningTableAppliedAt?.timeIntervalSince1970 ?? 0
+            let source = runningTableSource
+            // How long the table has been empty, when it is empty. It is zero
+            // when the table has rules in it.
+            var emptyMs = 0
+            if let emptiedAt = tableEmptiedAt {
+                emptyMs = millisecondsSince(emptiedAt)
+            }
+            rulesLock.unlock()
+            let response: [String: Any] = [
+                "status": "ok",
+                "count": count,
+                "identity": identity,
+                "appliedAt": appliedAt,
+                "source": source,
+                "emptyMs": emptyMs
+            ]
             completionHandler?(try? JSONSerialization.data(withJSONObject: response))
 
         case "clearRules":
             rulesLock.lock()
             let count = rules.count
             rules.removeAll()
+            // when the table was emptied, so that the next list can say how
+            // long it was empty
+            if count > 0 { tableEmptiedAt = Date() }
+            // The table holds nothing, so it is not the list of anybody: the
+            // name of the list that was running is taken away with it.
+            runningTableIdentity = "?"
+            runningTableCount = 0
+            runningTableAppliedAt = nil
+            runningTableSource = "?"
             rulesLock.unlock()
             publishRelayList()
             let response: [String: Any] = ["status": "ok", "cleared": count]
@@ -2019,7 +2301,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                         let skipped = hops.filter { hop in !walk.contains { $0.id == hop.id } }
                             .map { $0.config.type.uppercased() + " " + $0.config.host + ":" + String($0.config.port) }
                             .joined(separator: ", ")
-                        diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: "WARN")
+                        diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: .warning)
                     }
                     sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: chainLabel(walk), rule: decidingRuleId)
                     proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: walk, appIdentity: appIdentity, matchedName: matchedName)

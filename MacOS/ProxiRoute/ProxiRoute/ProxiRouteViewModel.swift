@@ -14,8 +14,6 @@ import AppKit
 // The flag and the claim of the write of the entry are in DNSAnswer.swift.
 
 class ProxiRouteViewModel: NSObject, ObservableObject {
-    @Published var connections: [ConnectionLog] = []
-    @Published var activityLogs: [ActivityLog] = []
     @Published var isProxyActive = false
     // Whether the app is waiting for an upstream that runs on this machine.
     //
@@ -53,6 +51,23 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private var tunnelStartPending = false
     private var tunnelWatchdog: DispatchWorkItem?
     private var tunnelFailureObserver: NSObjectProtocol?
+    // The status of the tunnel is watched as long as the app watches the
+    // tunnel.
+    //
+    // The keeper looks at the tunnel every ten seconds, and the window
+    // between the tunnel going down and the keeper noticing it is a window
+    // in which a callback of the tunnel of before can still write the state
+    // of the channel and the count of the silent tunnels. The notice of the
+    // system comes at once, and it is the notice that says that the tunnel
+    // of before is not the one of now.
+    //
+    // The observers of the state of the tunnel. Every start registers one on
+    // the session it was given, and the observers of the starts that are over
+    // are taken away when a new start is registered - unless the tunnel that
+    // is up belongs to their session: that observer is the one that sees the
+    // tunnel that is up go down, and a start that is being asked for does not
+    // say that the tunnel that is up is down.
+    private var tunnelStatusObservers: [(observer: NSObjectProtocol, session: NETunnelProviderSession)] = []
     private var tunnelRepairTried = false
     // The tunnel can be stopped by macOS at any time, and it does not always
     // say why.
@@ -106,9 +121,19 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // the live connections are polled on their own timer: they are not a log, they are what the
     // user terminates a hanging connection from
     private var flowTimer: Timer?
-    @Published private(set) var liveFlows: [LiveFlow] = []
-    // The traffic per proxy: one row for every proxy the traffic went through.
-    @Published private(set) var proxyTraffic: [ProxyTraffic] = []
+    // What the machine is doing right now.
+    //
+    // It is an object of its own and not part of the view model: a window that
+    // watches the view model is drawn again every time anything in it is
+    // published, and these are published every second. The window of the rules
+    // was drawn again three times a second because of them, and drawing the
+    // table of the rules is expensive: every name of every rule is parsed and
+    // measured again on every one of those draws. The window shows none of
+    // the traffic.
+    //
+    // The windows that show the traffic watch this object. The windows that
+    // show none of it are not drawn again when it changes.
+    let activity = MachineActivity()
     // Whether a connection can be closed by hand. It needs the message channel, which is closed
     // for a build that is not signed by a developer.
     @Published private(set) var canTerminateFlows = false
@@ -181,7 +206,83 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // that is not signed by a developer gets no message through it. That decides
     // how a change reaches the running extension: over the channel, or with a
     // restart of the tunnel.
-    private var providerChannelAvailable = false
+    //
+    // The handshake says which one it is when the tunnel comes up. Before it
+    // has said anything the channel is unknown, and that is not the same as
+    // closed: a rule that is changed in that moment is sent, and the answer is
+    // waited for. A change that is made while the handshake is still running
+    // is not a sign that the channel is closed.
+    private enum ExtensionChannel {
+        /// The handshake has not said yet.
+        case unknown
+        /// The extension of this build answered.
+        case open
+        /// Nothing answered. The channel is closed.
+        case closed
+        /// Another build answered: it does not read the rules of this one.
+        case mismatch
+    }
+    private var extensionChannel: ExtensionChannel = .unknown
+
+    // What the handshakes have seen since the app started: how many tunnel
+    // starts in a row ended without an answer.
+    //
+    // The channel of one tunnel says nothing about the next one, and the
+    // handshake of the next one begins at nothing: that is right for the
+    // channel, and wrong for the rule sync messages. On a build that is not
+    // signed by a developer every tunnel ends the same way, and every start
+    // of a tunnel sends the list again into a channel that has not answered
+    // once. The row is what tells a slow extension from a channel that does
+    // not carry the messages of this build - see ProviderChannelSilence.
+    //
+    // It is read and written where the channel is: on the main thread, in
+    // the handshake and in the two places that send the list.
+    //
+    // The value lives in a box of its own. The gate of a stop is handed to
+    // the clearing of the extension as an escaping closure, and that gate
+    // has to read the round of now without holding the ViewModel: a value
+    // captured in the gate would freeze the round, and the ViewModel
+    // captured with it would be memory that is already going when the
+    // closure runs. The box is the one reference both of them can share.
+    private let theSilenceOfTheChannel = ChannelSilenceBox()
+    // The reads and the writes of the silence go through this computed
+    // property, so that the call sites keep reading the way they always
+    // have: the box is an interior detail of the gate, not a new shape for
+    // the whole class.
+    private var channelSilence: ProviderChannelSilence {
+        get { theSilenceOfTheChannel.theSilence }
+        set { theSilenceOfTheChannel.theSilence = newValue }
+    }
+
+    // The list of rules that went in with a start of the tunnel.
+    //
+    // The start of the tunnel is the way the rules go in without the
+    // provider channel, and the rule sync message of the tunnel of now may
+    // be left out when the list that went in with the start is the list of
+    // the preferences of now.
+    //
+    // The identity of the list belongs to one start and to nothing else: a
+    // start that threw, a tunnel that was asked to stop, a tunnel that went
+    // down and a start that was given up on take it away again. It is read
+    // and written on the main thread, like the silence of the channel.
+    private var theListThatGoesInWithTheStart = TheListThatGoesInWithTheStart()
+
+    // The tokens of the starts of the tunnel.
+    //
+    // Every start of the tunnel gets one, and every callback of that start
+    // carries it: the success of the start, the failure of it, the notice
+    // that the tunnel is up. The token is handed out the moment the start is
+    // asked for - the answer of the system comes late, and a late answer of
+    // a start that is over must not write anything for the start of now.
+    //
+    // The token says which start a callback belongs to. It does not say
+    // which tunnel came up: the session of the provider is the same object
+    // for every tunnel, so that is a question of its own, and the list of
+    // the start is what answers it.
+    private let theTokensOfTheStarts = TunnelStartTokens()
+
+    // Whether the channel to the extension is open.
+    private var providerChannelAvailable: Bool { extensionChannel == .open }
 
     // The flows the extension reported in the unified log, by id.
     private var loggedFlows: [UInt64: LoggedFlow] = [:]
@@ -282,6 +383,26 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let timestamp: String
         let level: String
         let message: String
+    }
+
+    // What the machine is doing right now: the traffic, the flows that are
+    // open, the lines of the log, and the clients of the proxy server.
+    //
+    // These change every second. They live in an object of their own so that
+    // the windows that show none of them are not drawn again when they do:
+    // a window that watches the view model watches everything in it.
+    // Only the view model writes these; the windows read them.
+    final class MachineActivity: ObservableObject {
+        // The flows that are proxied right now.
+        @Published var liveFlows: [LiveFlow] = []
+        // The traffic per proxy: one row for every proxy the traffic went through.
+        @Published var proxyTraffic: [ProxyTraffic] = []
+        // The connections of the log.
+        @Published var connections: [ConnectionLog] = []
+        // The lines of the activity log.
+        @Published var activityLogs: [ActivityLog] = []
+        // how many clients of the network are connected right now
+        @Published var localProxyClients = 0
     }
 
     // A flow that is proxied right now. The extension reports the ones that are open, so the
@@ -452,13 +573,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         super.init()
         // both arrays are capped at maxLogEntries, reserve up front so a busy
         // session doesn't keep reallocating the backing storage as it fills
-        connections.reserveCapacity(maxLogEntries)
-        activityLogs.reserveCapacity(maxLogEntries)
+        activity.connections.reserveCapacity(maxLogEntries)
+        activity.activityLogs.reserveCapacity(maxLogEntries)
         loadTrafficLoggingSetting()
+        loadLogLevelSetting()
         loadDNSSetting()
         loadProfiles()
         restoreWorkingListsIfTheyAreMissing()
         loadProxyConfig()
+        // The list of the rules of right now is remembered before the tunnel
+        // comes up: the extension writes the line about it down in the log
+        // when it comes up, and the app reads that line back.
+        rememberTheListThatHasToBeRunning()
         // the list of what the launch agent waits for is written down right
         // away, so that the agent of the next login waits for the upstream of
         // this profile and not for the one of the profile before it
@@ -482,6 +608,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // for a name at all: the dns proxy of this app must not leave the
         // machine without a way out to the names of the network
         startDNSFallbackTimer()
+        // The gateway reads the configuration of the app from here.
+        //
+        // It asks for it every time it is about to come up: the switch in the
+        // settings card can be turned on at any time, and the rules and the
+        // proxies of the app may have changed since the last time the gateway
+        // was asked. A gateway that comes up with the configuration of an
+        // hour ago routes the traffic of the network by rules that are not
+        // the ones of the app.
+        gateway.configurationProvider = { [weak self] in
+            guard let self else { return nil }
+            return (self.localProxyRules(), self.gatewayProxyEndpoints(), self.localProxyChains())
+        }
         // and it starts when the mode says so
         if runtimeMode.runsLocalProxyServer {
             startLocalProxyServer()
@@ -574,6 +712,78 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func loadTrafficLoggingSetting() {
         isTrafficLoggingEnabled = UserDefaults.standard.object(forKey: "trafficLoggingEnabled") as? Bool ?? true
     }
+
+    // The level of the log.
+    //
+    // The extension writes a line for every question it is asked, and the
+    // person decides how much of that is written down.
+    //
+    // It is not a setting of the profile: it belongs to the app and to the
+    // machine, and it is the same whatever profile is in use.
+    @Published var logLevel: LogLevel = .info
+
+    // The answer of the last question that was asked of the gateway.
+    //
+    // It is the answer of a moment and it is kept on the screen: the table
+    // of the gateway can be another one a second later, and a reader of the
+    // screen must not take the answer for the table that is running now.
+    // The time it was asked is written with it, so that a reader knows how
+    // old it is.
+    @Published var theLastTableQuery: GatewayTableQuerySnapshot? = nil
+
+    private func loadLogLevelSetting() {
+        let stored = UserDefaults.standard.string(forKey: "logLevel")
+        logLevel = stored.flatMap { LogLevel.level(named: $0) } ?? .info
+        // the log of the app is held back by the same level as the log of
+        // the extension: the two logs are one log for the person who reads
+        // them
+        AppLog.theLevel = logLevel
+    }
+
+    // The level of the log is changed.
+    //
+    // The extension cannot be sent a message on a build that is not signed by
+    // a developer, so the level travels with the configuration of the tunnel
+    // and is read when the provider starts. That is why the tunnel is
+    // restarted here: a level that is not taken is not in force.
+    func setLogLevel(_ level: LogLevel) {
+        guard level != logLevel else { return }
+        logLevel = level
+        AppLog.theLevel = level
+        UserDefaults.standard.set(level.name, forKey: "logLevel")
+        addLog("INFO", L10n.f("The level of the log is now %@. The tunnel is restarted so that the extension takes it.", level.name))
+        // The dns proxy is a provider of its own, and it reads the level out
+        // of its own configuration when it starts: the configuration is
+        // written again here, or the dns proxy would start with the level
+        // that was chosen before and would take the log of the tunnel down
+        // with it - the level is one for the whole extension, and the two
+        // providers share it.
+        applyDNSProxy(from: "the level of the log")
+        restartTheTunnelForTheNewLevel()
+    }
+
+    // The tunnel goes down and comes up again, so that the extension reads
+    // the level of the log out of the configuration it is given.
+    //
+    // It is the same path the rule sync uses: the stop is asked for, the
+    // start waits for the tunnel to be really down, and a tunnel that the
+    // person stopped by hand is not started behind their back.
+    private func restartTheTunnelForTheNewLevel() {
+        guard !self.manualStop.isStopped else { return }
+        let session = tunnelSession
+        // The rules are not cleared here: the tunnel comes up again with the
+        // list of the rules of right now, and the table of the extension is
+        // replaced in one step when it comes up. A clear in between would
+        // leave the table empty while the tunnel is down.
+        stopTheTunnel(clearsTheRules: false) { [weak self] theStopWasIssued, theStopThatWasAskedFor in
+            guard let self = self else { return }
+            // The answer of this stop is the answer of something that is
+            // over: a start was asked for after it, or a tunnel came up after
+            // it. That start is not started again by this one.
+            guard theStopWasIssued, let theStopThatWasAskedFor else { return }
+            self.startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)
+        }
+    }
     
     func toggleTrafficLogging() {
         isTrafficLoggingEnabled.toggle()
@@ -639,6 +849,38 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The helper does the part that needs root, and the app asks it over a
     // unix socket.
     let gateway = GatewayController()
+
+    // How many times the app took a list of rules in since it started.
+    //
+    // It is counted at the places that really take a list in - a profile that
+    // is switched, a list that is restored from a profile, a list that is
+    // rewritten because a proxy or a chain is gone, and a list that the rules
+    // window wrote. The window remembers the number it read its list in, and
+    // it writes nothing when the number has moved on: a profile that was
+    // switched and switched back leaves a list that reads the same, and the
+    // comparison of the lists alone would let the window write over what the
+    // app took in in between.
+    let theGenerationsOfTheRules = RuleListGenerations()
+
+    // What became of the list of the rules that was given to the gateway the
+    // last time the rules changed in the window.
+    //
+    // It is the answer of the moment the list was given and it is not changed
+    // afterwards: the gateway may come up or go down later, and that says
+    // nothing about that list. It is cleared when the rules change without the
+    // window - a profile that is switched, a proxy or a chain that is taken
+    // away - because then it would be an answer about a list that is not the
+    // list of the window any more.
+    @Published private(set) var theLastChangeOfTheRulesOfTheGateway: TheAnswerOfTheGateway?
+
+    // The answer of the gateway about a list, and the list it is about.
+    struct TheAnswerOfTheGateway {
+        let change: GatewayRulesChange
+        // The list that was given to the gateway. The window shows the answer
+        // only while the list in the preferences is this list: a list that
+        // another program wrote in between is not the list of this answer.
+        let theListItIsAbout: [[String: Any]]
+    }
 
     // The traffic of the clients of the proxy server.
     //
@@ -902,13 +1144,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
         // the rules and the proxies of the app are what the traffic of the
         // network goes by
-        gateway.rules = localProxyRules()
-        gateway.proxies = proxyConfigs.map { config in
-            ProxyEndpoint(id: config.id, name: config.name, type: config.type,
-                          host: config.host, port: config.port,
-                          username: config.username, password: config.password)
-        }
-        gateway.chains = localProxyChains()
+        gateway.setTheConfiguration(rules: localProxyRules(),
+                                    proxies: gatewayProxyEndpoints(),
+                                    chains: localProxyChains())
         gateway.routeOptions = GatewayRouting.Options(routeSettings)
         // The dns of this app answers the queries of the terminals of the
         // network when the policy says the names are resolved from somewhere
@@ -929,6 +1167,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // traffic, so it reads the settings as they are.
     func updateGatewayRouteOptions(_ settings: RouteSettings) {
         gateway.routeOptions = GatewayRouting.Options(settings)
+        // The configuration that goes in is the configuration of the app now.
+        //
+        // The rules, the proxies and the chains may have changed since the
+        // last time, and they go in together: a table that names a proxy that
+        // is not in the set beside it would send the traffic of the network
+        // straight out.
+        gateway.setTheConfiguration(rules: localProxyRules(),
+                                    proxies: gatewayProxyEndpoints(),
+                                    chains: localProxyChains())
         gateway.apply()
     }
 
@@ -1075,7 +1322,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         stopServerTrafficTimer()
         localProxyServer.stop()
         localProxyRunning = false
-        localProxyClients = 0
+        activity.localProxyClients = 0
         serverFlows = []
         serverTotals = []
         publishTraffic()
@@ -1110,7 +1357,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let snapshot = localProxyServer.trafficSnapshot()
         serverFlows = snapshot.flows
         serverTotals = snapshot.totals
-        localProxyClients = localProxyServer.connectionCount
+        activity.localProxyClients = localProxyServer.connectionCount
         publishTraffic()
     }
 
@@ -1159,20 +1406,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The rules of the app, in the shape the server needs. A client on the
     // network has no program, so the rules that name one are of no use to it.
     private func localProxyRules() -> [EngineRule] {
-        let dicts = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
-        return dicts.map { dict in
-            let programs = (dict["processNames"] as? String ?? "")
-                .split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let hosts = (dict["targetHosts"] as? String ?? "")
-                .split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let ports = (dict["targetPorts"] as? String ?? "")
-                .split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            return EngineRule(action: dict["action"] as? String ?? "DIRECT",
-                              hosts: hosts, ports: ports,
-                              hasProgram: !programs.isEmpty,
-                              enabled: dict["enabled"] as? Bool ?? true,
-                              protocolMode: dict["protocol"] as? String ?? "BOTH")
-        }
+        return EngineRulesFromPreferences.rules(of: UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? [])
     }
 
     // The chains of the app, in the shape the rule engine needs them: the
@@ -1220,15 +1454,51 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
         // the rules, in one step: a list that is built rule by rule leaves a
         // gap in which the traffic that arrives matches half of the list
+        //
+        // The list is the one of right now, and it goes into the book of the
+        // changes like any other list. It is not the list that is the
+        // problem - it is the clear that comes with it: the clear empties the
+        // table of the extension, and a change of the rules window may have
+        // put its rules in while this list was on its way. The clear would
+        // take them away with it.
+        // The number of the change comes before the list is read: a change of
+        // the rules window that comes in between makes this list old before
+        // it is even sent, and the gate then stops it.
+        let change = ruleSyncBook.currentChange()
         let rules = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
-        RuleManager.applyRulesReporting(session: session, rules: rules) { [weak self] success, count, answer in
+        // The list that goes out is the list that has to be running, and the
+        // app waits for the line of the extension that says it is in.
+        self.rememberTheListThatHasToBeRunning()
+        let gate: RuleSyncGate = { [weak self] body in
+            guard let self = self else { return false }
+            return self.ruleSyncBook.runIfCurrent(change) { body() }
+        }
+        RuleManager.applyRulesReporting(session: session, rules: rules, gate: gate) { [weak self] outcome in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if success {
+                switch outcome {
+                case .theRulesAreIn(let count):
                     self.addLog("INFO", L10n.f("Rules sent to the extension: %@ rule(s)", "\(count)"))
-                } else {
-                    let reason = answer?["message"] as? String ?? L10n.t("Unknown error")
-                    self.addLog("ERROR", L10n.f("The extension did not take the rules: %@", reason))
+                case .theRulesWereRefused(let count, let skipped, let reason):
+                    self.addLog("WARN", L10n.f("The extension took %@ rule(s) and refused %@: %@",
+                                              "\(count)", "\(skipped)", reason ?? L10n.t("Unknown error")))
+                case .theTableRunsAnotherList:
+                    // The extension was asked what is in its table, and it
+                    // said: it is another list. That is a fact and not a
+                    // guess, and it is not the same as "the rules of before
+                    // are running".
+                    self.addLog("ERROR", L10n.t("The extension says that another list of rules is running, and not the one that was asked for"))
+                case .unconfirmed:
+                    // The message did not go through, so it says nothing about
+                    // the table of the extension. The fact about the table
+                    // comes from the extension itself, and it is said when it
+                    // comes.
+                    self.addLog("WARN", L10n.t("The message to the extension did not go through, so it says nothing about what the extension is running"))
+                case .theRulesWereLeftBehind:
+                    // A newer change took over: its list is the one that has to
+                    // be running, and this one is not it any more. Nothing is
+                    // asked of it.
+                    break
                 }
             }
         }
@@ -1367,6 +1637,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
         if let rules = d.array(forKey: profileRulesKey(activeProfile)), !rules.isEmpty {
             d.set(rules, forKey: "proxyRules")
+            // The list of the profile is the list the app works with now, so
+            // the next generation begins: a window that read the list before
+            // this must not write over it.
+            theGenerationsOfTheRules.aListWasTakenIn()
         }
         if let chains = d.data(forKey: profileChainsKey(activeProfile)), !chains.isEmpty {
             d.set(chains, forKey: "chains")
@@ -1500,6 +1774,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // that is being loaded.
         LoginItem.applyToSystem(LoginItem.isEnabled)
         if tunnelSession != nil {
+            // The rules of the profile are the ones that are running now, and
+            // the person did not make this change in the rules window. So it
+            // is a change of its own: it begins one, and it owns the mark of
+            // the restart. A change that only carries the rules along would
+            // not be allowed to ask for the restart while the window's change
+            // is the one that is running.
+            ruleSyncBook.beginChange()
             deliverChangeToExtension()
             sendTrafficLoggingToExtension(isTrafficLoggingEnabled)
             sendDNSPolicyToExtension()
@@ -1516,6 +1797,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         loadWorkingSet(from: name)
         activeProfile = name
         UserDefaults.standard.set(name, forKey: "activeProfile")
+        // The list of the profile that is active now is the list the app
+        // works with: the next generation begins, and a window that read the
+        // list of the profile before must not write over this one - not even
+        // when the two lists read the same, which they do when the person
+        // switches back.
+        theGenerationsOfTheRules.aListWasTakenIn()
+        // The answer about the gateway was about the list of the profile
+        // before, and it is not about the list of this one.
+        theLastChangeOfTheRulesOfTheGateway = nil
         applyActiveProfile()
     }
 
@@ -1723,6 +2013,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             }
             if changed {
                 UserDefaults.standard.set(saved, forKey: "proxyRules")
+                // The list the app works with is another list now, so the
+                // next generation begins: a window that read the list before
+                // must not write over this one.
+                theGenerationsOfTheRules.aListWasTakenIn()
+                // The answer about the gateway was about the list before.
+                theLastChangeOfTheRulesOfTheGateway = nil
+                // The list of the rules changed, and it changed without the
+                // rules window: the rules that used the chain are on DIRECT
+                // now. So this is a change of its own, and the list that is
+                // running has to be the new one.
+                ruleSyncBook.beginChange()
                 deliverChangeToExtension()
             }
         }
@@ -1756,6 +2057,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             }
             if changed {
                 UserDefaults.standard.set(saved, forKey: "proxyRules")
+                // The list the app works with is another list now, so the
+                // next generation begins: a window that read the list before
+                // must not write over this one.
+                theGenerationsOfTheRules.aListWasTakenIn()
+                // The answer about the gateway was about the list before.
+                theLastChangeOfTheRulesOfTheGateway = nil
+                // The list of the rules changed, and it changed without the
+                // rules window: the rules that used the proxy are on DIRECT
+                // now. So this is a change of its own, and the list that is
+                // running has to be the new one.
+                ruleSyncBook.beginChange()
                 deliverChangeToExtension()
             }
         }
@@ -2034,7 +2346,41 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // a tunnel that is set up by the system (and not by a message from the
         // app) has to know them too
         payload["routeOptions"] = routeOptionsInEffect.toDictionary()
-        return ["proxiroute": payload]
+        // The level of the log goes with the configuration of the tunnel.
+        //
+        // It cannot be sent as a message: a build that is not signed by a
+        // developer gets no message through to its own extension, and the
+        // level of the log has to work there as well.
+        var options: [String: Any] = ["proxiroute": payload]
+        options["logLevel"] = logLevel.name
+        return options
+    }
+
+    // The identity of the list of rules of the preferences of now.
+    //
+    // It is the list of the preferences, in the shape the extension reads it,
+    // and the identity is made of it in the same way as everywhere else: see
+    // rememberTheListThatHasToBeRunning(), which asks the extension about
+    // this very list.
+    private func identityOfTheListOfThePreferences() -> String {
+        let rules = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        return RuleListIdentity.identity(of: RuleManager.rulePayload(rules))
+    }
+
+    // The identity of the list of rules that goes in with the options of a
+    // start of the tunnel.
+    //
+    // It is read out of the options themselves, and not out of the
+    // preferences: it has to be the identity of the list that went in with
+    // this start, and not the identity of a list that is somewhere else. A
+    // list that was saved between the ask for the start and the tunnel being
+    // up is another list, and the tunnel of the start carries the one of the
+    // options.
+    private func identityOfTheListThatGoesIn(with options: [String: Any]?) -> String? {
+        guard let options,
+              let payload = options["proxiroute"] as? [String: Any],
+              let rules = payload["rules"] as? [[String: Any]] else { return nil }
+        return RuleListIdentity.identity(of: rules)
     }
 
     // Starts the proxy.
@@ -2052,10 +2398,22 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // macOS starts all the login items at the same moment, so the order in
     // which the app and the upstream come up cannot be set anywhere. Waiting
     // is the way out of it.
-    func startProxy() {
+    /// Starts the tunnel.
+    ///
+    /// - Parameter isARestart: the start is part of the restart of a tunnel
+    ///   that was already running. The mark of a tunnel that the person
+    ///   stopped by hand is not taken away then: the person may have stopped
+    ///   it while the restart was on its way, and the tunnel is not started
+    ///   again behind their back.
+    func startProxy(isARestart: Bool = false) {
         // The tunnel is wanted again, so the keeper must not fight the start
         // that is done here.
         tunnelStopRequested = false
+        // The mark of a stop by hand is taken away only when the start is not
+        // part of a restart: a restart that is on its way does not take it
+        // away, so the person who stopped the tunnel in the meantime is not
+        // overruled.
+        manualStop.wantedAgain(isARestart: isARestart)
         let endpoints = localUpstreamEndpoints()
         guard !endpoints.isEmpty else {
             startProxyNow()
@@ -2083,6 +2441,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func startProxyNow() {
         ensureNetworkConfiguration { manager in
             self.addLog("INFO", L10n.t("Configuration saved"))
+            AppLog.write("rule sync restart: the configuration is saved, the tunnel is started")
             self.reloadAndStartTunnel(manager: manager)
         }
     }
@@ -2747,6 +3106,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         if !policy.isEmpty { configuration["dnsPolicy"] = policy }
         let relays = dnsRelayEndpoints()
         if !relays.isEmpty { configuration["dnsRelays"] = relays }
+        // The dns proxy is a provider of its own, and it writes to the same
+        // log: the level of the log goes with its configuration as well.
+        configuration["logLevel"] = logLevel.name
         return configuration
     }
 
@@ -3058,6 +3420,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func theProviderIsNotThere() {
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
+        // The number of the answers of the provider at the moment the question
+        // goes out: an answer that comes in while the question is on its way
+        // means that this silence is not a silence in a row with the next one,
+        // and the book is told which number it was.
+        let answersBeforeTheQuestion = providerBook.answers
         // The generation of the entry of the dns proxy at the moment the
         // question goes out: the answer is compared with it when it comes
         // back.
@@ -3076,7 +3443,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 let darks = self.noteWhatTheMachineSaid(dark, from: .theProviderIsNotThere)
                 self.applyTheProviderDecision(self.providerBook.note(providerAnswers: false,
                                                                      machineHasAName: !dark,
-                                                                     darksInARow: darks))
+                                                                     darksInARow: darks,
+                                                                     answersBeforeTheQuestion: answersBeforeTheQuestion))
             }
         }
     }
@@ -3422,6 +3790,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         self.addLog("INFO", L10n.t("The provider of the DNS proxy is back. The entry is on, and the machine is asked whether it can get a name."))
                         self.askTheMachine(from: .theChanceOfTheProvider) { dark in
                             let darks = self.noteWhatTheMachineSaid(dark, from: .theChanceOfTheProvider)
+                            // The provider came back: the row of the silences
+                            // starts over, and the number of the answers goes
+                            // up, so that a silence that is on its way right
+                            // now is not counted over this answer.
+                            self.providerBook.noteTheProviderAnswered()
                             self.applyTheProviderDecision(self.providerBook.note(providerAnswers: true,
                                                                                  machineHasAName: !dark,
                                                                                  darksInARow: darks))
@@ -3447,6 +3820,26 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // failed" twelve seconds later. So the entry is opened again only when
     // the machine itself can get an answer.
     private func theProviderIsThere() {
+        // The provider answered: the row of the silences starts over.
+        //
+        // It is said here, before the question of the machine, and it is said
+        // whether the book is holding the entry off or not. The book is asked
+        // about the provider only while it holds the entry off - the answer
+        // of the provider comes to the book through the question of the
+        // machine, and that question is only asked while the entry is off -
+        // and so a provider that answered while the entry was on never came
+        // to the book at all.
+        //
+        // It was measured on this machine on the second of December 2026: the
+        // provider was silent for a moment while the extension was put back
+        // in place and the machine was in the dark, and that silence stayed
+        // in the row. The provider was stopped at 16:16:38 and the entry went
+        // off on that first silence of the stop - and the rule says two
+        // silences in a row.
+        //
+        // An answer is what breaks the row: a provider that answers is not a
+        // provider that is gone.
+        self.providerBook.noteTheProviderAnswered()
         guard providerBook.isHolding() else { return }
         guard !theMachineIsBeingAsked else { return }
         theMachineIsBeingAsked = true
@@ -3920,6 +4313,164 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
     }
 
+    // The notice says the tunnel is connected, and it may be the notice of a
+    // start that is over.
+    //
+    // A notice of a start that is not the one of now begins nothing: the
+    // attempt of the start of now is known the moment its token is handed out,
+    // and the notice of the attempt before must not take the round from the
+    // tunnel of the start of now. The object of the session does not tell the
+    // attempts apart - the same object may be given to both starts - so the
+    // attempt is what is asked.
+    //
+    // The list of the start is bound to the tunnel only when the round was
+    // begun for the attempt of that start. A tunnel that is told to be
+    // connected again is the tunnel that is up, and it carries the list it
+    // carried: nothing is bound again.
+    private func theTunnelCameUp(ofTheSession session: NETunnelProviderSession, token: Int) {
+        // What the notice may do is decided in one place, and the notice of a
+        // start that is not the one of now begins nothing: the tunnel of the
+        // start of now is read again there.
+        guard let begun = TheNoticesOfTheTunnel.aNoticeSaidTheTunnelIsUp(
+            ofTheSession: session, token: token,
+            theTokens: self.theTokensOfTheStarts,
+            theSilence: &self.theSilenceOfTheChannel.theSilence,
+            theList: &self.theListThatGoesInWithTheStart,
+            theTunnelOfNowIsUp: self.theSessionSaysThatTheTunnelIsUp) else { return }
+        // The round may be the one of the tunnel that was read again, and
+        // that tunnel is not the one of the notice: everything is done for the
+        // session of the round.
+        guard let theSessionOfTheRound = begun.session as? NETunnelProviderSession else { return }
+        self.theFirstComingUpOfTheTunnel(ofTheSession: theSessionOfTheRound, round: begun.round)
+    }
+
+    // Whether the session says that its tunnel is up, asked at this moment.
+    private func theSessionSaysThatTheTunnelIsUp(_ session: NSObject) -> Bool {
+        return (session as? NETunnelProviderSession)?.status == .connected
+    }
+
+    // Everything that belongs to the first coming up of a tunnel, after its
+    // round was begun. It is done once per tunnel and only here: a notice
+    // that says the tunnel is connected again is about the tunnel that is up,
+    // and the configuration and the rules were sent to it already.
+    private func theFirstComingUpOfTheTunnel(ofTheSession session: NETunnelProviderSession, round: Int) {
+        // The round is the one that was just begun, and everything that
+        // belongs to the first coming up of a tunnel follows - once: the
+        // handshake, the watch, the configuration, and the list of the start.
+        self.setupLogPolling(session: session, round: round)
+        self.theTunnelIsUp(session: session)
+        self.theListOfTheStartGoesToTheTunnel(session: session)
+    }
+
+    // Everything that belongs to the first coming up of a tunnel, after its
+    // round was begun. It is done once per tunnel and only here: a notice
+    // that says the tunnel is connected again is about the tunnel that is up,
+    // and the configuration and the rules were sent to it already.
+    private func theTunnelIsUp(session: NETunnelProviderSession) {
+        // The tunnel is up: the counter of the repairs goes back to
+        // zero, and a repair that is on its way is not needed any more.
+        tunnelRepairAttempts = 0
+        tunnelRepairInFlight = false
+        // The order of the start is written down here, so that it can
+        // be seen afterwards: the log of the agent and the log of the
+        // app are the same file, and the agent starts the app at the
+        // login. What the person sees in it is when the app was
+        // there and when the traffic of the machine was taken over.
+        AppLog.write("the tunnel is up, the traffic of the machine is proxied")
+        UpstreamWait.appendLoginLog("the tunnel is up, the traffic of the machine is proxied")
+        // The list that goes with the start of the tunnel is the one of right
+        // now, and the app waits for the line of the extension that says that
+        // it is in the table.
+        rememberTheListThatHasToBeRunning()
+        // The DNS proxy entry is looked at here, and it is not written
+        // again unless it is off or it points at another extension.
+        //
+        // It used to be written again on every start of the tunnel, and
+        // that is what broke it: the entry names the extension, and
+        // the system stops every provider of an extension whose
+        // configuration it writes again - the tunnel as well. The
+        // tunnel was down right after it came up, and nothing brought
+        // it back.
+        ensureDNSProxyEntry()
+        if !proxyConfigs.isEmpty {
+            sendProxyConfigsToExtension(session: session)
+        }
+    }
+
+    // The list that goes with the start of the tunnel. It is sent once per
+    // tunnel, and only here.
+    //
+    // It goes into the book of the changes like any other list: the clear
+    // that comes with it empties the table of the extension, and a change of
+    // the rules window may have put its rules in while this list was on its
+    // way.
+    //
+    // It is not sent when the channel has answered nothing for a row of
+    // tunnels: the message would be handed over and never answered.
+    //
+    // It is not sent only then. The list that went in with the start of this
+    // tunnel is the list of the preferences of now, and the two are told
+    // apart by their identity: a list that was saved between the ask for the
+    // start and the tunnel being up is another list, and a tunnel that the
+    // system brought up on its own carries no list of the app at all. Both
+    // are sent over the channel like any other list.
+    //
+    // The handshake of this tunnel has not said anything yet, so the row does
+    // not include the tunnel of now, and the first tunnel after the app
+    // started always sends.
+    private func theListOfTheStartGoesToTheTunnel(session: NETunnelProviderSession) {
+        if channelSilence.holdsTheRuleSync,
+           theListThatGoesInWithTheStart.theListOfNowIsTheOneThatWentIn(
+               identityOfNow: identityOfTheListOfThePreferences()) {
+            AppLog.write(channelSilence.theLineOfTheStart(), level: "WARN")
+        } else {
+            let change = ruleSyncBook.currentChange()
+            let gate: RuleSyncGate = { [weak self] body in
+                guard let self = self else { return false }
+                return self.ruleSyncBook.runIfCurrent(change) { body() }
+            }
+            RuleManager.loadRulesFromUserDefaults(session: session, gate: gate) { outcome in
+                if case .theRulesAreIn(let count) = outcome, count > 0 {
+                    self.addLog("INFO", L10n.f("Loaded %@ rule(s) from local storage", "\(count)"))
+                }
+            }
+        }
+    }
+
+    // The notice says the tunnel is down.
+    //
+    // What it may do is decided in one place: the round of the tunnel of this
+    // session is ended, the list of the attempt whose tunnel went down is not
+    // running any more, and the tunnel of the attempt of now is read again -
+    // its own notice was about the tunnel that was up before, and it is not
+    // going to come again.
+    private func theTunnelWentDown(ofTheSession session: NETunnelProviderSession) {
+        guard let begun = TheNoticesOfTheTunnel.aNoticeSaidTheTunnelIsDown(
+            ofTheSession: session,
+            theTokens: self.theTokensOfTheStarts,
+            theSilence: &self.theSilenceOfTheChannel.theSilence,
+            theList: &self.theListThatGoesInWithTheStart,
+            theTunnelOfNowIsUp: self.theSessionSaysThatTheTunnelIsUp) else { return }
+        guard let theSessionOfTheRound = begun.session as? NETunnelProviderSession else { return }
+        self.theFirstComingUpOfTheTunnel(ofTheSession: theSessionOfTheRound, round: begun.round)
+    }
+
+    // The tunnel of the attempt of now is read again, and it is said to be up
+    // when it is up.
+    //
+    // This is the one place that asks for it besides the notices: the attempt
+    // of now is written on the main queue after the start was asked for, and
+    // the tunnel may be up before that.
+    private func theTunnelOfTheStartOfNowIsReadAgain() {
+        guard let begun = TheNoticesOfTheTunnel.theTunnelOfNowIsReadAgain(
+            theTokens: self.theTokensOfTheStarts,
+            theSilence: &self.theSilenceOfTheChannel.theSilence,
+            theList: &self.theListThatGoesInWithTheStart,
+            theTunnelOfNowIsUp: self.theSessionSaysThatTheTunnelIsUp) else { return }
+        guard let theSessionOfTheRound = begun.session as? NETunnelProviderSession else { return }
+        self.theFirstComingUpOfTheTunnel(ofTheSession: theSessionOfTheRound, round: begun.round)
+    }
+
     private func reloadAndStartTunnel(manager: NETransparentProxyManager) {
         manager.loadFromPreferences { [weak self] loadError in
             guard let self = self else { return }
@@ -3931,69 +4482,158 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
             guard let session = manager.connection as? NETunnelProviderSession else { return }
 
-            // register before startTunnel so we can't miss a fast .connected transition
-            // remove the observer the moment it fires in oneshot to avoid configuring twice
-            var observer: NSObjectProtocol?
-            observer = NotificationCenter.default.addObserver(
-                forName: .NEVPNStatusDidChange,
-                object: session,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self = self, session.status == .connected else { return }
-                if let obs = observer { NotificationCenter.default.removeObserver(obs) }
-                observer = nil
+            // The person stopped the tunnel in the meantime - the app is going
+            // away, or the switch was pressed. It is not started again behind
+            // their back.
+            //
+            // The asking of the mark and the start of the tunnel are one thing,
+            // under one lock: a stop that comes in between must not let the
+            // start go out. The callback of the system comes on a thread of
+            // its own, and the stop of the person comes on another one, so
+            // without the lock the two could pass each other and the tunnel
+            // would come up behind the back of the person who stopped it.
+            var theTunnelWasStarted = false
+            self.manualStop.runIfNotStoppedByHand {
+                theTunnelWasStarted = true
 
-                self.setupLogPolling(session: session)
-                // The tunnel is up: the counter of the repairs goes back to
-                // zero, and a repair that is on its way is not needed any more.
-                self.tunnelRepairAttempts = 0
-                self.tunnelRepairInFlight = false
-                // The order of the start is written down here, so that it can
-                // be seen afterwards: the log of the agent and the log of the
-                // app are the same file, and the agent starts the app at the
-                // login. What the person sees in it is when the app was
-                // there and when the traffic of the machine was taken over.
-                AppLog.write("the tunnel is up, the traffic of the machine is proxied")
-                UpstreamWait.appendLoginLog("the tunnel is up, the traffic of the machine is proxied")
-                // The DNS proxy entry is looked at here, and it is not written
-                // again unless it is off or it points at another extension.
+                // This is a new attempt of the start of the tunnel, and the
+                // identity of the list that went in with the attempt before
+                // is of no use to it.
                 //
-                // It used to be written again on every start of the tunnel, and
-                // that is what broke it: the entry names the extension, and
-                // the system stops every provider of an extension whose
-                // configuration it writes again - the tunnel as well. The
-                // tunnel was down right after it came up, and nothing brought
-                // it back.
-                self.ensureDNSProxyEntry()
-                if !self.proxyConfigs.isEmpty {
-                    self.sendProxyConfigsToExtension(session: session)
+                // The token of the attempt is handed out here, in the moment
+                // the start is asked for: the answer of the system comes
+                // late, and a late answer of an attempt that is over must
+                // write nothing for the attempt of now.
+                let token = self.theTokensOfTheStarts.theStartIsAskedFor(ofTheSession: session)
+                DispatchQueue.main.async {
+                    self.theListThatGoesInWithTheStart.aStartIsBeingMade(withTheToken: token)
+                    // The tunnel of this start may be up already - the start
+                    // was asked for on a thread of the system, and the notice
+                    // that says it is up comes on the main queue, which may
+                    // have got to it before this. A round is not begun for a
+                    // tunnel before the attempt is written - the list of the
+                    // start could not be bound to it - so the tunnel is read
+                    // again here, and this is where it gets its round.
+                    self.theTunnelOfTheStartOfNowIsReadAgain()
                 }
-                
-                RuleManager.loadRulesFromUserDefaults(session: session) { success, count in
-                    if success && count > 0 {
-                        self.addLog("INFO", L10n.f("Loaded %@ rule(s) from local storage", "\(count)"))
+
+                // The status of the tunnel is watched from here on.
+                //
+                // The observer is registered before the start is asked for, so
+                // that a tunnel that comes up at once is not missed. It is not
+                // taken away when the tunnel comes up: the tunnel goes down
+                // and comes up again now and then, and the tunnel of the
+                // second time is a tunnel of its own - a new round, a new
+                // handshake, and a list that goes over the channel like any
+                // other list.
+                //
+                // The token of the attempt is carried by it: an observer of an
+                // attempt that is over writes nothing.
+                let observer = NotificationCenter.default.addObserver(
+                    forName: .NEVPNStatusDidChange,
+                    object: session,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self = self else { return }
+                    // The tunnel is down. The round of it is over at once, and
+                    // the list that went in with it is not running any more.
+                    //
+                    // The notice of the system comes at once, and the keeper
+                    // looks at the tunnel every ten seconds: in the window in
+                    // between, a callback of the handshake of the tunnel of
+                    // before can still write the state of the channel and the
+                    // count of the silent tunnels.
+                    //
+                    // The round is ended without asking the token. The notice
+                    // is about the session, and the status is read now: a
+                    // session that is down has no tunnel of the app up,
+                    // whatever attempt is the one of now. An observer of an
+                    // attempt that is over sees the same session and ends the
+                    // round just as well - otherwise a tunnel that goes down
+                    // while another start is being asked for would keep its
+                    // round, and a callback of its handshake would still
+                    // write the count of the silent tunnels.
+                    //
+                    // The round that is ended is the one of the tunnel of
+                    // this session. A session that is not the one of the
+                    // tunnel that is up says nothing about it: the tunnel
+                    // that is up goes on, and its round is not ended by a
+                    // notice of a session that carries no tunnel of the app.
+                    if session.status == .disconnected || session.status == .invalid {
+                        self.theTunnelWentDown(ofTheSession: session)
+                        return
                     }
+                    guard session.status == .connected else { return }
+                    self.theTunnelCameUp(ofTheSession: session, token: token)
+                }
+                // The observers of the attempts that are over are taken away,
+                // unless the tunnel that is up belongs to their session: the
+                // observer of that session is the one that sees the tunnel
+                // that is up go down. The session of an attempt is not always
+                // the object of the session of the attempt before - the
+                // managers are loaded again for every start - so the observer
+                // of the attempt before may be the only one that gets the
+                // notice of the tunnel that is up.
+                DispatchQueue.main.async {
+                    let theSessionThatSaidItIsUp = self.channelSilence.theSessionThatSaidItIsUp
+                    self.tunnelStatusObservers.removeAll { entry in
+                        if self.channelSilence.aTunnelIsUp,
+                           ObjectIdentifier(entry.session) == theSessionThatSaidItIsUp { return false }
+                        NotificationCenter.default.removeObserver(entry.observer)
+                        return true
+                    }
+                    self.tunnelStatusObservers.append((observer: observer, session: session))
+                }
+
+                do {
+                    DispatchQueue.main.async { self.watchTunnelStart(session: session, token: token) }
+                    // The rules and the proxy list go with the start of the tunnel. The
+                    // system hands them to the extension, and they never touch a file:
+                    // the provider channel is the normal way, but the system checks that
+                    // channel against the app's signature, and a build that is not signed
+                    // by a developer never gets a message through. Then the extension has
+                    // no rules at all and proxies nothing.
+                    let options = self.tunnelStartOptions()
+                    // The identity of the list that goes in with this start is read
+                    // out of the options themselves, so that it is the identity of
+                    // the list that went in with this start.
+                    let identityOfTheListThatGoesIn = self.identityOfTheListThatGoesIn(with: options)
+                    try session.startTunnel(options: options)
+                    // The start went through: the list that went in with it is
+                    // remembered, and it is remembered for this start only.
+                    //
+                    // The token says which start it was: a start that is over
+                    // writes nothing, and the list of the attempt of now is
+                    // not the list of the attempt before.
+                    DispatchQueue.main.async {
+                        if self.theListThatGoesInWithTheStart.isTheStartOfNow(token) {
+                            self.theListThatGoesInWithTheStart.theStartWentThrough(
+                                withTheIdentityOf: identityOfTheListThatGoesIn)
+                        }
+                    }
+                    AppLog.write("rule sync restart: the tunnel was asked to start")
+                    DispatchQueue.main.async {
+                        self.isProxyActive = true
+                        self.addLog("INFO", L10n.t("Proxy tunnel started"))
+                    }
+                } catch {
+                    // The start did not go through: nothing went in with it, and
+                    // no tunnel of the app is carrying the list.
+                    //
+                    // A start that is over writes nothing: the list that went
+                    // in with the attempt of now stays what it is.
+                    DispatchQueue.main.async {
+                        if self.theListThatGoesInWithTheStart.isTheStartOfNow(token) {
+                            self.theListThatGoesInWithTheStart.theStartDidNotGoThrough()
+                        }
+                    }
+                    DispatchQueue.main.async { self.tunnelStartPending = false }
+                    AppLog.write("rule sync restart: the tunnel did not start: \(error.localizedDescription)")
+                    self.addLog("ERROR", L10n.f("Failed to start tunnel: %@", error.localizedDescription))
                 }
             }
-
-            do {
-                DispatchQueue.main.async { self.watchTunnelStart(session: session) }
-                // The rules and the proxy list go with the start of the tunnel. The
-                // system hands them to the extension, and they never touch a file:
-                // the provider channel is the normal way, but the system checks that
-                // channel against the app's signature, and a build that is not signed
-                // by a developer never gets a message through. Then the extension has
-                // no rules at all and proxies nothing.
-                try session.startTunnel(options: self.tunnelStartOptions())
-                DispatchQueue.main.async {
-                    self.isProxyActive = true
-                    self.addLog("INFO", L10n.t("Proxy tunnel started"))
-                }
-            } catch {
-                if let obs = observer { NotificationCenter.default.removeObserver(obs) }
-                observer = nil
-                DispatchQueue.main.async { self.tunnelStartPending = false }
-                self.addLog("ERROR", L10n.f("Failed to start tunnel: %@", error.localizedDescription))
+            if !theTunnelWasStarted {
+                AppLog.write("rule sync restart: the tunnel was not started: the person stopped it")
             }
         }
     }
@@ -4001,7 +4641,25 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // a start that macOS stops again at once, or that never finishes, is reported with the reason macOS
     // recorded. the first time, the saved network configuration is removed and created again, a bad one
     // is the usual cause. the second time the user gets the steps to do by hand.
-    private func watchTunnelStart(session: NETunnelProviderSession) {
+    //
+    // The token of the attempt is carried by the watch: the watch of an
+    // attempt that is over asks nothing, and it fails nothing.
+    // Whether the repair of the attempt that failed may go on, asked at the
+    // moment of the caller - on the main queue, where the notices of the
+    // tunnel come.
+    private func theRepairMayStillGoOn(_ theAttemptThatFailed: Int,
+                                       theNumberOfTheTunnelWhenItFailed: Int) -> Bool {
+        return theTokensOfTheStarts.askUnderTheLock { theLastTokenHandedOut, _ in
+            TheAnswerOfAnOlderStart.theRepairMayGoOn(
+                theLastTokenHandedOut: theLastTokenHandedOut,
+                theAttemptThatFailed: theAttemptThatFailed,
+                aTunnelIsUp: channelSilence.aTunnelIsUp,
+                theNumberOfTheTunnelWhenItFailed: theNumberOfTheTunnelWhenItFailed,
+                theNumberOfTheTunnelThatIsUp: channelSilence.theNumberOfTheTunnelThatIsUp)
+        }
+    }
+
+    private func watchTunnelStart(session: NETunnelProviderSession, token: Int) {
         tunnelStartPending = true
         tunnelWatchdog?.cancel()
         if let old = tunnelFailureObserver { NotificationCenter.default.removeObserver(old) }
@@ -4015,30 +4673,95 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.tunnelStartPending = false
                 self.tunnelWatchdog?.cancel()
             case .disconnected, .invalid:
-                if sawConnecting { self.tunnelStartFailed(session: session, why: L10n.t("The tunnel stopped before it was ready")) }
+                // The watch of an attempt that is over fails nothing: the
+                // list that went in with the attempt of now stays what it
+                // is, and the round of the tunnel of now is not the round of
+                // the tunnel of before.
+                if sawConnecting, self.theListThatGoesInWithTheStart.isTheStartOfNow(token) {
+                    self.tunnelStartFailed(session: session, theAttemptThatFailed: token,
+                                           why: L10n.t("The tunnel stopped before it was ready"))
+                }
             default:
                 break
             }
         }
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self = self, self.tunnelStartPending, session.status != .connected else { return }
-            self.tunnelStartFailed(session: session, why: L10n.t("The tunnel did not start in 30 seconds"))
+            AppLog.write("rule sync restart: the tunnel did not start in 30 seconds")
+            // The watch of an attempt that is over fails nothing.
+            if self.theListThatGoesInWithTheStart.isTheStartOfNow(token) {
+                self.tunnelStartFailed(session: session, theAttemptThatFailed: token,
+                                       why: L10n.t("The tunnel did not start in 30 seconds"))
+            }
         }
         tunnelWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: watchdog)
     }
 
-    private func tunnelStartFailed(session: NETunnelProviderSession, why: String) {
+    //
+    // The repair that the failure asks for is bound to the attempt that
+    // failed. Its answers come back later, and a start may have been asked
+    // for in between - or a tunnel may have come up: the repair takes the
+    // saved network configuration out of the system and asks for the
+    // extension again, and that stops a tunnel that is up. So it is asked,
+    // before every step, whether nothing came after the attempt that failed.
+    private func tunnelStartFailed(session: NETunnelProviderSession, theAttemptThatFailed: Int, why: String) {
         guard tunnelStartPending else { return }
         tunnelStartPending = false
         tunnelWatchdog?.cancel()
+        // The start of the tunnel was given up on: no tunnel of it ever came
+        // up, so nothing went in with it. A tunnel that the system brings up
+        // later carries no list of the app, and the list is sent to it.
+        theListThatGoesInWithTheStart.theStartDidNotGoThrough()
+        // The round of the tunnel of before is over as well: a callback of it
+        // that comes late is not allowed to write anything. A tunnel that is
+        // up is not touched: the start that was given up on says nothing
+        // about the tunnel that is up, and the callbacks of the handshake of
+        // the tunnel that is up still count.
+        channelSilence.theRoundIsOverUnlessATunnelIsUp()
         // The repair that led to this start is over: it did not work, and the
         // keeper is allowed to try again later.
         tunnelRepairInFlight = false
+        // Nothing that came after the attempt that failed may be touched by
+        // the repair: no start that was asked for since, and no tunnel that
+        // came up since. The question and the work are done under the lock of
+        // the tokens, so that a start that is asked for in between waits.
+        let theNumberOfTheTunnelWhenItFailed = channelSilence.theNumberOfTheTunnelThatIsUp
+        // The question is asked with the lock of the tokens held, and the work
+        // is done under the same lock: a start that is asked for while the
+        // work is going on waits for it, and its token is handed out after.
+        func runIfTheRepairMayGoOn(_ work: () -> Void) -> Bool {
+            var itWent = false
+            theTokensOfTheStarts.runUnderTheLock {
+                guard TheAnswerOfAnOlderStart.theRepairMayGoOn(
+                    theLastTokenHandedOut: theTokensOfTheStarts.theLastTokenHandedOutByTheHolder,
+                    theAttemptThatFailed: theAttemptThatFailed,
+                    aTunnelIsUp: channelSilence.aTunnelIsUp,
+                    theNumberOfTheTunnelWhenItFailed: theNumberOfTheTunnelWhenItFailed,
+                    theNumberOfTheTunnelThatIsUp: channelSilence.theNumberOfTheTunnelThatIsUp) else { return }
+                work()
+                itWent = true
+            }
+            return itWent
+        }
+        guard runIfTheRepairMayGoOn({}) else {
+            AppLog.write("rule sync restart: the start did not go through, and a start or a tunnel came after it: the tunnel that is up is watched as it was")
+            return
+        }
         isProxyActive = false
         TunnelRepair.lastDisconnectReason(session) { [weak self] reason in
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                // A tunnel may have come up while the reason was asked for. The
+                // repair takes the saved network configuration out of the
+                // system and asks for the extension again, and that stops a
+                // tunnel that is up - so it is asked again here, at the moment
+                // the answer came back.
+                guard self.theRepairMayStillGoOn(theAttemptThatFailed,
+                                                 theNumberOfTheTunnelWhenItFailed: theNumberOfTheTunnelWhenItFailed) else {
+                    AppLog.write("rule sync restart: a start or a tunnel came up while the reason of the start that failed was asked for, so the repair does nothing")
+                    return
+                }
                 self.addLog("ERROR", L10n.f("%@. macOS says: %@", why, reason))
                 // macOS bound the tunnel to an extension whose app is gone.
                 //
@@ -4095,15 +4818,33 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                         // is yes: the extension goes into the system again.
                         self.extensionCleanedUp = true
                         self.addLog("INFO", L10n.t("The saved network configuration points at an extension that macOS has terminated. It is removed and written again, so that it points at the extension of this build."))
-                        TunnelRepair.removeSavedConfigurations(extensionIdentifier: self.extensionIdentifier) { summary in
-                            DispatchQueue.main.async {
-                                self.addLog("INFO", summary)
-                                // the extension is asked for again: the records that
-                                // were taken out are gone, so the one that is
-                                // installed now is the only one
-                                self.installAndStartProxy()
-                                self.applyDNSProxy(from: "the repair")
+                        // The configurations are taken out only when nothing
+                        // came after the attempt that failed. The question is
+                        // asked again when they are gone: the records take a
+                        // while, and a start or a tunnel may come in between.
+                        let theRemovalWasAsked = runIfTheRepairMayGoOn {
+                            TunnelRepair.removeSavedConfigurations(
+                                extensionIdentifier: self.extensionIdentifier,
+                                runIfItMayRemove: { removal in
+                                    runIfTheRepairMayGoOn(removal)
+                                }) { summary in
+                                DispatchQueue.main.async {
+                                    guard self.theRepairMayStillGoOn(theAttemptThatFailed,
+                                                                     theNumberOfTheTunnelWhenItFailed: theNumberOfTheTunnelWhenItFailed) else {
+                                        AppLog.write("rule sync restart: a start or a tunnel came up while the saved configurations were taken out, so the repair does nothing")
+                                        return
+                                    }
+                                    self.addLog("INFO", summary)
+                                    // the extension is asked for again: the records that
+                                    // were taken out are gone, so the one that is
+                                    // installed now is the only one
+                                    self.installAndStartProxy()
+                                    self.applyDNSProxy(from: "the repair")
+                                }
                             }
+                        }
+                        if !theRemovalWasAsked {
+                            AppLog.write("rule sync restart: a start or a tunnel came up before the saved configurations were taken out, so the repair does nothing")
                         }
                         return
                     }
@@ -4121,12 +4862,30 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 }
                 self.tunnelRepairTried = true
                 self.addLog("INFO", L10n.t("Removing the saved network configuration and creating a new one. macOS may ask you to allow it again"))
-                TunnelRepair.removeSavedConfigurations(extensionIdentifier: self.extensionIdentifier) { summary in
-                    DispatchQueue.main.async {
-                        self.addLog("INFO", summary)
-                        self.startProxy()
-                        self.applyDNSProxy(from: "the repair")
+                // Bound to the attempt that failed like the repair above: the
+                // configurations are taken out only while nothing came after
+                // that attempt, and the extension is asked for again only
+                // when nothing came while they were taken out.
+                let theRemovalWasAsked = runIfTheRepairMayGoOn {
+                    TunnelRepair.removeSavedConfigurations(
+                        extensionIdentifier: self.extensionIdentifier,
+                        runIfItMayRemove: { removal in
+                            runIfTheRepairMayGoOn(removal)
+                        }) { summary in
+                        DispatchQueue.main.async {
+                            guard self.theRepairMayStillGoOn(theAttemptThatFailed,
+                                                             theNumberOfTheTunnelWhenItFailed: theNumberOfTheTunnelWhenItFailed) else {
+                                AppLog.write("rule sync restart: a start or a tunnel came up while the saved configurations were taken out, so the repair does nothing")
+                                return
+                            }
+                            self.addLog("INFO", summary)
+                            self.startProxy()
+                            self.applyDNSProxy(from: "the repair")
+                        }
                     }
+                }
+                if !theRemovalWasAsked {
+                    AppLog.write("rule sync restart: a start or a tunnel came up before the saved configurations were taken out, so the repair does nothing")
                 }
             }
         }
@@ -4134,78 +4893,365 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     
     // The completion is called when the tunnel is down. A caller that starts a
     // tunnel again waits for it, so the two do not run into each other.
+    // The tunnel was stopped by hand: the app is going away, or the person
+    // stopped it. A restart that is on its way does not start it again
+    // behind the back of the person who stopped it.
+    //
+    // The mark is in a thing of its own, because it is asked in two places
+    // and one of them is right before the start of the tunnel: the asking of
+    // it and the start have to be one thing, or a stop that comes in between
+    // lets the tunnel start behind the back of the person who stopped it.
+    private let manualStop = ManualStop()
+
     func stopProxy(completion: (() -> Void)? = nil) {
-        stopDNSCheckTimer()
-        // The tunnel goes down. This is the way the app goes away, so the
-        // app does not change what it does for the machine: the entry of the
-        // dns proxy stays as it is, and the provider is still asked.
+        manualStop.stoppedByHand()
+        stopTheTunnel(completion: { _, _ in completion?() })
+    }
+
+    // The same, without the mark: this is the way the tunnel goes down when
+    // it is about to come up again, and that is not a stop by hand.
+    // The completion is called with true when the tunnel was asked to stop,
+    // and with false when the answer of this stop is the answer of something
+    // that is over: a start was asked for after it, or a tunnel came up after
+    // it. A caller that starts the tunnel again goes on only when the stop
+    // was issued.
+    //
+    // A stop by hand and an automatic stop are told apart. A stop by hand is
+    // the person's: it is never overtaken, and it does what it does whatever
+    // came after it. An automatic stop - the way the tunnel goes down before
+    // it comes up again - is the stop of the tunnel of now only while nothing
+    // came after it, and its answer does nothing when something did. The mark
+    // of the stop by hand is not what lets an automatic stop through: a stop
+    // that was overtaken stays overtaken, whatever the person did since.
+    private func stopTheTunnel(clearsTheRules: Bool = true,
+                               completion: ((_ theStopWasIssued: Bool, _ theStopThatWasAskedFor: TheStopThatWasAskedFor?) -> Void)? = nil) {
+        let theStopIsByHand = manualStop.isStopped
+        // What says whether this stop is still the stop of the tunnel of now.
+        // The answer of the stop comes later, and a start may have been asked
+        // for in between, or a tunnel may have come up in between: the tunnel
+        // of that start is not the tunnel that this stop was asked for, and it
+        // is not stopped by the answer of this stop. The object of the session
+        // does not tell the two apart - the same object may be given to both
+        // starts - so what tells them apart is the token, the attempt and the
+        // number of the tunnel that is up.
         //
-        // Nothing is said about it: the line of the tunnel going down is said
-        // where the app sees that the tunnel is down.
-        _ = whenTheTunnelIsDown.theTunnelWentDown()
-        // The app asked for the tunnel to be stopped, so the keeper must not
-        // bring it back.
-        tunnelStopRequested = true
-        stopTunnelKeeper()
-        guard let session = tunnelSession else {
-            isProxyActive = false
-            logTimer?.invalidate()
-            logTimer = nil
-            completion?()
+        // A stop by hand is excused from the one mismatch that the asking of
+        // it makes itself: the tunnel that is up is the tunnel of the attempt
+        // before, because a start of the restart is on its way - its token
+        // was handed out, but its tunnel did not come up. The tunnel that is
+        // up is the tunnel the person wants down, and the attempt of the
+        // start that is on its way is taken away by the stop itself. From
+        // everything else the stop by hand is bound to the value like any
+        // other stop: a start that was asked for after it, or a tunnel that
+        // came up after it, overtakes it.
+        //
+        // The value is captured once, here, and the same one is what the gate
+        // of the stop asks and what the caller that waits for the tunnel to be
+        // down asks: a start that was asked for after it overtakes both.
+        let theStopThatWasAskedFor = TheStopThatWasAskedFor.ofNow(theTokensOfTheStarts,
+                                                                    theNumberOfTheTunnelThatIsUp: {
+            self.channelSilence.theNumberOfTheTunnelThatIsUp
+        }, theAttemptOfTheTunnelThatIsUp: {
+            self.channelSilence.theAttemptOfTheTunnelThatIsUp
+        })
+        // The session of the tunnel as it is at the asking of the stop is read
+        // here, together with the value above and before any gate is asked,
+        // and it is this one value that the clearing and the stopping look at:
+        // a tunnel that took over later does not change what was read here.
+        // The value is the session of now, and it may be no session at all:
+        // when a stop was asked for before this one, the stopping of that one
+        // cleared it, and this stop finds nothing to ask. That the value is no
+        // session does not say that the tunnel is down: the request to stop
+        // has gone out under the stop that was asked for first, and whether
+        // the tunnel is down is said by its session.
+        let theSessionOfTheStop = tunnelSession
+        // The question and the work are done under one lock, so that a start
+        // that is asked for in between waits for the work.
+        //
+        // Every gate of the stop asks the same one value that was captured
+        // above. A stop by hand is excused from the one mismatch that the
+        // asking of it makes itself - the tunnel that is up is the tunnel of
+        // the attempt before, because a start of the restart is on its way -
+        // and from nothing else: a start that was asked for after it, or a
+        // tunnel that came up after it, overtakes it all the same. An
+        // automatic stop is bound to the value, and a start or a tunnel that
+        // came after it overtakes it.
+        //
+        // The gate is built by the one maker of gates, theGateOfTheStop of
+        // the tokens: it captures the stop's snapshot, the by-hand mark and
+        // the two objects - the tokens and the box of the silence - and it
+        // never captures the ViewModel. The closures of the clearing outlive
+        // this call, and a strong capture of the ViewModel in them would be
+        // a capture of memory that is already going: the stop can be asked
+        // for from deinit, and a strong reference built while the object
+        // deinits does not keep it alive - the trap can come when the deinit
+        // returns, before any callback of the clearing ever runs. Under the
+        // lock the number is read the way it was read before: the gate of a
+        // stop that was asked for is refused by a start or a tunnel that
+        // came after it, exactly as before.
+        let runIfTheStopIsStillTheStopOfNow = theTokensOfTheStarts.theGateOfTheStop(
+            theStop: theStopThatWasAskedFor,
+            theStopIsByHand: theStopIsByHand,
+            theSilenceBox: theSilenceOfTheChannel)
+
+        // The state of the app that belongs to the stop is written inside the
+        // gate, under the same lock as the question - the first gate and the
+        // one the clearing and the stopping ask are the same gate: a stop that
+        // was overtaken changes nothing at all, and the keeper of the tunnel
+        // that took over goes on, and the tunnel that took over is not marked
+        // as asked to stop. A stop by hand comes through the gate like any
+        // other stop; what it is excused from is said by the gate.
+        func theTunnelIsAskedToStop() {
+            stopDNSCheckTimer()
+            // The tunnel goes down. This is the way the app goes away, so the
+            // app does not change what it does for the machine: the entry of
+            // the dns proxy stays as it is, and the provider is still asked.
+            //
+            // Nothing is said about it: the line of the tunnel going down is
+            // said where the app sees that the tunnel is down.
+            _ = whenTheTunnelIsDown.theTunnelWentDown()
+            // The app asked for the tunnel to be stopped, so the keeper must
+            // not bring it back.
+            tunnelStopRequested = true
+            stopTunnelKeeper()
+            // The attempt of the register is over, and it may not be written
+            // to the list of the start yet: the start is asked for on a thread
+            // of the system, and a stop that comes before the main queue wrote
+            // the attempt is about the attempt of the register.
+            //
+            // The attempt that is taken away is the attempt of the register
+            // that was captured when the stop was asked for, and not the one
+            // that the lock says now: a start that came after the stop is the
+            // start of the tunnel that took over, and its attempt is not
+            // taken away by the stop of the tunnel that went before it.
+            theListThatGoesInWithTheStart.theAttemptOfTheRegisterIsOver(theStopThatWasAskedFor.theLastTokenHandedOut)
+        }
+        if !runIfTheStopIsStillTheStopOfNow(theTunnelIsAskedToStop) {
+            AppLog.write("rule sync restart: a start or a tunnel came after a stop was asked for, so the stop does nothing")
+            completion?(false, theStopThatWasAskedFor)
             return
         }
 
-        clearExtensionMemory(session: session) { [weak self] in
+        guard let session = theSessionOfTheStop else {
+            // There is no session to ask, so no stop was issued to a tunnel.
+            // A caller that starts the tunnel again is told that: it is not
+            // started behind the back of a start that came after this stop.
+            isProxyActive = false
+            logTimer?.invalidate()
+            logTimer = nil
+            completion?(false, theStopThatWasAskedFor)
+            return
+        }
+
+        // The tunnel of now is going down: the list that went in with it is
+        // not running any more, and the round of it is over. A callback of
+        // the handshake of it that comes late is not allowed to write the
+        // count or the state of the channel.
+        //
+        // The round is ended here and the tunnel is not said to be down: the
+        // stop is a request, and a tunnel that was asked to stop may be up
+        // still. Whether it is down is said by its session, and until then a
+        // notice that says the tunnel is connected again is about the tunnel
+        // that is up - one tunnel, one handshake.
+        if runIfTheStopIsStillTheStopOfNow({
+            theListThatGoesInWithTheStart.theTunnelIsGone()
+            channelSilence.theRoundIsOver()
+        }) == false {
+            // A start or a tunnel came after this stop: the stop is the stop
+            // of something that is over, and nothing is sent.
+            AppLog.write("rule sync restart: a start or a tunnel came after a stop was asked for, so the stop does nothing")
+            completion?(false, theStopThatWasAskedFor)
+            return
+        }
+
+        clearExtensionMemory(session: session, clearsTheRules: clearsTheRules,
+                             runIfTheStopIsStillTheStopOfNow: runIfTheStopIsStillTheStopOfNow) { [weak self] in
             guard let self = self else {
-                completion?()
+                completion?(false, theStopThatWasAskedFor)
                 return
             }
 
-            NETransparentProxyManager.loadAllFromPreferences { managers, error in
-                if let manager = managers?.first {
-                    (manager.connection as? NETunnelProviderSession)?.stopTunnel()
-                    self.isProxyActive = false
-                    self.logTimer?.invalidate()
-                    self.logTimer = nil
-                    self.tunnelSession = nil
-                    self.addLog("INFO", L10n.t("Proxy stopped and extension memory cleared"))
+            // The tunnel that was captured when the stop was asked for is the
+            // one that is stopped - and not the first configuration of the
+            // system, which may be the configuration of another tunnel.
+            let theStopWasIssued = runIfTheStopIsStillTheStopOfNow({
+                session.stopTunnel()
+                self.isProxyActive = false
+                self.logTimer?.invalidate()
+                self.logTimer = nil
+                self.tunnelSession = nil
+                // The tunnel of the app was asked to stop. The round of it is
+                // over, and the list that went in with it is not running any
+                // more. That it is down is said by its session, and not by
+                // the request.
+                self.channelSilence.theRoundIsOver()
+                self.theListThatGoesInWithTheStart.theTunnelIsGone()
+                self.addLog("INFO", L10n.t("Proxy stopped and extension memory cleared"))
+            })
+            if !theStopWasIssued {
+                AppLog.write("rule sync restart: the answer of a stop that was asked for before: a start or a tunnel came after it, so it does nothing")
+            }
+            completion?(theStopWasIssued, theStopThatWasAskedFor)
+        }
+    }
+
+    
+    //
+    // The clearing is only sent while the stop it belongs to is still the stop
+    // of the tunnel of now. The answer of the clearing comes from the
+    // extension, and the clearing of the proxies is sent after it: a start may
+    // have been asked for in between, and the tunnel of that start is not
+    // cleared by the stop of the tunnel before it. The question is asked on
+    // the main queue before anything is sent.
+    private func clearExtensionMemory(session: NETunnelProviderSession,
+                                      clearsTheRules: Bool = true,
+                                      runIfTheStopIsStillTheStopOfNow: @escaping (() -> Void) -> Bool,
+                                      completion: @escaping () -> Void) {
+        // The tunnel has to go down even when the extension does not answer.
+        //
+        // The system checks the provider channel against the signature of the
+        // app, and a build that is not signed by a developer gets no message
+        // through it: the message can be handed over and the answer never
+        // comes. Waiting for that answer for ever would leave the tunnel up
+        // with the rules of before, and the restart that was asked for would
+        // never happen.
+        //
+        // So the wait has two ends: the answer of the extension and the clock
+        // that says the answer is not coming. Whichever comes first, the
+        // tunnel goes down.
+        let once = OneTime()
+        // The finish comes back on the main queue and never synchronously: it
+        // may be called from inside the gate of the stop, which holds the lock
+        // of the tokens, and the work that follows asks that lock again.
+        let finish: () -> Void = {
+            once.run { DispatchQueue.main.async { completion() } }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + clearExtensionMemoryDeadline) { finish() }
+        // The rules are cleared when the app is going away, and not when the
+        // tunnel is about to come up again.
+        //
+        // Clearing them fixes #51, where rules stayed active after the app
+        // closed. But a clear in between two tunnels empties the table of the
+        // extension, and the traffic that arrives while the table is empty
+        // matches nothing and goes straight out: the tunnel start brings the
+        // rules back in one step, and the gap in between is a gap in which
+        // the traffic of the machine goes out in the clear.
+        //
+        // So the rules are cleared when they would stay, and not when they
+        // are coming back.
+        guard clearsTheRules else {
+            ProxiRouteViewModel.clearTheConfigOfTheStop(session: session, once: once, finish: finish,
+                                         runIfTheStopIsStillTheStopOfNow: runIfTheStopIsStillTheStopOfNow)
+            return
+        }
+        // The clearing of the rules is sent inside the gate of the stop, like
+        // the clearing of the proxies: a start that is asked for in between
+        // waits for the sending.
+        DispatchQueue.main.async {
+            let itWasSent = runIfTheStopIsStillTheStopOfNow {
+                RuleManager.clearRules(session: session) { success, message in
+                    // The answer of the extension came after the wait was
+                    // over: the tunnel goes down anyway, and the extension is
+                    // told nothing more - it is going down with the tunnel.
+                    ProxiRouteViewModel.clearTheConfigOfTheStop(session: session, once: once, finish: finish,
+                                                  runIfTheStopIsStillTheStopOfNow: runIfTheStopIsStillTheStopOfNow)
                 }
-                completion?()
+            }
+            if !itWasSent {
+                AppLog.write("rule sync restart: the clearing of the rules is not sent: a start or a tunnel came after the stop it belongs to")
+                finish()
             }
         }
     }
-    
-    private func clearExtensionMemory(session: NETunnelProviderSession, completion: @escaping () -> Void) {
-        // clearing rules fixes #51 where rules stayed active after the app closed
-        RuleManager.clearRules(session: session) { success, message in
-            let clearConfigMessage: [String: Any] = [
-                "action": "clearConfig"
-            ]
 
-            guard let data = try? JSONSerialization.data(withJSONObject: clearConfigMessage) else {
-                completion()
-                return
+    // Sends the clearing of the proxies and the passwords, and the sending is
+    // done inside the gate of the stop: the question and the sending are done
+    // under one lock, so that a start that is asked for in between waits for
+    // the sending - and its tunnel is not cleared by the stop of the tunnel
+    // before it.
+    //
+    // Both cleaners are static, on purpose: they read nothing of the
+    // ViewModel, and the closures that carry them outlive the call that
+    // builds them - a stop can be asked for from deinit, and a `self.` in
+    // one of these closures would be a strong capture of an object whose
+    // deinit is already under way. Static keeps the capture table down to
+    // the arguments, all of them values or objects that outlive the
+    // ViewModel.
+    private static func clearTheConfigOfTheStop(session: NETunnelProviderSession,
+                                                once: OneTime,
+                                                finish: @escaping () -> Void,
+                                                runIfTheStopIsStillTheStopOfNow: @escaping (() -> Void) -> Bool) {
+        DispatchQueue.main.async {
+            // The wait may be over already: the clock of the deadline says
+            // that the answer is not coming, and the tunnel goes down anyway.
+            guard once.mayRun else { return }
+            let itWasSent = runIfTheStopIsStillTheStopOfNow {
+                ProxiRouteViewModel.clearTheConfigAndWaitForTheTunnel(session: session, once: once, finish: finish)
             }
-
-            do {
-                try session.sendProviderMessage(data) { _ in
-                    completion()
-                }
-            } catch {
-                // The message could not be sent at all: the system checks this
-                // channel against the app's signature, and a build that is not
-                // signed by a developer is refused. The tunnel still has to be
-                // stopped, so the caller is called either way.
-                completion()
+            if !itWasSent {
+                AppLog.write("rule sync restart: the clearing of the extension is not sent: a start or a tunnel came after the stop it belongs to")
+                finish()
             }
         }
     }
+
+    // Takes the proxies and the passwords out of the extension, and lets the
+    // caller go on.
+    private static func clearTheConfigAndWaitForTheTunnel(session: NETunnelProviderSession,
+                                                          once: OneTime,
+                                                          finish: @escaping () -> Void) {
+        let clearConfigMessage: [String: Any] = [
+            "action": "clearConfig"
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: clearConfigMessage) else {
+            finish()
+            return
+        }
+
+        do {
+            try session.sendProviderMessage(data) { _ in
+                finish()
+            }
+        } catch {
+            // The message could not be sent at all: the system checks this
+            // channel against the app's signature, and a build that is not
+            // signed by a developer is refused. The tunnel still has to be
+            // stopped, so the caller is called either way.
+            finish()
+        }
+    }
+
+    // How long the clearing of the extension is waited for before the tunnel
+    // goes down anyway.
+    private let clearExtensionMemoryDeadline: TimeInterval = 6
     
-    private func setupLogPolling(session: NETunnelProviderSession) {
+    private func setupLogPolling(session: NETunnelProviderSession, round: Int) {
+        keepWatchingTheTunnel(session: session)
+        // A new tunnel means a new handshake. Until it has said anything the
+        // channel is unknown, and unknown is not closed.
+        extensionChannel = .unknown
+        // The round is the one that the tunnel got when it came up: the
+        // handshake of this tunnel carries it, and only the callbacks of this
+        // number may write the count of the silent tunnels and the state of
+        // the channel. The session of the provider is the same object for
+        // every tunnel, so the answer of the tunnel of before can come late,
+        // and a late answer must not decide for the tunnel of now.
+        handshakeWithExtension(session: session, round: round)
+    }
+
+    // The watch of a tunnel that is up: the tunnel of the app, the dns of it,
+    // the keeper that brings it back and the table of the extension.
+    //
+    // It is said apart from the handshake of the tunnel, because a tunnel
+    // that stays up does not need a new handshake: the tunnel of the app is
+    // the same tunnel, and the handshake of it was asked once already. A
+    // second handshake on the same tunnel would be a second round for one
+    // tunnel, and a tunnel that answered nothing would be counted twice.
+    private func keepWatchingTheTunnel(session: NETunnelProviderSession) {
         tunnelSession = session
         sendTrafficLoggingToExtension(isTrafficLoggingEnabled)
         updatePollingState()
-        handshakeWithExtension(session: session)
         // the dns proxy entry can be turned off by the system while the tunnel
         // runs, and then no host name is known any more
         startDNSCheckTimer()
@@ -4226,6 +5272,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the extension writes what it does to the unified log, and a build
         // that is not signed by a developer reads it back from there
         startUnifiedLogTail()
+        // what the extension put in its table is read again: the tail of the
+        // log can miss a line that was written while the tunnel was going down
+        // and coming up, and the fact about the table must not depend on
+        // catching a line in the moment it is written
+        readTheTableOfTheExtension()
     }
 
     // Starts the timer that looks at the state of the tunnel.
@@ -4265,6 +5316,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             tunnelRepairAttempts = 0
             tunnelRepairInFlight = false
         case .disconnected, .invalid:
+            theTunnelWentDown(ofTheSession: session)
+            // The tunnel of this session went down, and another tunnel took
+            // over already - the one of the start that was asked for after
+            // this one went down. It is up, and the keeper goes back to
+            // looking at it on the next tick: the tunnel is not said to be
+            // down, and it is not started again.
+            if self.channelSilence.aTunnelIsUp { return }
             // The tunnel is down. The app does not change what it does: the
             // entry of the dns proxy is still looked at, the entry is still
             // written on when it is off, the provider is still given its
@@ -4332,24 +5390,35 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // protocol: it ignores the rules and the proxies, so nothing is proxied and the
     // window shows an empty list without saying why. The handshake is what turns
     // that silence into an explanation.
-    private func handshakeWithExtension(session: NETunnelProviderSession, attempt: Int = 0) {
+    private func handshakeWithExtension(session: NETunnelProviderSession, round: Int, attempt: Int = 0) {
+        // The round of this handshake is over: it belongs to a tunnel that is
+        // not the one of now, and it asks nothing.
+        guard self.channelSilence.isFromTheRoundNow(round) else { return }
         let message = ["action": "getInfo"]
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         do {
             try session.sendProviderMessage(data) { [weak self] response in
-                self?.handleHandshakeResponse(response, session: session, attempt: attempt)
+                self?.handleHandshakeResponse(response, session: session, round: round, attempt: attempt)
             }
         } catch {
             // the message could not even be sent: the tunnel is not up
-            scheduleHandshakeRetry(session: session, attempt: attempt)
+            scheduleHandshakeRetry(session: session, round: round, attempt: attempt)
         }
     }
-    
-    private func handleHandshakeResponse(_ response: Data?, session: NETunnelProviderSession, attempt: Int) {
+
+    private func handleHandshakeResponse(_ response: Data?, session: NETunnelProviderSession, round: Int, attempt: Int) {
         DispatchQueue.main.async {
+            // The answer is of a tunnel that is not the one of now: it came
+            // late, and it is not allowed to write anything. The state of the
+            // channel is the state of the tunnel of now, and the count of the
+            // silent tunnels is about the tunnels of now.
+            guard self.channelSilence.isFromTheRoundNow(round) else { return }
             switch ExtensionHandshake.verdict(response: response) {
             case .ok(let api, let version):
-                self.providerChannelAvailable = true
+                self.extensionChannel = .open
+                // The channel carried a message: the row of the tunnels that
+                // answered nothing is over, whatever it was.
+                self.channelSilence.theHandshakeWasAnswered(round: round)
                 self.canTerminateFlows = true
                 self.extensionProblem = nil
                 self.extensionProblemDetails = nil
@@ -4360,33 +5429,44 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // written to it again now that it can be talked to
                 self.pushConfigurationToExtension(session: session)
             case .mismatch(let api):
-                self.providerChannelAvailable = false
+                self.extensionChannel = .mismatch
+                // Another build answered, but the channel carried a message.
+                // What that build does with the rules is said by the problem
+                // of the window, and not by the row of the silent tunnels.
+                self.channelSilence.theHandshakeWasAnswered(round: round)
                 self.canTerminateFlows = false
                 self.reportExtensionMismatch(api: api)
             case .noAnswer:
                 // the extension may simply not be ready yet, so try a few more
                 // times before calling it a mismatch
-                self.scheduleHandshakeRetry(session: session, attempt: attempt)
+                self.scheduleHandshakeRetry(session: session, round: round, attempt: attempt)
             }
         }
     }
-    
+
     // the extension needs a moment to answer right after the tunnel comes up, so
     // a missing answer is not proof of a mismatch. try again a few times first.
-    private func scheduleHandshakeRetry(session: NETunnelProviderSession, attempt: Int) {
+    private func scheduleHandshakeRetry(session: NETunnelProviderSession, round: Int, attempt: Int) {
+        // The retry is of a tunnel that is not the one of now: it asks
+        // nothing and it counts nothing.
+        guard self.channelSilence.isFromTheRoundNow(round) else { return }
         guard attempt < 3 else {
             // Nothing answered at all. That is not the same thing as "another
             // build answered": the system checks the provider channel against the
             // app's signature, and a build that is not signed by a developer gets
             // no message through it. Saying "another extension answered" here
             // sends the person off to delete extensions that are not the problem.
-            providerChannelAvailable = false
+            extensionChannel = .closed
+            // The tunnel is one more that ended without an answer. The count
+            // is what the rule sync messages are held back by after a row of
+            // them; the handshake itself is not changed by it.
+            channelSilence.theHandshakeEndedWithoutAnswer(round: round)
             canTerminateFlows = false
             reportExtensionUnreachable()
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.handshakeWithExtension(session: session, attempt: attempt + 1)
+            self?.handshakeWithExtension(session: session, round: round, attempt: attempt + 1)
         }
     }
 
@@ -4518,6 +5598,105 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The tool that follows the unified log, while the window is open.
     private var unifiedLogTail: UnifiedLogTail?
 
+    // The name of the list of rules that has to be running.
+    //
+    // The message channel between the app and its own extension is checked
+    // against the app's signature, and a build that is not signed by a
+    // developer gets no message through it: the answer of the extension is
+    // never coming, and waiting for it is waiting for nothing.
+    //
+    // The log is the way around it. The extension writes what it put in its
+    // table down there - the name of the list is in that line - and the app
+    // reads it back and compares the name with the name of the list it asked
+    // for. The number of the rules cannot say which list it is: two different
+    // lists can have the same number of rules.
+    // What the app knows about the table of the extension.
+    //
+    // The verdict is made of the fact of the extension - the line it writes in
+    // the unified log when it puts a list in its table - and of nothing else.
+    // The answer of a message that did not go through says nothing about the
+    // table: the app used to say that the rules were not in while they were.
+    private let theVerdictOfTheTable = RuleTableVerdict()
+
+    /// Remembers the list that has to be running, and says what it is.
+    ///
+    /// The list is the one of the preferences: that is the list the app sends
+    /// and the list that goes with the start of the tunnel, so that is the
+    /// one the extension is asked about.
+    ///
+    /// The moment of the ask is remembered with it: a line of the extension
+    /// that is older than the ask is about the table of before the ask, and it
+    /// settles nothing.
+    // The list that has to be running is remembered.
+    //
+    // It is the list that was given, when one is given: a save of the rules
+    // window carries one list, and the identity the extension is asked about
+    // is the identity of that list and not of whatever is in the preferences
+    // at this moment.
+    private func rememberTheListThatHasToBeRunning(theList: [[String: Any]]? = nil) {
+        theVerdictOfTheTable.ask(identity: theList.map { RuleListIdentity.identity(of: RuleManager.rulePayload($0)) }
+                                    ?? identityOfTheListOfThePreferences(),
+                                 at: Date())
+    }
+
+    // What the preferences hold right now.
+    private func theListOfThePreferences() -> [[String: Any]] {
+        return UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+    }
+
+    /// What the extension said about the table of rules.
+    ///
+    /// The line is the fact about the table, and it comes from the extension
+    /// itself. The verdict of the app is made of it, and not of the answer of
+    /// a message: on a build that is not signed by a developer there is no
+    /// message to wait for.
+    private func noteTheTableOfTheExtension(_ table: ExtensionLogReader.RuleTableEvent, at date: Date) {
+        switch theVerdictOfTheTable.factArrived(identity: table.identity,
+                                                count: table.count,
+                                                emptyMs: table.emptyMs,
+                                                at: date) {
+        case .confirmed(let count, let emptyMs):
+            AppLog.write("the extension is running the list that was asked for (\(count) rule(s), the table was empty for \(emptyMs) ms)")
+            addLog("INFO", L10n.f("The extension is running the rules that were asked for: %@ rule(s)", "\(count)"))
+        case .anotherList(let identity):
+            // Another list is running. That is a fact and not a guess, and it
+            // does not settle the verdict: the list that was asked for can
+            // still go in, and the line that says so is still to come.
+            AppLog.write("the extension says that another list of rules is running (\(identity)), and the list that was asked for is \(theVerdictOfTheTable.theListThatHasToBeRunning ?? "?")",
+                         level: "ERROR")
+            addLog("ERROR", L10n.t("The extension says that another list of rules is running, and not the one that was asked for"))
+        case .nothing:
+            // The line is older than the ask, or the verdict is settled
+            // already. Either way it says nothing that is not said.
+            break
+        }
+    }
+
+    // What the extension said about its table, read again.
+    //
+    // The tail of the log follows the log from the moment it starts, and a
+    // line that was written while the tunnel was going down and coming up can
+    // be missed by it: the app would then not know what the extension is
+    // running although the extension wrote it down.
+    //
+    // So the line is read again when the tunnel comes up. The read is narrow
+    // - only the lines about the table of the rules - and it is quick.
+    //
+    // The read waits a little first: the log of the system is written a
+    // moment after the extension writes its line, and a read that is too
+    // early does not see the line that was just written.
+    private func readTheTableOfTheExtension() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            RuleTableBacklog.read(seconds: 30) { facts in
+                DispatchQueue.main.async {
+                    for (date, table) in facts {
+                        self.noteTheTableOfTheExtension(table, at: date)
+                    }
+                }
+            }
+        }
+    }
+
     // Starts following the unified log.
     //
     // The extension writes every decision it made there, and a build that is
@@ -4582,6 +5761,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // app comes up, and then the two are two different moments.
             if line.theConfigurationWasRemoved {
                 AppLog.write("the configuration of the dns proxy was removed: the extension said \"\(line.text)\" at \(ExtensionLogReader.theMoment(of: line.date))")
+            }
+            // What the extension says about the table of rules.
+            //
+            // The line is the fact about the table, and it is the only fact
+            // there is on a build that is not signed by a developer: the
+            // message channel is closed there, and the log is the way around
+            // it.
+            if let table = ExtensionLogReader.parseRuleTable(line.text) {
+                self.noteTheTableOfTheExtension(table, at: line.date)
             }
             if let connection = line.connection {
                 if let c = makeConnectionLog(connection, date: line.date) { newConnections.append(c) }
@@ -4806,15 +5994,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The rows are compared here instead, and the table is only touched when a
     // number really moved.
     private func setProxyTraffic(_ rows: [ProxyTraffic]) {
-        if proxyTraffic.count == rows.count {
+        if activity.proxyTraffic.count == rows.count {
             var same = true
-            for (old, new) in zip(proxyTraffic, rows) where !old.sameAs(new) {
+            for (old, new) in zip(activity.proxyTraffic, rows) where !old.sameAs(new) {
                 same = false
                 break
             }
             if same { return }
         }
-        proxyTraffic = rows
+        activity.proxyTraffic = rows
     }
 
     // The rows of the traffic when the proxy server runs: the traffic of this
@@ -5027,15 +6215,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // of a second: a connection that has not been touched for a second is
     // counted as the same as the one before.
     private func setLiveFlows(_ flows: [LiveFlow]) {
-        if liveFlows.count == flows.count {
+        if activity.liveFlows.count == flows.count {
             var same = true
-            for (old, new) in zip(liveFlows, flows) where !old.sameAs(new) {
+            for (old, new) in zip(activity.liveFlows, flows) where !old.sameAs(new) {
                 same = false
                 break
             }
             if same { return }
         }
-        liveFlows = flows
+        activity.liveFlows = flows
     }
 
     // The flows that the unified log told about. It is the way out when the
@@ -5142,7 +6330,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // A flow of a terminal of the network is: the gateway carries it in this
     // program, so its socket is here and it can be shut down.
     func killFlow(id: UInt64) {
-        guard let flow = liveFlows.first(where: { $0.id == id }) else { return }
+        guard let flow = activity.liveFlows.first(where: { $0.id == id }) else { return }
         if flow.origin == .gateway {
             // The traffic of a terminal of the network is carried by this
             // program, so the connection is ended here and not by the
@@ -5181,16 +6369,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     // Terminates every live connection of one process.
     func killFlows(process: String) {
-        for flow in liveFlows where flow.process == process {
+        for flow in activity.liveFlows where flow.process == process {
             killFlow(id: flow.id)
         }
     }
 
     private func appendConnections(_ items: [ConnectionLog]) {
         guard !items.isEmpty else { return }
-        connections.append(contentsOf: items)
-        if connections.count > maxLogEntries {
-            connections.removeFirst(connections.count - trimToEntries)
+        activity.connections.append(contentsOf: items)
+        if activity.connections.count > maxLogEntries {
+            activity.connections.removeFirst(activity.connections.count - trimToEntries)
         }
     }
 
@@ -5226,9 +6414,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     private func appendActivity(_ items: [ActivityLog]) {
         guard !items.isEmpty else { return }
-        activityLogs.append(contentsOf: items)
-        if activityLogs.count > maxLogEntries {
-            activityLogs.removeFirst(activityLogs.count - trimToEntries)
+        activity.activityLogs.append(contentsOf: items)
+        if activity.activityLogs.count > maxLogEntries {
+            activity.activityLogs.removeFirst(activity.activityLogs.count - trimToEntries)
         }
     }
 
@@ -5361,20 +6549,512 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard let session = tunnelSession else { return }
         if providerChannelAvailable {
             sendProxyConfigsToExtension(session: session)
-            RuleManager.resyncRules(session: session) { _, _ in }
+            // This is a change of its own, and it is a change that carries the
+            // rules with it: the table of the extension is written here too.
+            //
+            // So it goes into the same book as the changes of the rules
+            // window. Without that, a change of the proxies that was made
+            // before a change of the rules could put the table of the older
+            // list back on top of the newer one: the rules that were read
+            // from the preferences are the ones of the moment, and the person
+            // has changed them since.
+            //
+            // It does not begin a change of its own: the change of the rules
+            // window is the one that has to be running, and a change begun
+            // here would take its place and its answer with it.
+            let change = ruleSyncBook.currentChange()
+            let gate: RuleSyncGate = { [weak self] body in
+                guard let self = self else { return false }
+                return self.ruleSyncBook.runIfCurrent(change) { body() }
+            }
+            RuleManager.resyncRules(session: session, gate: gate) { [weak self] outcome in
+                guard let self = self else { return }
+                // The decision is a plain function, and it is the same one the
+                // rules window uses: the answer of an older change asks for
+                // nothing, and an answer that refuses the rules does not
+                // restart the tunnel.
+                switch RuleSyncDecider.decide(outcome: outcome,
+                                              isCurrent: self.ruleSyncBook.isCurrent(change)) {
+                case .nothingToDo, .theListWasLeftBehind, .notTheChangeThatIsRunning:
+                    break
+                case .tellThePerson(let reason):
+                    // The extension read the rules and refused them. A restart
+                    // would have them refused again, so the tunnel is left
+                    // alone and the person is told.
+                    AppLog.write("rule sync: the extension did not take the rules: \(reason ?? L10n.t("Unknown error"))", level: "ERROR")
+                case .restartTheTunnel:
+                    // The tunnel is restarted, and the mark of the restart
+                    // belongs to the change that is running. This list is not a
+                    // change of its own: it borrows the number of the change
+                    // that is running, and it must not take the mark away from
+                    // the rules window.
+                    //
+                    // The window asks for the restart in its own right, and it
+                    // asks for it when its own answer does not come. So while
+                    // the window's change is the one that is running, this
+                    // list may not ask for the restart and may not take the
+                    // mark: the window decides, and it decides once.
+                    guard !self.ruleSyncBook.theRulesWindowIsRunning else { return }
+                    guard !self.ruleSyncBook.restartWasStarted else { return }
+                    guard self.ruleSyncBook.startRestart() else { return }
+                    AppLog.write("rule sync: \(outcome.theWords); the tunnel is restarted so that the rules go in with it", level: "ERROR")
+                    self.scheduleTunnelRestart(onlyIfChange: change)
+                }
+            }
             return
         }
         scheduleTunnelRestart()
     }
 
+    // The rules of the app changed, and the gateway mode is on.
+    //
+    // The traffic of the terminals of the network goes by the rules of the app,
+    // and it goes by the part of the app that is in this process - not by the
+    // extension, which carries the traffic of this machine. So the new list is
+    // given to the gateway as well, and it is given to it alone: the gateway
+    // is not stopped and started for it, because the rule of the filter and
+    // the forwarding of the machine do not change when a rule changes.
+    //
+    // The list is given to the gateway whether the gateway is running or not.
+    // The gateway that could not start asks again in a moment, and the way it
+    // asks again does not go through the place where the list is put in - so a
+    // rule that was changed while the gateway was waiting would be lost, and
+    // the traffic of the terminals would go by the rules of before.
+    //
+    // Only the list of the rules goes in. The proxies, the chains and the
+    // switches are not part of this: they are in other places as well - the
+    // filter of the machine has to leave the traffic to the proxies alone, and
+    // the dns of this app has the ones that can carry a datagram - and changing
+    // them in one place alone would leave those places saying something else.
+    //
+    // The action of a rule is the id of a proxy or of a chain, so a rule
+    // depends on the proxies and on the chains it names. When the rule needs a
+    // proxy the gateway was not given - a profile was switched, a proxy was
+    // added and a rule was pointed at it - the rules alone would be a rule
+    // pointing at a proxy that is not there, and the traffic would go straight
+    // out instead of through the proxy. So in that case the rules are not
+    // given to the gateway now, and nothing is stopped either: the gateway
+    // keeps the set it was given, which is one whole set, and the new set goes
+    // in when the configuration of the gateway is loaded again.
+    //
+    // Only the proxies and the chains that the rules really name are looked at.
+    // A proxy that was added and that no rule names is not the business of the
+    // rules, and it must not make every change of a rule wait for the gateway
+    // mode to be switched.
+    //
+    // The list of the rules goes in whole or not at all. A table where some of
+    // the rules are of the new set and some of the old one is a table that
+    // says two things at once: the first rule that speaks about a flow
+    // decides, so a rule that is missing lets the flow through the rule that
+    // comes after it, or straight out.
+    //
+    // The connections that are open keep the route they were given: a route is
+    // decided when the connection is made. The connections that come after
+    // this go by the new list.
+    // Whether the list of this save is still the list in the preferences.
+    private func deliverRulesToTheGateway(theListThatWasWritten written: [[String: Any]]) -> Bool {
+        // The preferences are read once, and the list that goes to the gateway
+        // and the list the answer is about are the list that was written.
+        let dicts = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        // The list of this save has to be the list that is in the preferences.
+        // When it is not, another program wrote in between: the list of this
+        // save is gone, and the list that is there now must not be given to
+        // the gateway under this save. Nothing is given, and the answer about
+        // the gateway is cleared - it was about the list of before.
+        guard RuleListClaim.theSameList(written, dicts) else {
+            theLastChangeOfTheRulesOfTheGateway = nil
+            return false
+        }
+        let list = EngineRulesFromPreferences.rules(of: written)
+        let endpoints = gatewayProxyEndpoints()
+        let chainMap = localProxyChains()
+        let take = gateway.updateRules(list, currentProxies: endpoints, currentChains: chainMap)
+        if take.all {
+            // The rules need nothing that the gateway does not have: only the
+            // rules go in, and the gateway is not restarted for them.
+            //
+            // The line is said out loud: a person who changes a rule and does
+            // not see the traffic of the terminals change has to be able to see
+            // that the rules did go to the gateway.
+            //
+            // It says that the list was given. It does not say that the
+            // traffic went by the new rules: that is what the traffic of the
+            // terminals says, and not this line.
+            //
+            // And it says which of the two it is: a plane that took the list
+            // while the gateway is on is a table that is routing by it, and a
+            // plane that took the list while the gateway is not on is a table
+            // that is waiting. A gateway that says that it is off is not a
+            // proof that no traffic was flowing - the port may be waited on
+            // while the filter of the machine is not in place - so nothing is
+            // said about the traffic here either.
+            if take.theGatewayWasOn {
+                AppLog.write("rule sync: the rules of the gateway were updated (\(list.count) rule(s))")
+            }
+            if !take.theGatewayWasOn {
+                AppLog.write("rule sync: the plane that carries the traffic took the list (\(list.count) rule(s)), and the gateway was not on at that moment")
+            }
+        } else {
+            // The list goes in whole or not at all, so the table of the plane
+            // stays as it is. The line says so: a person who changes two
+            // rules and does not see the traffic change has to be able to
+            // see that neither of the two changes went in.
+            //
+            // The two reasons are told apart, and the broken one comes first.
+            // A rule that needs something the list of the app does not have,
+            // or a chain that cannot work, is broken itself: the list of the
+            // app has to be put right first. A rule that needs a proxy the
+            // gateway was not given goes in when the configuration of the
+            // gateway is loaded again - and that is said after the first
+            // thing, because the configuration of the gateway is the list of
+            // the app as well: loading it with a broken rule in it would put
+            // a rule in that lets the traffic of the network straight out.
+            var reasons: [String] = []
+            if !take.unknown.isEmpty {
+                reasons.append("it needs \(take.unknown.joined(separator: ", ")), which the list of the app does not have or cannot work with - the rule itself is the one that is broken, and it has to be put right first")
+            }
+            if !take.missing.isEmpty {
+                reasons.append("it needs \(take.missing.joined(separator: ", ")), which the gateway was not given - the configuration of the gateway has to be loaded again for them")
+            }
+            if take.theGatewayWasOn {
+                AppLog.write("rule sync: the new list of the rules is not applied - the gateway keeps the list of the rules it is running: \(reasons.joined(separator: "; "))")
+            }
+            if !take.theGatewayWasOn {
+                AppLog.write("rule sync: the new list of the rules is not applied - the gateway was not on at that moment, and the plane that carries the traffic keeps the table it has: \(reasons.joined(separator: "; "))")
+            }
+        }
+        // The snapshot for the next start is a second answer: the plane that
+        // carries the traffic and the snapshot are two tables, and a list can
+        // go into the one and not into the other.
+        //
+        // What this says is whether this snapshot was accepted. It does not
+        // say which table the next start will route by: the gateway asks the
+        // app for its configuration again every time it is about to come up.
+        if !take.forTheNextStart.all {
+            var names = take.forTheNextStart.unknown
+            names.append(contentsOf: take.forTheNextStart.missing)
+            AppLog.write("rule sync: the snapshot for the next start of the gateway did not take this list (\(names.joined(separator: ", ")))", level: "ERROR")
+        }
+        // What became of this list is kept for the rules window, together
+        // with the list it is about: the window shows it only while the list
+        // in the preferences is that list. A list that another program wrote
+        // in between is not the list this answer is about.
+        //
+        // The window does not read the state of the gateway to say it: a
+        // gateway that comes up or goes down afterwards says nothing about
+        // this list.
+        theLastChangeOfTheRulesOfTheGateway = TheAnswerOfTheGateway(
+            change: GatewayRulesChange.of(
+                taken: GatewayRulesTake(missing: take.taken.missing, unknown: take.taken.unknown),
+                forTheNextStart: GatewayRulesTake(missing: take.forTheNextStart.missing,
+                                                  unknown: take.forTheNextStart.unknown),
+                theGatewayWasOn: take.theGatewayWasOn,
+                theModeWasOn: take.theModeWasOn,
+                ruleCount: list.count),
+            theListItIsAbout: written)
+        return true
+    }
+
+    // What the gateway is routing by, and what the preferences say, told in
+    // the same way so that the two can be compared.
+    //
+    // The list of the preferences is read again when this is asked for and
+    // turned into the rules of the engine - the same conversion the app makes
+    // before it hands a list over to the gateway - so that the two numbers
+    // are made out of the same shape of rule and can be compared with each
+    // other. The table of the gateway is read out of the plane itself, under
+    // the lock that writes it.
+    //
+    // The three states are told apart: a plane that was never given its whole
+    // configuration is not said to hold nothing - it may hold a table that was
+    // put in without the whole configuration - a plane that has a
+    // configuration while the gateway is off is recorded as not running, and a
+    // gateway that is recorded as running is not a proof that the traffic went
+    // by the table of the plane.
+    //
+    // The state is the one the controller records. It is written down when
+    // the helper answers, and asking for the table does not ask the helper
+    // again: so the state that is told is the recorded one.
+    //
+    // It says what the two tables are. It does not say that the traffic went
+    // by either of them.
+    func thePartsOfTheGatewayAndThePreferences() -> [GatewayTableReading.Part] {
+        // A list that cannot be read is not a list of zero rules: the two
+        // are told apart, or a list that is not there would look like a list
+        // that is empty and matches a table that is empty.
+        //
+        // The key is asked for as the object it is and not as an array: the
+        // array of a key that is not there is nothing, and the array of a key
+        // that holds something else is nothing too, and the two are not the
+        // same thing as an array that is empty.
+        let rules = EngineRulesFromPreferences.theRules(in: UserDefaults.standard, key: "proxyRules")
+        let table = gateway.theTableOfTheGateway()
+        return GatewayTableReading.theParts(isConfigured: table.isConfigured,
+                                            isRunning: gateway.isRunning,
+                                            tableCount: table.count,
+                                            tableIdentity: table.identity,
+                                            theRulesOfThePreferences: rules)
+    }
+
+    // The rule table of the gateway, asked for and put on the screen.
+    //
+    // The result is on the screen and not only in the log: the log has a
+    // level of its own, and a line that is held back by it would leave the
+    // person who asked with nothing.
+    //
+    // The line goes to the log of the window as well, so that a reader of it
+    // has the same sentences. It does not go to the unified log of the
+    // machine: the log of the system is read by the app for the lines of the
+    // extension, and a line of the app is not a line of the system.
+    func queryTheRuleTableOfTheGateway() {
+        let lines = thePartsOfTheGatewayAndThePreferences()
+            .map { GatewayTableReading.theText(of: $0) }
+        theLastTableQuery = GatewayTableQuerySnapshot(when: Date(), lines: lines)
+        addLog("INFO", lines.joined(separator: " "))
+    }
+
+    // The answer of the last question that was asked of the gateway.
+    //
+    // It holds the sentences and the moment they were made at. The sentences
+    // say what was found and not what the traffic did: a table that is there
+    // is not a proof that a connection went by it.
+    //
+    // It is not the answer of the gateway about a list of rules - that one is
+    // TheAnswerOfTheGateway, and it is about a change of the rules.
+    struct GatewayTableQuerySnapshot {
+        let when: Date
+        let lines: [String]
+    }
+
+    // The proxies of the app, in the shape the engine reads them.
+    private func gatewayProxyEndpoints() -> [ProxyEndpoint] {
+        return proxyConfigs.map { config in
+            ProxyEndpoint(id: config.id, name: config.name, type: config.type,
+                          host: config.host, port: config.port,
+                          username: config.username, password: config.password)
+        }
+    }
+
+    // The rules were changed in the rules window.
+    //
+    // The window wrote the list into the preferences itself - the rules do
+    // not go through the view model to be saved - so the list is already
+    // where the app reads it from. What is left is to get it to the extension.
+    //
+    // The message channel is the normal way, and the system checks it against
+    // the signature of the app: a build that is not signed by a developer gets
+    // no answer, and the change the person made in the window silently does
+    // nothing.
+    //
+    // The list goes with the start of the tunnel as well, and the system hands
+    // those over without the check. So when the answer does not come, the
+    // tunnel is restarted and the rules go in with it.
+    //
+    // A person who changes three rules in a row gets one restart, and the
+    // answer of the first change does not start a restart of its own: the
+    // list that has to be running is the last one.
+    // What became of this save: whether the list it wrote is still the list
+    // in the preferences, and how far it was carried.
+    @discardableResult
+    func rulesWereChangedInTheWindow(theListThatWasWritten: [[String: Any]]) -> TheFateOfTheSave {
+        // The list the window wrote is the list the app works with now, so
+        // the next generation begins: another window that still shows the
+        // list of before must not write over this one.
+        theGenerationsOfTheRules.aListWasTakenIn()
+        // The traffic of the terminals of the network is not the traffic of
+        // this machine, and it does not go through the extension: it goes
+        // through the gateway, which is in this process. So the new list is
+        // given to the gateway first, and it is given to it whether there is
+        // a tunnel or not - the gateway is a service of its own.
+        //
+        // It says whether the list of this save is still the list in the
+        // preferences. When it is not, another program wrote in between, and
+        // nothing is carried any further: the list that is there now was not
+        // written by this save, and it is not given to the gateway or sent to
+        // the extension under it.
+        guard deliverRulesToTheGateway(theListThatWasWritten: theListThatWasWritten) else {
+            AppLog.write("rule sync: the list of this save is not in the preferences any more; nothing was given to the gateway and nothing was sent to the extension", level: "ERROR")
+            return .replacedBeforeTheGateway
+        }
+        // The list of this save has to be the list in the preferences still.
+        // When it is not, another program wrote in between: the gateway was
+        // given the list of this save, and nothing is sent to the extension
+        // under it - the list that is there now was not written by this save.
+        guard RuleListClaim.theSameList(theListThatWasWritten, theListOfThePreferences()) else {
+            // What the gateway said is about a list that is not in the
+            // preferences any more, so it is cleared: nothing is shown under
+            // the list that is there now. The line says what the gateway did
+            // with the list of this save, as far as that is known here.
+            let whatTheGatewayDid = theLastChangeOfTheRulesOfTheGateway?.change.kind == .theGatewayWasOnAndTookIt
+                ? "the gateway took the list of this save"
+                : "the list of this save was put to the gateway, and the line above says what came of it"
+            theLastChangeOfTheRulesOfTheGateway = nil
+            AppLog.write("rule sync: the list in the preferences was replaced right after this save; \(whatTheGatewayDid); nothing was sent to the extension under this save", level: "ERROR")
+            return .replacedAfterTheGateway
+        }
+        // The list that has to be running is remembered before anything else:
+        // the extension writes the line about it down in the log when the
+        // tunnel comes up with it, and the app reads that line back. A name
+        // that is remembered after that line is a name that is remembered too
+        // late.
+        //
+        // It is the identity of the list of this save and not of whatever is
+        // in the preferences now.
+        self.rememberTheListThatHasToBeRunning(theList: theListThatWasWritten)
+        guard let session = tunnelSession else {
+            AppLog.write("rule sync: the rules were saved but there is no tunnel to send them to, they go in when the tunnel comes up", level: "WARN")
+            return .itWentThrough
+        }
+        switch extensionChannel {
+        case .closed:
+            // The channel is closed: the rules cannot go through it, and
+            // waiting for an answer that will not come only makes the person
+            // wait. The tunnel is restarted and the rules go in with it.
+            AppLog.write("rule sync: the extension does not answer over the provider channel; the tunnel is restarted so that the rules go in with it", level: "ERROR")
+            let change = ruleSyncBook.beginChange(ofTheRulesWindow: true)
+            guard ruleSyncBook.startRestart() else { return .itWentThrough }
+            scheduleTunnelRestart(onlyIfChange: change, theListOfTheSave: theListThatWasWritten)
+            return .itWentThrough
+        case .mismatch:
+            // Another build is on the other end of the tunnel: it does not
+            // read the rules of this one, and a restart would not change that.
+            AppLog.write("rule sync: the tunnel is bound to another build of the extension; the rules go in when the tunnel is bound to this build", level: "ERROR")
+            return .itWentThrough
+        case .unknown, .open:
+            break
+        }
+
+        // The channel of this tunnel is unknown, and the tunnels before it
+        // answered nothing, a row of them. Unknown on its own is not a reason
+        // to hold the list back - that is what the switch above says - but a
+        // row of silent tunnels is: this list would be one more message that
+        // is handed over and never answered, and the answer that never comes
+        // would restart the tunnel anyway. So the restart is asked for at
+        // once and the list is not sent; the rules go in with the start of
+        // the tunnel, the way that does not use the channel.
+        //
+        // The channel being open is not in here: an open channel gets the
+        // list, whatever the tunnels before it did.
+        if extensionChannel == .unknown, channelSilence.holdsTheRuleSync {
+            AppLog.write(channelSilence.theLineOfTheWindow(), level: "ERROR")
+            let change = ruleSyncBook.beginChange(ofTheRulesWindow: true)
+            guard ruleSyncBook.startRestart() else { return .itWentThrough }
+            scheduleTunnelRestart(onlyIfChange: change, theListOfTheSave: theListThatWasWritten)
+            return .itWentThrough
+        }
+
+        let change = ruleSyncBook.beginChange(ofTheRulesWindow: true)
+
+        // The answer that does not come at all is the case that matters: the
+        // callback is not called then, and nothing would restart the tunnel.
+        // The work item is the other end of that wait: it is called when the
+        // answer does not come, and the answer takes it away when it comes.
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self = self, self.ruleSyncBook.isCurrent(change) else { return }
+            guard self.ruleSyncBook.startRestart() else { return }
+            AppLog.write("rule sync: the extension did not answer; the tunnel is restarted so that the rules go in with it", level: "ERROR")
+            self.scheduleTunnelRestart(onlyIfChange: change, theListOfTheSave: theListThatWasWritten)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + ruleSyncAnswerDeadline, execute: watchdog)
+
+        // The gate asks and the message goes out as one thing: the change that
+        // is running is the last one, and an older list must not go on
+        // changing the table of the extension. A change that begins in between
+        // must not let an older message out, so the check and the sending are
+        // under one lock.
+        let gate: RuleSyncGate = { [weak self] body in
+            guard let self = self else { return false }
+            return self.ruleSyncBook.runIfCurrent(change) { body() }
+        }
+        // The list of this save goes to the extension, and not whatever is in
+        // the preferences at this moment: the message and the identity the
+        // extension is asked about are the same list.
+        RuleManager.applyRules(session: session, rules: theListThatWasWritten, from: "the rules window", gate: gate) { [weak self] outcome in
+            guard let self = self else { return }
+            watchdog.cancel()
+            // The decision is a plain function, so that the answer of an older
+            // change asks for nothing and the answer that refuses the rules
+            // does not restart the tunnel. Both of those are said the same way
+            // here and in the other place that waits for an answer.
+            switch RuleSyncDecider.decide(outcome: outcome,
+                                          isCurrent: self.ruleSyncBook.isCurrent(change)) {
+            case .theListWasLeftBehind:
+                // A newer change took over. It is not a failure of the
+                // transport, and it asks for nothing: the newer change is the
+                // one that decides whether the tunnel is restarted.
+                AppLog.write("rule sync: a newer change took over, so this list was left behind", level: "INFO")
+            case .notTheChangeThatIsRunning:
+                // The answer of an older change: the change that is running
+                // decides, and it does not need this one to be quiet.
+                break
+            case .nothingToDo:
+                // The line about what came of it was written where the
+                // outcome was made: it is the same line for every place that
+                // waits for an answer.
+                break
+            case .tellThePerson(let reason):
+                // The extension read the rules and refused them. A restart
+                // would have them refused again, so the tunnel is left alone.
+                AppLog.write("rule sync: the extension did not take the rules: \(reason ?? L10n.t("Unknown error"))", level: "ERROR")
+            case .restartTheTunnel:
+                guard self.ruleSyncBook.startRestart() else { return }
+                AppLog.write("rule sync: \(outcome.theWords); the tunnel is restarted so that the rules go in with it", level: "ERROR")
+                self.scheduleTunnelRestart(onlyIfChange: change, theListOfTheSave: theListThatWasWritten)
+            }
+        }
+        // The list of this save was still the list in the preferences when it
+        // was put to the gateway and when the app went on with it.
+        //
+        // It does not say that the extension is running it: there may be no
+        // tunnel, the tunnel may be bound to another build of the extension,
+        // and the extension may refuse the list - each of those is said in the
+        // lines above. A restart that was asked for here comes up with the
+        // rules of the preferences at that moment, and the app asks the
+        // extension about that list then.
+        return .itWentThrough
+    }
+
+    // How long the answer of the extension is waited for before the tunnel is
+    // restarted without it.
+    //
+    // It is longer than the time the system is given to answer a message, so
+    // that an answer that is slow is not mistaken for one that does not come.
+    private let ruleSyncAnswerDeadline: TimeInterval = 7
+
+    // The book of the changes of the rules: which change is the one that has
+    // to be running, and whether the tunnel was already restarted for it.
+    private let ruleSyncBook = RuleSyncBook()
+
     // The restart is a moment of nothing, and a person who edits three rules in
     // a row should not see three tunnels come and go. So the changes are gathered
     // for a moment and the tunnel is restarted once, with all of them in it.
-    private func scheduleTunnelRestart() {
+    //
+    // A change can be named: the restart is then only done when that change is
+    // still the one that has to be running. The answer of an older change
+    // must not start a restart of its own.
+    // The restart is asked for by a change of the rules, and by a save of the
+    // rules window in particular.
+    //
+    // The list of that save is looked at again before the tunnel is really
+    // stopped: another program may have written another list in the
+    // preferences since. The tunnel is not stopped for a list that is not the
+    // one of the save any more - the rules that are running stay as they are
+    // until something is saved again, and the list that is there now was not
+    // written by this save.
+    private func scheduleTunnelRestart(onlyIfChange change: Int? = nil,
+                                       theListOfTheSave: [[String: Any]]? = nil) {
         pendingRestart?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.pendingRestart = nil
+            // The change that was to be carried is not the last one any more:
+            // the tunnel is not restarted for it.
+            if let change, !self.ruleSyncBook.isCurrent(change) { return }
+            if let theListOfTheSave,
+               !RuleListClaim.theSameList(theListOfTheSave, self.theListOfThePreferences()) {
+                AppLog.write("rule sync restart: the list of the save that asked for the restart is not in the preferences any more; the tunnel is not restarted", level: "ERROR")
+                return
+            }
             self.restartTunnelNow()
         }
         pendingRestart = work
@@ -5382,19 +7062,158 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     }
 
     private func restartTunnelNow() {
+        // The tunnel was stopped by hand in the meantime - the app is going
+        // away, or the person stopped it. It is not started again behind the
+        // back of the person who stopped it.
+        guard !self.manualStop.isStopped else { return }
         addLog("INFO", L10n.t("The extension did not answer, so the tunnel is restarted to pick up the change."))
+        AppLog.write("rule sync restart: the tunnel is restarted now")
 
         // the same path the on/off switch uses: it stops the tunnel, clears what
         // the extension has, and starts it again with the configuration of now.
         // the start waits for the stop to be through: a tunnel that is started
         // while the old one is still going down is a tunnel that stays down.
-        stopProxy { [weak self] in
+        let session = tunnelSession
+        // The rules are not cleared here.
+        //
+        // The tunnel comes up again with the list of the rules of right now,
+        // and the table of the extension is replaced in one step when it comes
+        // up. A clear in between empties the table of the extension while the
+        // tunnel is still up: the traffic that arrives in that time matches
+        // nothing and goes straight out, which is the thing the table must
+        // never do.
+        //
+        // The clear stays where it belongs: the app is going away, or the
+        // person stopped the proxy (see #51).
+        stopTheTunnel(clearsTheRules: false) { [weak self] theStopWasIssued, theStopThatWasAskedFor in
             guard let self = self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.startProxy()
-            }
+            // The answer of this stop is the answer of something that is
+            // over: a start was asked for after it, or a tunnel came up after
+            // it. That start is not started again by this one.
+            guard theStopWasIssued, let theStopThatWasAskedFor else { return }
+            AppLog.write("rule sync restart: the tunnel was asked to stop, the wait for it to be down begins")
+            self.startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)
         }
     }
+
+    // Starts the tunnel when the old one is really down.
+    //
+    // The stop is a request, and the request comes back before the tunnel is
+    // down. A tunnel that is started while the old one is still going down is
+    // a tunnel that stays down, so the wait is for the tunnel to say that it
+    // is down.
+    //
+    // The wait has a limit: a tunnel that never says that it is down must not
+    // keep the machine without a proxy for ever. But it is not started
+    // anyway: it would come up with the rules of before, or it would not come
+    // up at all. The person is told that the rules that are running are the
+    // ones from before, and the tunnel is left as it is.
+    //
+    // And a tunnel that was stopped by hand in the meantime is not started at
+    // all.
+    private func startTheTunnelWhenItIsDown(session: NETunnelProviderSession?,
+                                           theStopThatWasAskedFor: TheStopThatWasAskedFor) {
+        let deadline = Date().addingTimeInterval(tunnelDownWaitLimit)
+        // The restart is bound to the stop that was asked for, and to the one
+        // value that was captured when it was asked for. Every look of the
+        // wait asks whether a start was asked for since, or a tunnel came up
+        // since, and a restart that was overtaken stops here: it does not
+        // start the tunnel, and it does not put the watch of the tunnel before
+        // it back either.
+        func theWaitWasOvertaken() -> Bool {
+            return !theTokensOfTheStarts.runIfTheStopMayGoOn(theStopThatWasAskedFor,
+                                                             theStopIsByHand: false,
+                                                             theNumberOfTheTunnelThatIsUp: { channelSilence.theNumberOfTheTunnelThatIsUp },
+                                                             {})
+        }
+        func wait() {
+            if theWaitWasOvertaken() {
+                AppLog.write("rule sync restart: a start or a tunnel came after this restart was asked for, so the restart stops")
+                return
+            }
+            var state = TunnelRestartPlan.State.up
+            var stateText = "up"
+            if let session {
+                switch session.status {
+                case .disconnected, .invalid:
+                    state = .down
+                    stateText = "down"
+                    // The tunnel of this session is really down - it was read
+                    // here and now, and not taken from a request. So the
+                    // tunnel that is up is not up any more, and the next
+                    // tunnel that comes up is a tunnel of its own.
+                    self.theTunnelWentDown(ofTheSession: session)
+                    // Another tunnel took over already - the one of a start
+                    // that was asked for while this one was going down. The
+                    // tunnel is up, and this restart has nothing left to do:
+                    // it is not started a second time.
+                    if self.channelSilence.aTunnelIsUp {
+                        AppLog.write("rule sync restart: another tunnel is up already, so the tunnel is not started again")
+                        return
+                    }
+                case .disconnecting:
+                    state = .goingDown
+                    stateText = "going down"
+                default:
+                    state = .up
+                    stateText = "up"
+                }
+            }
+            let decision = TunnelRestartPlan.decide(stoppedByHand: self.manualStop.isStopped,
+                                                    state: state,
+                                                    pastTheLimit: Date() >= deadline)
+            AppLog.write("rule sync restart: the tunnel is \(stateText), the decision is \(decision)")
+            switch decision {
+            case .startTheTunnel:
+                // The mark of a tunnel that the person stopped by hand is not
+                // taken away: the person may have stopped it while the
+                // restart was on its way.
+                self.startProxy(isARestart: true)
+            case .keepWaiting:
+                // The wait is looked at often in the beginning, when the tunnel
+                // is expected to come down in a moment, and less often after
+                // that: a tunnel that takes its time is still a tunnel that is
+                // on its way down.
+                let waited = Date() >= deadline
+                DispatchQueue.main.asyncAfter(deadline: .now() + (waited ? 1.0 : 0.2), execute: wait)
+            case .giveUp:
+                // The person stopped the tunnel: it is not started again behind
+                // their back, and there is nothing to say about it.
+                guard !self.manualStop.isStopped else { return }
+                // The stop did not take and the tunnel is up: the traffic of
+                // the machine is proxied as it was. The app watches the tunnel
+                // again, so that the rules can be sent to it and so that it
+                // comes back if it goes down.
+                //
+                // Only the tunnel of this session. When another tunnel took
+                // over since - the one of a start that was asked for while
+                // this one was going down - that tunnel is up and watched
+                // already, and the watch is not put back on the old one.
+                self.tunnelStopRequested = false
+                if let session, state == .up,
+                   self.channelSilence.theSessionThatSaidItIsUp == ObjectIdentifier(session) {
+                    self.isProxyActive = true
+                    // The tunnel of the app is the same tunnel as before: the
+                    // stop did not take, and nothing new was started. So the
+                    // watch of it is put back, and nothing else.
+                    //
+                    // A new round and a new handshake would be a second round
+                    // for one tunnel, and a tunnel that answered nothing
+                    // would be counted twice: the row of the silent tunnels is
+                    // a row of tunnels, and this is one tunnel.
+                    self.keepWatchingTheTunnel(session: session)
+                    // the keeper watches the tunnel again: the app is the only
+                    // thing that can bring it back when macOS stops it
+                    self.startTunnelKeeper()
+                }
+                self.addLog("ERROR", L10n.t("The tunnel did not go down in time, so it was not started again; the rules that are running are the ones from before"))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: wait)
+    }
+
+    // How long the tunnel is waited for to go down before it is started again.
+    private let tunnelDownWaitLimit: TimeInterval = 5
 
     func sendProxyConfigsToExtension(session: NETunnelProviderSession) {
         let configsArray: [[String: Any]] = proxyConfigs.map { config in
@@ -5450,7 +7269,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     }
     
     func clearActivityLogs() {
-        activityLogs.removeAll()
+        activity.activityLogs.removeAll()
         // the lines that are waiting to be put on the screen go with them: they
         // were written before the log was cleared, and putting them on the
         // screen now would bring them back
@@ -5465,6 +7284,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // the line goes through the sink, which hands it over on the main thread,
     // and it goes on the screen with the other lines that are waiting.
     private func addLog(_ level: String, _ message: String) {
+        // The activity log of the app is a log as well, and the level of the
+        // log says how much of it is written down: a line that the level
+        // holds back is not in the window either.
+        //
+        // The lines of the extension that come over the channel are held back
+        // by the extension itself, and the lines that are read out of the
+        // unified log are held back by the log of the system. This is the
+        // third place, and it is held back in the same way.
+        guard AppLog.level(of: level).isWritten(at: AppLog.theLevel) else { return }
         activitySink.write(level, message)
     }
 

@@ -211,17 +211,17 @@ final class DNSQueueBook {
     // there: a line that does both at once is the old way of making a time of
     // milliseconds, and the rule of the program says that it is not used.
     private func middle(of times: [Double]) -> Int {
-        guard !times.isEmpty else { return 0 }
-        let sorted = times.sorted()
-        let middle = sorted[sorted.count / 2] * 1000
-        return Int(middle.rounded())
+        return DNSQueuePercent.middle(of: times)
     }
 
     // The most of the waits, in milliseconds.
     private func most(of times: [Double]) -> Int {
-        guard let value = times.max() else { return 0 }
-        let most = value * 1000
-        return Int(most.rounded())
+        return DNSQueuePercent.most(of: times)
+    }
+
+    // The ninetieth of the waits, in milliseconds.
+    private func atNinety(of times: [Double]) -> Int {
+        return DNSQueuePercent.atNinety(of: times)
     }
 
     // What the wait of the questions was.
@@ -233,14 +233,14 @@ final class DNSQueueBook {
         defer { lock.unlock() }
         var out = "\(picked) question(s) went out"
         if !waits.isEmpty {
-            out += ", they waited \(middle(of: waits)) ms in the middle and \(most(of: waits)) ms at the most"
+            out += ", they waited \(middle(of: waits)) ms in the middle, \(atNinety(of: waits)) ms at the 90th and \(most(of: waits)) ms at the most"
         }
         out += ", \(tooLate) of them were already too late"
         if !providerWaits.isEmpty {
-            out += "; the wait in the queue of the provider: \(middle(of: providerWaits)) ms in the middle and \(most(of: providerWaits)) ms at the most"
+            out += "; the wait in the queue of the provider: \(middle(of: providerWaits)) ms in the middle, \(atNinety(of: providerWaits)) ms at the 90th and \(most(of: providerWaits)) ms at the most"
         }
         if !relayWaits.isEmpty {
-            out += "; the wait in the queue of the relay: \(middle(of: relayWaits)) ms in the middle and \(most(of: relayWaits)) ms at the most"
+            out += "; the wait in the queue of the relay: \(middle(of: relayWaits)) ms in the middle, \(atNinety(of: relayWaits)) ms at the 90th and \(most(of: relayWaits)) ms at the most"
         }
         return out
     }
@@ -485,12 +485,14 @@ enum RemoteDNS {
             // A name that cannot be asked is not the same as a name that was
             // asked and got no answer. Before, this was silent.
             ProviderDiagnostics.note("DNS remote: no resolver is configured to ask \(name)",
+                                     level: .warning,
+                                     about: name,
                                      atMostEvery: RemoteDNS.sayInterval, key: "noresolver:\(name)")
             return nil
         }
         let endpoints = DNSRelayStore.shared.endpoints
         guard !endpoints.isEmpty else {
-            ProviderDiagnostics.note("DNS remote: no server can carry the question")
+            ProviderDiagnostics.note("DNS remote: no server can carry the question", level: .warning)
             return nil
         }
         // Every server that is left alone for a moment cannot be asked. When
@@ -500,6 +502,8 @@ enum RemoteDNS {
         let asked = endpoints.filter { !RemoteDNS.isPaused($0) }
         guard !asked.isEmpty else {
             ProviderDiagnostics.note("DNS remote: every server is left alone for a moment, \(name) was not asked",
+                                     level: .warning,
+                                     about: name,
                                      atMostEvery: RemoteDNS.sayInterval, key: "allpaused:\(name)")
             return nil
         }
@@ -554,6 +558,8 @@ enum RemoteDNS {
             // The kind of the question is written down with it, so that the
             // log can tell an ipv6 question from an ipv4 one.
             ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] through \(batch.map { $0.label }.joined(separator: ", "))",
+                                     level: .debug,
+                                     about: name,
                                      atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
             let group = DispatchGroup()
             // Every resolver of every server is asked at the same time.
@@ -565,7 +571,24 @@ enum RemoteDNS {
             // answer that was ready all along would come late.
             for pair in batch {
                 group.enter()
+                // The question goes into the queue of the relay, and the queue
+                // is counted: how many were in it, and how long this one waited
+                // there before a thread took it up.
+                //
+                // The queue has a width: a question that does not fit in it is
+                // not asked at all. The name is then answered by the other
+                // pairs, or by nobody.
+                guard let queuedAt = DNSQueueGate.relay.enter() else {
+                    group.leave()
+                    ProviderDiagnostics.note("DNS remote: the queue of the relay is full: \(name) was not asked of \(pair.label)",
+                                             level: .warning,
+                                             about: name,
+                                             atMostEvery: RemoteDNS.sayInterval, key: "full:\(name)")
+                    continue
+                }
                 queue.async {
+                    DNSQueueGate.relay.start(at: queuedAt)
+                    defer { DNSQueueGate.relay.leave() }
                     defer { group.leave() }
                     // The question is too late to be of any use.
                     //
@@ -593,6 +616,8 @@ enum RemoteDNS {
                                 let waitedMs = waited * 1000
                                 let budgetMs = DNSQueueBook.budget * 1000
                                 ProviderDiagnostics.note("DNS remote: \(name) was not asked: it had already waited \(Int(waitedMs.rounded())) ms and the provider gives up after \(Int(budgetMs.rounded())) ms",
+                                                         level: .warning,
+                                                         about: name,
                                                          atMostEvery: RemoteDNS.sayInterval, key: "toolate:\(name)")
                             }
                         }
@@ -897,6 +922,8 @@ enum RemoteDNS {
             // the server is left alone for a moment: it is not asked
             if RemoteDNS.isPaused(server) { continue }
             ProviderDiagnostics.note("DNS remote: asking \(name) over tcp through \(server.label)",
+                                     level: .debug,
+                                     about: name,
                                      atMostEvery: RemoteDNS.sayInterval, key: "asktcp:\(name)")
             // what happened to this server: a server that cannot be reached
             // is not there, and the next name has to know it
@@ -908,7 +935,19 @@ enum RemoteDNS {
             let leftForThisServer = deadline.timeIntervalSinceNow
             for resolver in resolvers {
                 group.enter()
+                // The queue of the relay has a width, and the question that
+                // does not fit in it is not asked at all.
+                guard let queuedAt = DNSQueueGate.relay.enter() else {
+                    group.leave()
+                    ProviderDiagnostics.note("DNS remote: the queue of the relay is full: \(name) was not asked of \(server.label)",
+                                             level: .warning,
+                                             about: name,
+                                             atMostEvery: RemoteDNS.sayInterval, key: "full:\(name)")
+                    continue
+                }
                 queue.async {
+                    DNSQueueGate.relay.start(at: queuedAt)
+                    defer { DNSQueueGate.relay.leave() }
                     defer { group.leave() }
                     guard let answer = client.ask(query: query,
                                                   destination: resolver.host,

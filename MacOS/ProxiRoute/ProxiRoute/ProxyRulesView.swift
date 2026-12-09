@@ -11,6 +11,18 @@ struct RuleNotice: Identifiable {
     let message: String
 }
 
+// What a change of the rules began in: the list it was made for, and the
+// generation of the rules at that moment.
+//
+// The list alone is not enough. A profile that is switched and switched back
+// leaves a list that reads the same, while the app took another list in
+// between - so the generation is kept with the list, and a change is written
+// only when both are still the ones of now.
+struct RuleListBegan {
+    let list: [[String: Any]]
+    let generation: Int
+}
+
 struct ProxyRule: Identifiable, Codable {
     var localId: String
     var name: String
@@ -96,6 +108,169 @@ struct ProxyRule: Identifiable, Codable {
     }
 }
 
+// A row of the table.
+//
+// A rule that is opened has a row of its own under it for every column of
+// names whose text does not fit in one line: that row reaches over the whole
+// width of the table.
+enum RuleTableRow: Identifiable {
+    case rule(ProxyRule)
+    case detail(ProxyRule, RuleDetail)
+
+    var id: String {
+        switch self {
+        case .rule(let rule): return rule.id
+        case .detail(let rule, let detail): return rule.id + "|" + detail.rawValue
+        }
+    }
+}
+
+// Which of the two columns of names a row shows.
+enum RuleDetail: String {
+    case programs
+    case hosts
+}
+
+// What a row of the table carries when it is dragged.
+//
+// The payload of the drop is what moves a rule, and not what the window
+// remembered when the drag began. A payload comes back later than the rule
+// was let go, and by then the next drag may have begun, so the payload
+// carries the id of the rule and the token of the drag, and the window
+// compares them when the payload comes back. The token also stands between
+// the drop and the list: an item that carries no token of this drag moves
+// nothing.
+enum RuleDrag {
+    // The app's Info.plist is generated (GENERATE_INFOPLIST_FILE), so it
+    // declares no custom UTI. A type built with exportedAs: asks for an
+    // exported declaration that is not there. The first drag on the machine
+    // gave no reaction at any step, and which step failed - the drag itself,
+    // the drop accepting, the provider read, the decode, the token guard -
+    // is not known from here; changing to the plain data type removes the
+    // dependence on a declaration, and the machine will say whether that was
+    // the failing step. The drop side checks before it moves anything: the
+    // item has to decode as a Payload of this drag's token, so a stray data
+    // item dragged in from somewhere else is dropped on the floor. What the
+    // data type does not limit is the receiving side: the onDrop of the row
+    // takes data from any provider, and the checks above are what stands
+    // between it and the list.
+    static let type = UTType.data
+
+    // The payload is read back on a thread of the system, so it is a type
+    // that belongs to no actor: a type that belongs to the main actor could
+    // not be decoded there.
+    nonisolated struct Payload: Codable {
+        let id: String
+        let token: UUID
+    }
+
+    // What a row hands out when it is dragged.
+    static func provider(of payload: Payload) -> NSItemProvider {
+        let provider = NSItemProvider()
+        let data = try? JSONEncoder().encode(payload)
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { done in
+            done(data, nil)
+            return nil
+        }
+        return provider
+    }
+
+    // What a dropped thing carries, when it carries something of this kind.
+    // What the drop handed over, told apart by where it failed. A drop that
+    // ends in nothing has to say which stage it stopped at: a read that
+    // failed and a payload that did not decode are two different answers,
+    // and one line that calls them the same names the wrong stage.
+    enum PayloadOutcome {
+        case loaded(Payload)
+        case readFailed
+        case undecodable
+    }
+
+    static func payload(of provider: NSItemProvider, then: @escaping (PayloadOutcome) -> Void) {
+        provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+            if let data {
+                let decoded = try? JSONDecoder().decode(Payload.self, from: data)
+                then(decoded.map { .loaded($0) } ?? .undecodable)
+            } else {
+                _ = error
+                then(.readFailed)
+            }
+        }
+    }
+}
+
+// Where a dragged rule would go if it were let go now.
+struct RuleDropMark: Equatable {
+    let targetId: String
+    // behind the rule of targetId, and not before it
+    let below: Bool
+}
+
+// What a row does when something is dragged over it.
+//
+// The row moves nothing itself: it says which rule is under the pointer and
+// whether the pointer is in the upper or the lower half of the row, and the
+// table does the move once, when the thing is let go. A row of a rule is 24
+// points high, so the half is 12 points.
+struct RuleRowDropDelegate: DropDelegate {
+    let targetId: String
+    // the row under a rule that is opened lies under that rule: whatever half
+    // of it the pointer is in, the rule would go behind the rule
+    let alwaysBelow: Bool
+    @Binding var draggingId: String?
+    @Binding var mark: RuleDropMark?
+    let onDrop: (RuleDrag.Payload, RuleDropMark) -> Void
+
+    private func mark(for info: DropInfo) -> RuleDropMark? {
+        guard let draggingId, draggingId != targetId else { return nil }
+        return RuleDropMark(targetId: targetId, below: alwaysBelow || info.location.y > 12)
+    }
+
+    func dropEntered(info: DropInfo) {
+        mark = mark(for: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard let now = mark(for: info) else { return DropProposal(operation: .forbidden) }
+        mark = now
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if mark?.targetId == targetId { mark = nil }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let now = mark(for: info)
+        let providers = info.itemProviders(for: [RuleDrag.type])
+        draggingId = nil
+        mark = nil
+        // Each line names one stage of the drop and what it led to, so that
+        // a drop that ends in nothing on the machine can be traced to the
+        // stage that failed. No line names a rule or carries a payload.
+        AppLog.write("rule drag: a drop was performed on a row; providers of the drag kind: \(providers.count)")
+        guard let now, let provider = providers.first else {
+            if now != nil { AppLog.write("rule drag: the drop had a place but no provider of the drag kind") }
+            return false
+        }
+        // What was dropped says what it is. The table is the one that says
+        // whether it still belongs to the list of now.
+        RuleDrag.payload(of: provider) { outcome in
+            DispatchQueue.main.async {
+                switch outcome {
+                case .loaded(let payload):
+                    onDrop(payload, now)
+                case .readFailed:
+                    AppLog.write("rule drag: the dropped item could not be read as data of the drag kind")
+                case .undecodable:
+                    AppLog.write("rule drag: the dropped item was read but did not decode as a payload of this app")
+                }
+            }
+        }
+        return true
+    }
+}
+
 struct ProxyRulesView: View {
     // the language of the app: the strings are read through it, so a change of
     // the language redraws the window
@@ -103,6 +278,76 @@ struct ProxyRulesView: View {
     @ObservedObject var viewModel: ProxiRouteViewModel
     @State private var rules: [ProxyRule] = []
     @State private var selectedRuleIds: Set<String> = []
+    // the rules that are opened: a rule opens when the three dots at the end
+    // of one of its names are pressed, and it stays open until they are
+    // pressed again
+    @State private var openedRules: Set<String> = []
+    // The widths the three columns of names ask for.
+    //
+    // The columns are as wide as the person wants them to be: the handle at
+    // the end of them is pulled to the side.
+    @State private var nameWanted: CGFloat = 250
+    @State private var bundleWanted: CGFloat = 350
+    @State private var hostWanted: CGFloat = 370
+    // the width a column had when its handle was taken hold of
+    @State private var widthAtGrab: CGFloat = 0
+    // the width the column that comes after it had at that moment
+    @State private var nextAtGrab: CGFloat = 0
+    // the rule the pointer is over
+    @State private var hoveredRule: String?
+    // the rule that is being dragged, and where it would go if it were let go
+    @State private var draggingRuleId: String?
+    @State private var dropMark: RuleDropMark?
+    // the rule a new one is asked to go behind, when the plus of a row is used
+    @State private var insertAfterRuleId: String?
+    // What the preferences held when the window read them, and what they held
+    // when the editor of a new rule was opened, when the editor of a rule was
+    // opened and when the drag that is going on began.
+    //
+    // The window writes the whole list back, so a list that something else has
+    // written since would be taken away by that write: the rules of another
+    // profile come in, a chain or a proxy that is taken away turns the rules
+    // that used it to direct. So the list is compared before anything is
+    // written, and nothing is written when it is not the list the change was
+    // made for.
+    //
+    // The lists are compared as they are, with every field and in order: the
+    // name of a rule and its id are part of what would be written over.
+    //
+    // The generation of the rules is kept with every one of them: the app
+    // takes a list in at the places where it does that (a profile that is
+    // switched, a list that is restored, a list that is rewritten because a
+    // proxy or a chain is gone, a list that this window wrote), and a change
+    // that began in another generation is not written.
+    @State private var preferencesSnapshot: [[String: Any]] = []
+    @State private var generationTheWindowRead = 0
+    @State private var snapshotWhenAdding: RuleListBegan?
+    @State private var snapshotWhenEditing: RuleListBegan?
+    @State private var snapshotWhenDragging: RuleListBegan?
+    // The number of the drag that is going on. It is a new one for every drag,
+    // so that a payload that comes back after the next drag began is not taken
+    // for the payload of that drag - and it is not a count, so that two
+    // windows cannot make the same one.
+    @State private var dragToken = UUID()
+    // what the window says when it does not do what was asked
+    @State private var refusal: RuleNotice?
+
+    // The widths of the columns that are as wide as their content.
+    private let checkWidth: CGFloat = 32
+    private let onWidth: CGFloat = 52
+    private let buttonsWidth: CGFloat = 88
+    private let numberWidth: CGFloat = 32
+    private let portsWidth: CGFloat = 100
+    private let protocolWidth: CGFloat = 64
+
+    // The smallest width the three columns of names can have.
+    private let nameMinWidth: CGFloat = 90
+    private let bundleMinWidth: CGFloat = 160
+    private let hostMinWidth: CGFloat = 180
+    // The smallest width the last column can have. It is the column that
+    // takes the room that is left over, so it is the one that is squeezed
+    // when the window is too narrow.
+    private let actionMinWidth: CGFloat = 110
     @State private var showAddRule = false
     @State private var editingRule: ProxyRule?
     // a rule that was opened after a warning, and the warning itself
@@ -153,7 +398,11 @@ struct ProxyRulesView: View {
                     .padding(.vertical, 8)
                 }
                 
-                Button(action: { showAddRule = true }) {
+                Button(action: {
+                    insertAfterRuleId = nil
+                    snapshotWhenAdding = theListItBeginsIn()
+                    showAddRule = true
+                }) {
                     HStack {
                         Image(systemName: "plus")
                         Text(L10n.t("Add Rule"))
@@ -180,94 +429,20 @@ struct ProxyRulesView: View {
                 }
                 Spacer()
             } else {
-                Table(rules) {
-                    TableColumn("") { rule in
-                        Toggle("", isOn: Binding(
-                            get: { selectedRuleIds.contains(rule.id) },
-                            set: { isSelected in
-                                if isSelected {
-                                    selectedRuleIds.insert(rule.id)
-                                } else {
-                                    selectedRuleIds.remove(rule.id)
-                                }
-                            }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .labelsHidden()
-                    }
-                    .width(32)
-
-                    TableColumn(L10n.t("On")) { rule in
-                        Toggle("", isOn: binding(for: rule))
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
-                    .width(44)
-
-                    TableColumn("") { rule in
-                        HStack(spacing: 12) {
-                            Button(action: { editRule(rule) }) {
-                                Image(systemName: "pencil")
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundColor(.blue)
-                            .help(L10n.t("Edit"))
-
-                            Button(action: { deleteRule(rule) }) {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundColor(.red)
-                            .help(L10n.t("Delete"))
-                        }
-                    }
-                    .width(60)
-
-                    TableColumn("SR") { rule in
-                        let index = (rules.firstIndex(where: { $0.id == rule.id }) ?? 0) + 1
-                        Text(verbatim: "\(index)")
-                    }
-                    .width(32)
-
-                    TableColumn(L10n.t("Name")) { rule in
-                        Text(rule.name.isEmpty ? "=" : rule.name)
-                            .foregroundColor(rule.name.isEmpty ? .secondary : .primary)
-                    }
-                    .width(min: 90, ideal: 120)
-
-                    TableColumn(L10n.t("Bundle ID")) { rule in
-                        RuleEntryCell(stored: rule.processNames,
-                                      separators: RulePatternValidator.programSeparators)
-                    }
-                    .width(min: 100, ideal: 140)
-
-                    TableColumn(L10n.t("Target Hosts")) { rule in
-                        RuleEntryCell(stored: rule.targetHosts,
-                                      separators: RulePatternValidator.hostSeparators,
-                                      keepRangesTogether: true)
-                    }
-                    .width(min: 100, ideal: 150)
-
-                    TableColumn(L10n.t("Target Ports")) { rule in
-                        Text(rule.targetPorts.isEmpty ? "Any" : rule.targetPorts)
-                    }
-                    .width(min: 70, ideal: 100)
-
-                    TableColumn(L10n.t("Protocol")) { rule in
-                        Text(rule.ruleProtocol)
-                    }
-                    .width(64)
-
-                    TableColumn(L10n.t("Action")) { rule in
-                        Text(actionDisplayName(rule.action))
-                            .foregroundColor(actionColor(rule.action))
-                            .fontWeight(.semibold)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .width(min: 120, ideal: 160)
-                }
+                rulesTable
                 .padding()
+
+                // What the order of the rows is, and what it is not.
+                //
+                // The order is the order the rules are read in, and it is not
+                // the whole story on this machine: the two things said here
+                // are the ones a person who drags a row to the top runs into.
+                Text(L10n.t("The rules are read from the top. Drag a row to change the order, and use the plus of a row to put a new rule behind it. The number of a row is its place in the list. On this machine a rule that leaves the program, the host and the port open is only a fallback, and for UDP a rule that names a program is asked before a rule that names everything."))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal)
+                    .padding(.bottom, 12)
 
                 // What the rules can match when this machine is the gateway of
                 // the network.
@@ -278,29 +453,62 @@ struct ProxyRulesView: View {
                 // the traffic of this machine, and a person who writes a rule
                 // for a program and then watches the traffic of the network
                 // go somewhere else should know why.
+                //
+                // It says "the rules the gateway has taken" and not "these
+                // rules": when the gateway does not take a change, the rules
+                // in this window are not the table it routes by.
                 if viewModel.runtimeMode == .gateway {
-                    Text(L10n.t("This machine is the gateway of the network: the traffic of the clients goes by these rules as well, except that a rule naming a program does not apply to it - a client of the network has no program. What such a rule can still match is the host, the port and the protocol."))
+                    Text(L10n.t("This machine is the gateway of the network: the traffic of the clients goes by the rules the gateway has taken. A rule naming a program does not apply to that traffic - a client of the network has no program; what such a rule can still match is the host, the port and the protocol. When the gateway does not take a change of the rules, it goes on with the table it had."))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal)
                         .padding(.bottom, 12)
                 }
+
+                // What became of the list that was given to the gateway the
+                // last time the rules changed here.
+                //
+                // It is said only while the list it is about is the list this
+                // window shows and the list that is in the preferences now: a
+                // list that another program wrote, or a list that another
+                // window wrote, is not the list of that answer.
+                if let answer = viewModel.theLastChangeOfTheRulesOfTheGateway,
+                   answer.change.theModeWasOn,
+                   RuleListClaim.theSameList(answer.theListItIsAbout, preferencesSnapshot),
+                   RuleListClaim.theSameList(answer.theListItIsAbout, theListInThePreferences()) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: theMarkOfTheGateway(answer.change))
+                            .foregroundColor(theColorOfTheGateway(answer.change))
+                        Text(theSayOfTheGateway(answer.change))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 12)
+                }
             }
         }
-        .frame(minWidth: 900, minHeight: 500)
+        .frame(minWidth: 1080, minHeight: 500)
         .onAppear {
             loadRules()
         }
         // reload when the active profile changes so an open window isn't stale
         .onChange(of: viewModel.activeProfile) { _ in
             selectedRuleIds.removeAll()
+            // a drag that began in the list of the profile before is over
+            dragToken = UUID()
             loadRules()
         }
-        .sheet(isPresented: $showAddRule) {
-            RuleEditorView(viewModel: viewModel, otherRules: rules, onCommit: { commitRule($0) })
+        .sheet(isPresented: $showAddRule, onDismiss: {
+            insertAfterRuleId = nil
+            snapshotWhenAdding = nil
+        }) {
+            RuleEditorView(viewModel: viewModel, otherRules: rules,
+                           onCommit: { commitRule($0, behind: insertAfterRuleId) })
         }
-        .sheet(item: $editingRule) { rule in
+        .sheet(item: $editingRule, onDismiss: { snapshotWhenEditing = nil }) { rule in
             RuleEditorView(viewModel: viewModel,
                            existingRule: rule,
                            otherRules: rules.filter { $0.id != rule.id },
@@ -322,6 +530,16 @@ struct ProxyRulesView: View {
         } message: {
             Text(notice?.message ?? "")
         }
+        // What the window says when it does not do what was asked: the new
+        // rule is not added, and nothing is written.
+        .alert(refusal?.title ?? "", isPresented: Binding(
+            get: { refusal != nil },
+            set: { if !$0 { refusal = nil } }
+        )) {
+            Button(L10n.t("OK"), role: .cancel) { refusal = nil }
+        } message: {
+            Text(refusal?.message ?? "")
+        }
     }
 
     // A rule that is switched off and names the same thing as another rule is
@@ -329,6 +547,9 @@ struct ProxyRulesView: View {
     // two rules fight over the same traffic. The warning does not stop the
     // user, the rule still opens.
     private func editRule(_ rule: ProxyRule) {
+        // the list this rule is opened for: a change of it is not written over
+        // whatever the list has become while the editor is open
+        snapshotWhenEditing = theListItBeginsIn()
         guard !rule.enabled else {
             editingRule = rule
             return
@@ -415,34 +636,726 @@ struct ProxyRulesView: View {
     // rules live in UserDefaults on the gui side, the extension is just a mirror
     private func loadRules() {
         let dicts = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        // what the window read is what it will write back later, unless it
+        // reads again or writes itself
+        preferencesSnapshot = dicts
+        // The generation of the list the window reads: the app may take
+        // another list in after this, and then nothing of this window is
+        // written - not even when that list reads the same as this one.
+        generationTheWindowRead = viewModel.theGenerationsOfTheRules.now
         rules = dicts.map { ProxyRule(dict: $0) }
+        buildIndexes()
+    }
+
+    // What the preferences hold right now.
+    private func theListInThePreferences() -> [[String: Any]] {
+        return UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+    }
+
+    // The list and the generation a change that begins now is made for.
+    private func theListItBeginsIn() -> RuleListBegan {
+        return RuleListBegan(list: preferencesSnapshot,
+                             generation: viewModel.theGenerationsOfTheRules.now)
+    }
+
+    // Whether the list in the preferences is the list the change was made for.
+    //
+    // The preferences are read once, and the list the change began in and the
+    // list the window read both have to be that one list, in the generation
+    // the change began in. The window writes the whole list, so a list that is
+    // not that one would be written over.
+    private func theListIsStillTheOne(_ began: RuleListBegan?) -> Bool {
+        guard let began else { return false }
+        return RuleListClaim.mayBeWritten(generationWhenItBegan: began.generation,
+                                          generationTheWindowRead: generationTheWindowRead,
+                                          generationNow: viewModel.theGenerationsOfTheRules.now,
+                                          listWhenItBegan: began.list,
+                                          listTheWindowRead: preferencesSnapshot,
+                                          listNow: theListInThePreferences())
+    }
+
+    // What the window says about the list that was given to the gateway.
+    //
+    // It says what became of that one list at the moment it was given. It
+    // does not say that the traffic of the terminals of the network went by
+    // the new order: that is what the traffic says, and not this line.
+    private func theSayOfTheGateway(_ change: GatewayRulesChange) -> String {
+        switch change.kind {
+        case .theGatewayWasOnAndTookIt:
+            return L10n.t("The gateway was on and took the new order: the connections that come next are decided by it, and the connections that are open keep the route they were given.")
+        case .theGatewayWasOnAndKeptItsList:
+            return L10n.f("The gateway was on and did not take the new order this time: it kept the table it had at that moment. %@", theReasonsOfTheGateway(change))
+        case .savedAndTheSnapshotTookIt:
+            return L10n.t("The new order is saved and waits to be applied: the gateway was not on at that moment, and it asks the app for its rules again when it comes up.")
+        case .savedAndTheSnapshotRefusedIt:
+            return L10n.f("The new order is saved, but it was not kept for the next start of the gateway. %@ The gateway asks the app for its rules again when it comes up.", theReasonsOfTheGateway(change))
+        }
+    }
+
+    // Why the gateway did not take the list: the rules that are broken in the
+    // app itself first, the rules that need something the gateway was not
+    // given after them.
+    private func theReasonsOfTheGateway(_ change: GatewayRulesChange) -> String {
+        var reasons: [String] = []
+        if !change.unknown.isEmpty {
+            reasons.append(L10n.f("A rule names %@, which the list of the app does not have or cannot work with: that rule has to be put right first.", change.unknown.joined(separator: ", ")))
+        }
+        if !change.missing.isEmpty {
+            reasons.append(L10n.f("A rule names %@, which the gateway was not given: the configuration of the gateway has to be loaded again.", change.missing.joined(separator: ", ")))
+        }
+        return reasons.joined(separator: " ")
+    }
+
+    // The mark that goes with the line: a table that was taken, a table that
+    // waits, and a table that was not taken.
+    private func theMarkOfTheGateway(_ change: GatewayRulesChange) -> String {
+        switch change.kind {
+        case .theGatewayWasOnAndTookIt: return "checkmark.circle"
+        case .savedAndTheSnapshotTookIt: return "clock"
+        case .theGatewayWasOnAndKeptItsList, .savedAndTheSnapshotRefusedIt: return "exclamationmark.triangle"
+        }
+    }
+
+    private func theColorOfTheGateway(_ change: GatewayRulesChange) -> Color {
+        switch change.kind {
+        case .theGatewayWasOnAndTookIt: return .green
+        case .savedAndTheSnapshotTookIt: return .secondary
+        case .theGatewayWasOnAndKeptItsList, .savedAndTheSnapshotRefusedIt: return .orange
+        }
+    }
+
+    // The rows of the table.
+    //
+    // A rule that is opened has a row of its own under it for every column of
+    // names whose text does not fit in one line: that row reaches over the
+    // whole width of the table.
+    private func rows(widths: ColumnWidths) -> [RuleTableRow] {
+        var out: [RuleTableRow] = []
+        for rule in rules {
+            out.append(.rule(rule))
+            if openedRules.contains(rule.id) {
+                if isCutOff(rule, isHost: false, width: widths.bundle) {
+                    out.append(.detail(rule, .programs))
+                }
+                if isCutOff(rule, isHost: true, width: widths.host) {
+                    out.append(.detail(rule, .hosts))
+                }
+            }
+        }
+        return out
+    }
+
+    // Whether the names of a rule are cut off in their column.
+    //
+    // The text of a cell is one line high, and it is cut off with three dots
+    // when it is longer than the column. A name that is cut off is shown in a
+    // row of its own, and a name that is not cut off is not.
+    private func isCutOff(_ rule: ProxyRule, isHost: Bool, width: CGFloat) -> Bool {
+        let names = entries(of: rule, isHost: isHost)
+        let text = RuleEntryText.width(of: names, overlaps: overlapsOf(rule, isHost: isHost))
+        return text + RuleEntryText.buttonSpace > width
+    }
+
+    // The numbers of the rules that name the same thing, for the entries of
+    // this rule.
+    private func overlapsOf(_ rule: ProxyRule, isHost: Bool) -> [[Int]] {
+        guard let index = rules.firstIndex(where: { $0.id == rule.id }) else { return [] }
+        let index2 = isHost ? hostOverlaps : programOverlaps
+        return index2.numbers(inRule: index)
+    }
+
+    // The three dots at the end of a cell open the rule of it, and they close
+    // it again.
+    private func toggleRule(_ rule: ProxyRule) {
+        if openedRules.contains(rule.id) {
+            openedRules.remove(rule.id)
+        } else {
+            openedRules.insert(rule.id)
+        }
+    }
+
+    // The names of a rule in one column of the table.
+    //
+    // The rule itself shows one line, and the row under it shows everything
+    // the rule names: the names of the programs are in the row of the
+    // programs, and the names of the hosts are in the row of the hosts.
+    private func namesCell(_ rule: ProxyRule, isHost: Bool, width: CGFloat) -> some View {
+        return RuleNamesCell(stored: isHost ? rule.targetHosts : rule.processNames,
+                             separators: isHost ? RulePatternValidator.hostSeparators
+                                                : RulePatternValidator.programSeparators,
+                             keepRangesTogether: isHost,
+                             isHost: isHost,
+                             families: isHost ? hostFamilies : programFamilies,
+                             overlaps: overlapsOf(rule, isHost: isHost),
+                             isCutOff: isCutOff(rule, isHost: isHost, width: width),
+                             showsEverything: false,
+                             onToggle: { toggleRule(rule) })
+    }
+
+    // The number of a rule in the list: the first rule is 1.
+    private func number(of rule: ProxyRule) -> Int {
+        return (rules.firstIndex(where: { $0.id == rule.id }) ?? 0) + 1
+    }
+
+    // The widths of the three columns that share the room there is.
+    struct ColumnWidths {
+        let name: CGFloat
+        let bundle: CGFloat
+        let host: CGFloat
+        // the last column: it is as wide as the room that is left over
+        let action: CGFloat
+    }
+
+    // The table of the rules.
+    //
+    // The table is not the table of the system: the row that shows everything
+    // a rule names has to reach over the cells that are after it, and a cell
+    // of the table of the system cannot do that.
+    //
+    // The line of the titles is above the rows and not inside them, so it
+    // stays where it is when the rows are scrolled.
+    private var rulesTable: some View {
+        GeometryReader { geo in
+            let widths = columnWidths(total: geo.size.width)
+            VStack(spacing: 0) {
+                headerRow(widths: widths)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        // The rows of a rule that is opened are one group: the
+                        // line of a rule that would go behind it is drawn once,
+                        // under the last row of the group.
+                        let tableRows = rows(widths: widths)
+                        ForEach(Array(tableRows.enumerated()), id: \.element.id) { pair in
+                            let isLastOfGroup = pair.offset + 1 >= tableRows.count
+                                || { if case .rule = tableRows[pair.offset + 1] { return true }
+                                      return false }()
+                            switch pair.element {
+                            case .rule(let rule):
+                                ruleRow(rule, index: pair.offset, widths: widths,
+                                        total: geo.size.width, isLastOfGroup: isLastOfGroup)
+                            case .detail(let rule, let detail):
+                                detailRow(rule, detail, widths: widths, total: geo.size.width,
+                                          isLastOfGroup: isLastOfGroup)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The widths of the columns.
+    //
+    // The three columns of names are as wide as the person wants them to be:
+    // the handle at the end of them is pulled to the side. The last column
+    // takes the room that is left over, so that the table is exactly as wide
+    // as the window and its right edge is the same as the right edge of the
+    // rows that show everything a rule names. When there is not enough room,
+    // the three columns of names share what there is.
+    private func columnWidths(total: CGFloat) -> ColumnWidths {
+        let fixed = checkWidth + onWidth + buttonsWidth + numberWidth
+            + portsWidth + protocolWidth
+        let room = max(0, total - fixed)
+        let wanted = nameWanted + bundleWanted + hostWanted
+        if wanted + actionMinWidth <= room {
+            return ColumnWidths(name: nameWanted,
+                                bundle: bundleWanted,
+                                host: hostWanted,
+                                action: room - wanted)
+        }
+        // there is not enough room: the three columns of names share it
+        var share = max(0, room - actionMinWidth)
+        var widths = [max(nameMinWidth, nameWanted),
+                      max(bundleMinWidth, bundleWanted),
+                      max(hostMinWidth, hostWanted)]
+        let sum = widths[0] + widths[1] + widths[2]
+        if sum > share {
+            // even the smallest widths do not fit: they are squeezed into it
+            let factor = share / max(1, sum)
+            widths = widths.map { $0 * factor }
+        }
+        return ColumnWidths(name: widths[0], bundle: widths[1], host: widths[2],
+                            action: actionMinWidth)
+    }
+
+    // The line of the titles of the columns.
+    private func headerRow(widths: ColumnWidths) -> some View {
+        HStack(spacing: 0) {
+            headerCell("", width: checkWidth)
+            headerCell(L10n.t("On"), width: onWidth)
+            headerCell("", width: buttonsWidth)
+            headerCell("SR", width: numberWidth)
+            headerCell(L10n.t("Name"), width: widths.name,
+                       resize: $nameWanted, next: $bundleWanted, nextMin: bundleMinWidth)
+            headerCell(L10n.t("Bundle ID"), width: widths.bundle,
+                       resize: $bundleWanted, next: $hostWanted, nextMin: hostMinWidth)
+            headerCell(L10n.t("Target Hosts"), width: widths.host,
+                       resize: $hostWanted)
+            headerCell(L10n.t("Target Ports"), width: portsWidth)
+            headerCell(L10n.t("Protocol"), width: protocolWidth)
+            headerCell(L10n.t("Action"), width: widths.action)
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+        .frame(height: 24)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    // The title of a column, and the handle that makes the column wider or
+    // narrower.
+    private func headerCell(_ text: String, width: CGFloat,
+                            resize: Binding<CGFloat>? = nil,
+                            next: Binding<CGFloat>? = nil,
+                            nextMin: CGFloat = 0) -> some View {
+        HStack(spacing: 0) {
+            Text(text)
+                .frame(width: max(0, width - 14), alignment: .leading)
+                .padding(.leading, 6)
+            if let resize {
+                grabber(resize, next, nextMin)
+            }
+        }
+        .frame(width: width, alignment: .leading)
+        .overlay(alignment: .trailing) {
+            // The line between the columns: it says where a column ends, and
+            // where it can be pulled to. It does not take the mouse, so that
+            // the handle under it still gets it.
+            if resize != nil {
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.35))
+                    .frame(width: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    // The handle at the end of a column.
+    //
+    // A column of names is as wide as the person wants it to be: the handle
+    // is taken hold of and pulled to the side. The column follows the pointer,
+    // and the column that comes after it gives the room that is needed.
+    //
+    // The drag is measured in the whole screen and not in the handle: the
+    // handle stands at the end of the column, so it moves when the column
+    // moves, and a distance measured in it would be half of the real one.
+    private func grabber(_ width: Binding<CGFloat>, _ next: Binding<CGFloat>?, _ nextMin: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color.clear)
+            .frame(width: 12)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { NSCursor.resizeLeftRight.set() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        if widthAtGrab == 0 {
+                            widthAtGrab = width.wrappedValue
+                            nextAtGrab = next?.wrappedValue ?? 0
+                        }
+                        let wanted = max(60, widthAtGrab + value.translation.width)
+                        width.wrappedValue = wanted
+                        if let next {
+                            // the column that comes after gives the room
+                            next.wrappedValue = max(nextMin,
+                                                    nextAtGrab - (wanted - widthAtGrab))
+                        }
+                    }
+                    .onEnded { _ in
+                        widthAtGrab = 0
+                        nextAtGrab = 0
+                    }
+            )
+    }
+
+    // The row of a rule.
+    private func ruleRow(_ rule: ProxyRule, index: Int, widths: ColumnWidths, total: CGFloat,
+                         isLastOfGroup: Bool) -> some View {
+        HStack(spacing: 0) {
+            cell(width: checkWidth) {
+                Toggle("", isOn: Binding(
+                    get: { selectedRuleIds.contains(rule.id) },
+                    set: { isSelected in
+                        if isSelected {
+                            selectedRuleIds.insert(rule.id)
+                        } else {
+                            selectedRuleIds.remove(rule.id)
+                        }
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+            }
+            cell(width: onWidth) {
+                Toggle("", isOn: binding(for: rule))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            cell(width: buttonsWidth) {
+                HStack(spacing: 10) {
+                    // The plus puts a new rule right behind this one. It is
+                    // there only while the pointer is over the row, so that
+                    // the rows stay as quiet as they were; the room for it is
+                    // always kept, so that the columns do not move.
+                    Button(action: { addRuleBelow(rule) }) {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(.green)
+                    .help(L10n.t("Insert a rule below this one"))
+                    .opacity(hoveredRule == rule.id ? 1 : 0)
+                    .allowsHitTesting(hoveredRule == rule.id)
+
+                    Button(action: { editRule(rule) }) {
+                        Image(systemName: "pencil")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(.blue)
+                    .help(L10n.t("Edit"))
+
+                    Button(action: { deleteRule(rule) }) {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(.red)
+                    .help(L10n.t("Delete"))
+                }
+            }
+            cell(width: numberWidth) {
+                Text(verbatim: "\(number(of: rule))")
+            }
+            cell(width: widths.name) {
+                Text(rule.name.isEmpty ? "=" : rule.name)
+                    .foregroundColor(rule.name.isEmpty ? .secondary : .primary)
+            }
+            cell(width: widths.bundle) {
+                namesCell(rule, isHost: false, width: widths.bundle)
+            }
+            cell(width: widths.host) {
+                namesCell(rule, isHost: true, width: widths.host)
+            }
+            cell(width: portsWidth) {
+                Text(rule.targetPorts.isEmpty ? "Any" : rule.targetPorts)
+            }
+            cell(width: protocolWidth) {
+                Text(rule.ruleProtocol)
+            }
+            cell(width: widths.action) {
+                Text(actionDisplayName(rule.action))
+                    .foregroundColor(actionColor(rule.action))
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .frame(height: 24)
+        .background(background(of: rule, index: index))
+        .overlay(alignment: .bottom) { Divider().opacity(0.25) }
+        .onHover { inside in
+            hoveredRule = inside ? rule.id : (hoveredRule == rule.id ? nil : hoveredRule)
+        }
+        .onDrag {
+            dragToken = UUID()
+            draggingRuleId = rule.id
+            snapshotWhenDragging = theListItBeginsIn()
+            // One line per drag, at the moment it begins: if a drag on the
+            // machine gives no reaction at all, this line says whether the
+            // drag itself ever started. It names nothing of the rule.
+            AppLog.write("rule drag: a drag of a rule began (token was handed out)")
+            return RuleDrag.provider(of: RuleDrag.Payload(id: rule.id, token: dragToken))
+        }
+        .onDrop(of: [RuleDrag.type],
+                delegate: RuleRowDropDelegate(targetId: rule.id,
+                                              alwaysBelow: false,
+                                              draggingId: $draggingRuleId,
+                                              mark: $dropMark,
+                                              onDrop: { dropRule($0, $1) }))
+        .overlay(alignment: .top) {
+            if dropMark == RuleDropMark(targetId: rule.id, below: false) { insertionLine }
+        }
+        .overlay(alignment: .bottom) {
+            // The line of a rule that is opened is drawn at the end of the
+            // rows of that rule, and not under every one of them.
+            if isLastOfGroup, dropMark == RuleDropMark(targetId: rule.id, below: true) { insertionLine }
+        }
+    }
+
+    // The row that shows everything a rule names.
+    //
+    // The cells after the name are one cell in this row: the text of the row
+    // reaches over them, and it goes over as many lines as the row is wide.
+    private func detailRow(_ rule: ProxyRule, _ detail: RuleDetail, widths: ColumnWidths, total: CGFloat,
+                           isLastOfGroup: Bool) -> some View {
+        let isHost = detail == .hosts
+        let text = RuleEntryText.make(entries: entries(of: rule, isHost: isHost),
+                                      families: isHost ? hostFamilies : programFamilies,
+                                      overlaps: overlapsOf(rule, isHost: isHost),
+                                      isHost: isHost)
+        // The cells that are before the one that is merged.
+        //
+        // The cells that come after the name are one cell in this row: the
+        // row of the programs and the row of the hosts both start right after
+        // the name, so that the text has the whole width of the table.
+        let before = checkWidth + onWidth + buttonsWidth + numberWidth + widths.name
+        // the room that is left in the row is the cell that is merged
+        //
+        // The padding of the text is counted out of the room, so that the row
+        // is as wide as the table and no more.
+        let merged = max(120, total - before - 12)
+        return HStack(spacing: 0) {
+            // The cells that are empty are not an empty view: an empty view has
+            // no size at all, so the cell of it would take no room and the row
+            // would be moved to the left of the table.
+            cell(width: checkWidth) { Color.clear }
+            cell(width: onWidth) { Color.clear }
+            cell(width: buttonsWidth) { Color.clear }
+            cell(width: numberWidth) {
+                Text(verbatim: "\(number(of: rule))")
+                    .foregroundColor(.secondary)
+            }
+            cell(width: widths.name) {
+                Text(rule.name.isEmpty ? "=" : rule.name)
+                    .foregroundColor(.secondary)
+            }
+            // The cell that is merged: the text of the row reaches over the
+            // cells that are after it.
+            //
+            // The width of the text is the width of the cell, so that the text
+            // goes over as many lines as the row is wide. A text that is asked
+            // for its own width would make the row wider than the table, and
+            // the whole table would be moved to the side.
+            Text(text)
+                .lineLimit(nil)
+                .frame(width: merged, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 6)
+        }
+        // The row that was not there a moment ago is shown to be there: a
+        // light ground under it and a line around it.
+        //
+        // The ground is under the names and not over them. The names of a
+        // rule carry the color of their family, and a color that is put
+        // under a translucent layer loses its edge - the row that says what
+        // the rule names is the row where the colors are.
+        //
+        // The line is drawn inside the row (strokeBorder), so that it does
+        // not lie on the text either. And it replaces the line that used to
+        // be at the bottom of this row: the line around the row is that line
+        // now, and it is on all four sides.
+        .background(Color.secondary.opacity(0.10))
+        .overlay {
+            Rectangle()
+                .strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1)
+        }
+        .onDrop(of: [RuleDrag.type],
+                delegate: RuleRowDropDelegate(targetId: rule.id,
+                                              alwaysBelow: true,
+                                              draggingId: $draggingRuleId,
+                                              mark: $dropMark,
+                                              onDrop: { dropRule($0, $1) }))
+        .overlay(alignment: .bottom) {
+            if isLastOfGroup, dropMark == RuleDropMark(targetId: rule.id, below: true) { insertionLine }
+        }
+    }
+
+    // The line that says where a dragged rule would go.
+    private var insertionLine: some View {
+        Rectangle()
+            .fill(Color.accentColor)
+            .frame(height: 2)
+    }
+
+    // The background of a row.
+    //
+    // The rows take turns in being a little gray, and the row the pointer is
+    // over is a little gray as well: the table of the system does the same.
+    private func background(of rule: ProxyRule, index: Int) -> Color {
+        if hoveredRule == rule.id { return Color.secondary.opacity(0.10) }
+        return index % 2 == 1 ? Color.secondary.opacity(0.04) : Color.clear
+    }
+
+    // A cell of a row.
+    private func cell<C: View>(width: CGFloat, @ViewBuilder _ content: () -> C) -> some View {
+        content()
+            .padding(.horizontal, 6)
+            .frame(width: width, alignment: .leading)
+    }
+
+    // The families of the two columns of names.
+    //
+    // The index is built over every rule of the column, and not over one rule
+    // at a time: a family that is split over two rules is one family, and it
+    // has one color in both of them.
+    //
+    // The indexes are kept and not made again for every cell: a cell of the
+    // table asks for the color of its entries, and the index is the work of
+    // the whole column.
+    @State private var programFamilies = RuleFamilyIndex(entries: [], isHost: false)
+    @State private var hostFamilies = RuleFamilyIndex(entries: [], isHost: true)
+
+    // The rules that name the same thing as another rule, for the two columns
+    // of names.
+    @State private var programOverlaps = RuleOverlapIndex(ruleEntries: [])
+    @State private var hostOverlaps = RuleOverlapIndex(ruleEntries: [])
+
+    // The indexes are made again when the rules change.
+    private func buildIndexes() {
+        let programs = rules.map { entries(of: $0, isHost: false) }
+        let hosts = rules.map { entries(of: $0, isHost: true) }
+        programFamilies = RuleFamilyIndex(entries: programs, isHost: false)
+        hostFamilies = RuleFamilyIndex(entries: hosts, isHost: true)
+        programOverlaps = RuleOverlapIndex(ruleEntries: programs)
+        hostOverlaps = RuleOverlapIndex(ruleEntries: hosts)
+    }
+
+    // The entries of a rule, in the order they are written.
+    private func entries(of rule: ProxyRule, isHost: Bool) -> [String] {
+        if isHost {
+            return RulePatternValidator
+                .entries(rule.targetHosts,
+                         separators: RulePatternValidator.hostSeparators,
+                         keepRangesTogether: true)
+                .map { $0.text }
+        }
+        return RulePatternValidator
+            .entries(rule.processNames, separators: RulePatternValidator.programSeparators)
+            .map { $0.text }
     }
 
     // persist the current list and push it to the extension if the tunnel is up
     private func saveAndSync() {
-        UserDefaults.standard.set(rules.map { $0.toDict() }, forKey: "proxyRules")
+        let written = rules.map { $0.toDict() }
+        UserDefaults.standard.set(written, forKey: "proxyRules")
+        // the window wrote this list itself, so this is what the preferences
+        // hold from now on
+        preferencesSnapshot = written
         // The list of what the launch agent waits for is made of the proxies
         // that the rules point to. A rule that was changed here can point at
         // another proxy, so the list has to be written again - the rules do
         // not go through the view model to be saved.
         viewModel.refreshUpstreamWaitFile()
-        if let session = viewModel.tunnelSession {
-            RuleManager.resyncRules(session: session) { _, _ in }
+        // The list is written down. Now it has to reach the extension, and the
+        // view model is the one that knows how that is done: over the message
+        // channel when the channel answers, and with a restart of the tunnel
+        // when it does not.
+        //
+        // Before this line was written down the window sent the rules by
+        // itself and only wrote down what came back. A build that is not
+        // signed by a developer gets no answer on that channel, so the rules
+        // stayed where they were and the person who changed a rule in the
+        // window saw a change that did nothing.
+        //
+        // It says what became of this save. When the list it wrote is not in
+        // the preferences any more, another program wrote in between: the
+        // window reads the list that is there now and says what happened.
+        switch viewModel.rulesWereChangedInTheWindow(theListThatWasWritten: written) {
+        case .itWentThrough:
+            // The app took this list in, so the generation of the rules moved
+            // on: the window is the one that wrote it, and it goes on with
+            // the new generation. Another window that still shows the list of
+            // before has the old number and writes nothing.
+            generationTheWindowRead = viewModel.theGenerationsOfTheRules.now
+        case .replacedBeforeTheGateway:
+            loadRules()
+            refusal = RuleNotice(title: L10n.t("The rules changed"),
+                                 message: L10n.t("The list of the rules was written by another program while this change was being saved, so this change was not saved and nothing was sent to the gateway or to the extension. The list was read again."))
+        case .replacedAfterTheGateway:
+            loadRules()
+            refusal = RuleNotice(title: L10n.t("The rules changed"),
+                                 message: L10n.t("The list of the rules was written by another program right after this change was saved, so nothing was sent to the extension under this change and the window does not show what the gateway said about it any more. The list was read again."))
         }
     }
 
-    func commitRule(_ rule: ProxyRule) {
+    // A new rule is asked to go behind this one.
+    private func addRuleBelow(_ rule: ProxyRule) {
+        insertAfterRuleId = rule.id
+        snapshotWhenAdding = theListItBeginsIn()
+        showAddRule = true
+    }
+
+    // A rule was let go over another one: it goes before or behind it.
+    //
+    // The order of the list is the order the rules are read in, so the list is
+    // written and given to the gateway and to the extension like any other
+    // change of the rules.
+    //
+    // The payload comes back later than the rule was let go. It is acted on
+    // only when it is the payload of the drag that is going on now and when
+    // the preferences still hold the list the drag began in: a newer drag, the
+    // rules of another profile that came in meanwhile, or a rule that was
+    // turned to direct because its proxy is gone, are not moved by it.
+    private func dropRule(_ payload: RuleDrag.Payload, _ mark: RuleDropMark) {
+        guard payload.token == dragToken else {
+            AppLog.write("rule drag: the dropped payload carried a token of another drag, so nothing was moved")
+            return
+        }
+        // The list the drag began in, the list the window read and the list
+        // that is in the preferences now have to be one list. When they are
+        // not, nothing is written, the window reads the list again - it would
+        // go on refusing otherwise - and the person is told.
+        guard theListIsStillTheOne(snapshotWhenDragging) else {
+            loadRules()
+            refusal = RuleNotice(title: L10n.t("The rules changed"),
+                                 message: L10n.t("The list of the rules changed while the rule was being moved, so the new order was not saved and the list was read again. Move the rule again."))
+            return
+        }
+        guard let from = rules.firstIndex(where: { $0.id == payload.id }),
+              let target = rules.firstIndex(where: { $0.id == mark.targetId }),
+              from != target else { return }
+        let place = mark.below ? target + 1 : target
+        let newRules = RuleOrder.moved(rules, id: payload.id, toPlace: place, idOf: \.id)
+        guard newRules.map(\.id) != rules.map(\.id) else { return }
+        rules = newRules
+        // the numbers of the rules that name the same thing are the numbers of
+        // the places, so they are made again
+        buildIndexes()
+        saveAndSync()
+    }
+
+    func commitRule(_ rule: ProxyRule, behind: String? = nil) {
         if let index = rules.firstIndex(where: { $0.localId == rule.localId }) {
+            // The list the editor was opened for, the list the window read and
+            // the list in the preferences have to be one list. When they are
+            // not, nothing is written, the window reads the list again, and
+            // the person is told.
+            guard theListIsStillTheOne(snapshotWhenEditing) else {
+                loadRules()
+                refusal = RuleNotice(title: L10n.t("The rules changed"),
+                                     message: L10n.t("The list of the rules changed while this rule was being written, so the change was not saved and the list was read again. Open the editor again to make it."))
+                return
+            }
             rules[index] = rule
         } else {
-            rules.append(rule)
+            // A new rule goes behind the rule that was asked for, and to the
+            // end when none was. Nothing is added when the list is not the one
+            // the editor was opened for, or when the rule it was to go behind
+            // is not there any more: the person is told, instead of getting a
+            // rule in a place they did not ask for.
+            guard theListIsStillTheOne(snapshotWhenAdding) else {
+                loadRules()
+                refusal = RuleNotice(title: L10n.t("The rules changed"),
+                                     message: L10n.t("The list of the rules changed while this rule was being written, so the new rule was not added and the list was read again. Open the editor again to add it."))
+                return
+            }
+            guard let newRules = RuleOrder.inserted(rules, item: rule, behind: behind, idOf: \.id) else {
+                refusal = RuleNotice(title: L10n.t("The rule is gone"),
+                                     message: L10n.t("The rule this one was to go behind is not in the list any more, so the new rule was not added. Open the editor again to add it."))
+                return
+            }
+            rules = newRules
         }
+        // the names of the rule changed, so the families and the numbers of the
+        // rules that name the same thing are made again
+        buildIndexes()
         saveAndSync()
     }
 
     private func deleteRule(_ rule: ProxyRule) {
         rules.removeAll { $0.localId == rule.localId }
         selectedRuleIds.remove(rule.localId)
+        // a rule that is gone is not named by any other rule any more
+        buildIndexes()
         saveAndSync()
     }
 
@@ -501,6 +1414,9 @@ struct ProxyRulesView: View {
             let importedRules = try JSONDecoder().decode([ProxyRule].self, from: data)
             // decode drops localId so each imported rule already has a fresh one
             rules.append(contentsOf: importedRules)
+            // the rules that were imported name things that the other rules
+            // name as well, so the numbers of them are made again
+            buildIndexes()
             saveAndSync()
         } catch {
             print(L10n.f("Failed to import rules: %@", "\(error)"))
@@ -542,15 +1458,17 @@ struct RuleEditorView: View {
         self.onCommit = onCommit
 
         _ruleName = State(initialValue: existingRule?.name ?? "")
-        // the rule is stored with the entries in one line, the editor shows
-        // them one per line
-        _processNames = State(initialValue: RulePatternValidator.displayForm(
-            existingRule?.processNames ?? "*",
-            separators: RulePatternValidator.programSeparators))
-        _targetHosts = State(initialValue: RulePatternValidator.displayForm(
-            existingRule?.targetHosts ?? "*",
-            separators: RulePatternValidator.hostSeparators,
-            keepRangesTogether: true))
+        // The text of the box is the text of the rule: the names are in one
+        // line, separated by "; ", and the box wraps them.
+        //
+        // The box shows what is in it, and what is in it is what the person
+        // wrote: a person who wants the names one per line types the line
+        // breaks and the box shows them one per line, and a person who wants
+        // them in one line types the semicolons. Both are read the same way
+        // when the rule is saved, and the rule that is saved is the one the
+        // extension reads.
+        _processNames = State(initialValue: existingRule?.processNames ?? "*")
+        _targetHosts = State(initialValue: existingRule?.targetHosts ?? "*")
         _targetPorts = State(initialValue: existingRule?.targetPorts ?? "*")
         // A new rule covers both protocols, like the rules of the other platforms.
         // A rule that says "TCP" leaves the udp of the same program to another
@@ -564,7 +1482,19 @@ struct RuleEditorView: View {
     }
 
     var body: some View {
-        VStack(spacing: 20) {
+        // The two lists are checked once, and the marks of the two boxes are
+        // made out of the check.
+        //
+        // The body of the editor is asked for again every time the app says
+        // something - the traffic of the machine is read once a second - and
+        // the check of a list of two hundred names is not free. It was made
+        // five times for every body, and the editor was not usable while it
+        // did it.
+        let processEntries = self.processEntries
+        let processIndex = self.usedPrograms
+        let hostEntries = self.hostEntries
+        let hostIndex = self.usedHosts
+        return VStack(spacing: 20) {
             Text(isEditMode ? L10n.t("Edit Rule") : L10n.t("Add Rule"))
                 .font(.title2)
                 .fontWeight(.semibold)
@@ -590,14 +1520,14 @@ struct RuleEditorView: View {
                         }
                         PatternTextEditor(text: $processNames,
                                           highlights: problemRanges(processEntries),
-                                          notes: usedRanges(processEntries, names: usedPrograms, isHost: false),
+                                          notes: usedRanges(processEntries, names: processIndex, isHost: false),
                                           isInvalid: !processEntries.filter({ $0.hasProblem }).isEmpty,
                                           onTextClick: { index in
-                                              handleClick(index, entries: processEntries, names: usedPrograms, isHost: false)
+                                              handleClick(index, entries: processEntries, names: processIndex, isHost: false)
                                           })
                             .frame(height: 96)
                         problemList(processEntries)
-                        Text(L10n.t("Matches the bundle id or the process name, one per line. Examples: com.apple.Safari; curl; Google Chrome Helper; *chrome*; *"))
+                        Text(L10n.t("Matches the bundle id or the process name. Separate the names with a semicolon or a line break. Examples: com.apple.Safari; curl; Google Chrome Helper; *chrome*; *"))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -606,14 +1536,14 @@ struct RuleEditorView: View {
                         Text(L10n.t("Target hosts")).fontWeight(.medium)
                         PatternTextEditor(text: $targetHosts,
                                           highlights: problemRanges(hostEntries),
-                                          notes: usedRanges(hostEntries, names: usedHosts, isHost: true),
+                                          notes: usedRanges(hostEntries, names: hostIndex, isHost: true),
                                           isInvalid: !hostEntries.filter({ $0.hasProblem }).isEmpty,
                                           onTextClick: { index in
-                                              handleClick(index, entries: hostEntries, names: usedHosts, isHost: true)
+                                              handleClick(index, entries: hostEntries, names: hostIndex, isHost: true)
                                           })
                             .frame(height: 96)
                         problemList(hostEntries)
-                        Text(L10n.t("One per line. IP: 127.0.0.1; 192.168.1.*; 10.0.0.1-10.0.0.254; ::1   Domain: github.com; *.github.com; *google*"))
+                        Text(L10n.t("Separate the names with a semicolon or a line break. IP: 127.0.0.1; 192.168.1.*; 10.0.0.1-10.0.0.254; ::1   Domain: github.com; *.github.com; *google*"))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -739,11 +1669,11 @@ struct RuleEditorView: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(hasProblems)
+                .disabled(hasProblems(processEntries: processEntries, hostEntries: hostEntries))
             }
             .padding(.horizontal)
 
-            if hasProblems {
+            if hasProblems(processEntries: processEntries, hostEntries: hostEntries) {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
                     Text(L10n.t("The marked entries cannot work. Fix them before saving."))
@@ -754,7 +1684,7 @@ struct RuleEditorView: View {
             }
         }
         .sheet(isPresented: $showProcessPicker) {
-            ProcessPickerView(used: usedPrograms,
+            ProcessPickerView(used: processIndex,
                                currentEntries: RuleProgramUsage.exactEntries(processNames)) { values in
                 addProcesses(values)
             }
@@ -782,7 +1712,10 @@ struct RuleEditorView: View {
     }
 
     // something in the lists cannot work
-    private var hasProblems: Bool {
+    //
+    // The lists are given to it, and not read again: the check of a list is
+    // not free, and the body of the editor asks for it many times.
+    private func hasProblems(processEntries: [RulePatternEntry], hostEntries: [RulePatternEntry]) -> Bool {
         return processEntries.contains { $0.hasProblem } || hostEntries.contains { $0.hasProblem }
     }
 
@@ -836,10 +1769,14 @@ struct RuleEditorView: View {
     // yellow: they are not wrong, but they are named twice.
     private func usedRanges(_ entries: [RulePatternEntry], names: RuleNameIndex, isHost: Bool) -> [NSRange] {
         var ranges: [NSRange] = []
+        // The order of the patterns is made once, and not once for every
+        // entry of the list: the entries of the index are in a set, and the
+        // order of a set is made every time it is asked for.
+        let patterns = RulePatternMatch.sortedPatterns(names.enabledEntries)
         for entry in entries where !entry.hasProblem {
             let pattern = isHost
-                ? RulePatternMatch.hostPattern(host: entry.text, entries: names.enabledEntries)
-                : RulePatternMatch.programEntryPattern(entry: entry.text, entries: names.enabledEntries)
+                ? RulePatternMatch.hostPattern(host: entry.text, patterns: patterns)
+                : RulePatternMatch.programEntryPattern(entry: entry.text, patterns: patterns)
             if pattern != nil { ranges.append(entry.range) }
         }
         return ranges
@@ -899,42 +1836,87 @@ struct RuleEditorView: View {
     }
 }
 
-// The entries of a rule are stored in one line, separated by "; ". The table
-// shows them one per line, the way Proxifier lists them, so a rule with four
-// hosts does not read as one long string the eye has to scan.
-struct RuleEntryCell: View {
-    // the language of the app: the strings are read through it, so a change of
-    // the language redraws the window
-    @ObservedObject private var loc = LocalizationManager.shared
+// The entries of a rule in one column of the table.
+//
+// The entries are in one line, separated by "; ", and the line is cut off with
+// three dots when it is longer than the column.
+//
+// The three dots are a button: the rule of the cell opens, and a row under it
+// shows everything the rule names, in one piece.
+//
+// The entries of one family have one color, so that the names that belong
+// together are found at once. An entry that is named by another rule as
+// well carries the number of that rule, so that a name that may be said
+// twice is found at once.
+
+// The names of a rule in one column of the table.
+//
+// The names are in one line, separated by "; ", and the line is cut off with
+// three dots when it is longer than the column.
+//
+// The three dots are a button: the rule opens, and a row under it shows
+// everything the rule names.
+//
+// The names of one family have one color, so that the names that belong
+// together are found at once. A name that is named by another rule as well
+// carries the number of that rule, so that a name that may be said twice is
+// found at once.
+struct RuleNamesCell: View {
     let stored: String
     let separators: CharacterSet
     let keepRangesTogether: Bool
-
-    init(stored: String, separators: CharacterSet, keepRangesTogether: Bool = false) {
-        self.stored = stored
-        self.separators = separators
-        self.keepRangesTogether = keepRangesTogether
-    }
+    let isHost: Bool
+    let families: RuleFamilyIndex
+    // the numbers of the rules that name the same thing, for every name of
+    // this rule, in the order the names are written
+    let overlaps: [[Int]]
+    // whether the names are cut off in the column
+    let isCutOff: Bool
+    // whether the cell shows everything the rule names, or only the first
+    // line of it
+    let showsEverything: Bool
+    // what to do when the three dots are pressed
+    let onToggle: (() -> Void)?
 
     var body: some View {
         if stored.isEmpty {
             Text(L10n.t("Any"))
+        } else if showsEverything {
+            // Everything the rule names, in one piece: the names are in one
+            // line, separated by "; ", and the text goes over as many lines as
+            // the column is wide.
+            Text(text)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
-            VStack(alignment: .leading, spacing: 1) {
-                ForEach(Array(entries.enumerated()), id: \.offset) { pair in
-                    Text(pair.element)
-                        .fixedSize(horizontal: false, vertical: true)
+            ZStack(alignment: .topTrailing) {
+                Text(text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.trailing, RuleEntryText.buttonSpace)
+                if isCutOff, let onToggle {
+                    Button(action: onToggle) {
+                        Image(systemName: "ellipsis")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(.secondary)
+                    .help(L10n.t("Show every name of this rule"))
                 }
             }
         }
     }
 
+    // The text of the names: every name in the color of its family, and the
+    // numbers of the rules that name it as well after it.
+    private var text: AttributedString {
+        return RuleEntryText.make(entries: entries, families: families,
+                                  overlaps: overlaps, isHost: isHost)
+    }
+
     private var entries: [String] {
-        RulePatternValidator.displayForm(stored,
-                                          separators: separators,
-                                          keepRangesTogether: keepRangesTogether)
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map(String.init)
+        return RulePatternValidator
+            .entries(stored, separators: separators, keepRangesTogether: keepRangesTogether)
+            .map { $0.text }
     }
 }
 

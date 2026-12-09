@@ -32,14 +32,54 @@ enum AppLog {
 
     private static let osLog = OSLog(subsystem: subsystem, category: category)
 
+    /// The level of the log of the app.
+    ///
+    /// It is the level the person chose for the log of the extension, and the
+    /// app holds the same one: the two logs are one log for the person who
+    /// reads them, and a level that holds back the lines of the extension and
+    /// not the lines of the app would be two levels in one.
+    ///
+    /// It is read from every thread that writes a line and it is written when
+    /// the person chooses another one, so it is behind a lock: the extension
+    /// holds its level the same way.
+    static var theLevel: LogLevel {
+        get {
+            levelLock.lock()
+            defer { levelLock.unlock() }
+            return currentLevel
+        }
+        set {
+            levelLock.lock()
+            currentLevel = newValue
+            levelLock.unlock()
+        }
+    }
+
+    private static let levelLock = NSLock()
+    private static var currentLevel = LogLevel.info
+
     /// Writes one line.
     ///
     /// The level is the one the log of the app uses: "INFO", "WARN" or
     /// "ERROR". It decides how the line is seen in the unified log: an error
     /// is red there, and the others are not.
+    ///
+    /// And it decides whether the line is written at all: a line that is
+    /// quieter than the level of the log is not written, the same way it is
+    /// not written in the log of the extension.
     static func write(_ message: String, level: String = "INFO") {
+        guard AppLog.level(of: level).isWritten(at: AppLog.theLevel) else { return }
         os_log("%{public}@", log: osLog, type: type(for: level),
                "[ProxiRoute] \(level): \(message)")
+    }
+
+    /// The level of a line of the log of the app.
+    ///
+    /// The log of the app has three kinds of line and the levels of the log
+    /// have five: an error is an error, a warning is a warning, and the rest
+    /// is a line of info.
+    static func level(of level: String) -> LogLevel {
+        return LogLevel.level(of: level)
     }
 
     // The clock of the machine, and not the clock of the calendar.

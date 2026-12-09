@@ -163,4 +163,34 @@ check(viewModelSource.contains("extensionProblem"),
 check(viewModelSource.contains("bound the tunnel to another, older ProxiRoute extension"),
       "the app says what happened when the tunnel is bound to an old extension")
 
+// ---------------------------------------------------------------- the answer of the gateway
+
+// The table of the gateway lives in the memory of the app, and the person who
+// wants to know which table is routing asks the app for it.
+//
+// The answer is put on the screen and not only in the log: the log has a level
+// of its own, and a line that is held back by it would leave the person who
+// asked with nothing.
+//
+// The answer is above the search bar and not under it: the search bar filters
+// the lines of the log, and an answer that was filtered away by a word in the
+// search would be an answer that is not there.
+check(viewModel.contains("theLastTableQuery = GatewayTableQuerySnapshot(when: Date(), lines: lines)"),
+      "the answer of the gateway is kept on the screen")
+check(contentView.contains("theLastTableQuery: viewModel.theLastTableQuery"),
+      "the window shows the answer of the gateway")
+if let panel = contentView.range(of: "answerPanel(theLastTableQuery)"),
+   let search = contentView.range(of: "searchBar") {
+    check(panel.lowerBound < search.lowerBound,
+          "the answer of the gateway is above the search bar and not under it")
+} else {
+    check(false, "the answer of the gateway is above the search bar and not under it")
+}
+
+// The list of the preferences is read through the entrance that tells a list
+// that cannot be read from a list that is empty: a list that is not there
+// must not look like a list of zero rules.
+check(viewModel.contains("EngineRulesFromPreferences.theRules(in: UserDefaults.standard, key: \"proxyRules\")"),
+      "the list of the preferences is read through the entrance that tells the three apart")
+
 print("window drawing tests: ok")

@@ -23,12 +23,17 @@ final class GatewayUDPSession {
     let clientAddress: sockaddr_in
     let key: String
 
-    // The socket the datagrams of the client come in on.
+    // The answer goes back to the client.
     //
-    // The answer goes back out of the same socket, and the filter rewrites
-    // its address on the way: the client sees the answer from the place it
-    // was asking, and not from this machine.
-    private let listenFD: Int32
+    // It goes out of the socket the datagram came in on, and the filter
+    // rewrites its address on the way: the client sees the answer from the
+    // place it was asking, and not from this machine.
+    //
+    // The socket is not kept here: it is asked for when the answer goes out,
+    // and the answer goes out only when the start of the gateway that took
+    // the datagram in is still the one that runs. A socket that is closed
+    // and given to somebody else is not a socket to answer from.
+    private let sender: (Data, sockaddr_in) -> Void
 
     // The way out of the flow.
     private var upstreamSocket: Int32 = -1
@@ -197,10 +202,11 @@ final class GatewayUDPSession {
 
     // MARK: - the making
 
-    init(clientAddress: sockaddr_in, listenFD: Int32, planner: @escaping (String, Int, Data?) -> Plan?) {
+    init(clientAddress: sockaddr_in, sender: @escaping (Data, sockaddr_in) -> Void,
+         planner: @escaping (String, Int, Data?) -> Plan?) {
         self.clientAddress = clientAddress
         self.key = GatewayUDPSession.key(for: clientAddress)
-        self.listenFD = listenFD
+        self.sender = sender
         self.planner = planner
         var fds: [Int32] = [0, 0]
         if pipe(&fds) == 0 {
@@ -727,17 +733,7 @@ final class GatewayUDPSession {
         lock.lock()
         lastActivity = Date()
         lock.unlock()
-
-        var to = clientAddress
-        payload.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = withUnsafePointer(to: &to) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.sendto(listenFD, base, raw.count, 0, generic,
-                                  socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
+        sender(payload, clientAddress)
     }
 
     // The address of a place, as the sockets say it.

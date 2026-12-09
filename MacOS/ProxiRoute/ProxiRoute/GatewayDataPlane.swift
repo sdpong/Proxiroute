@@ -40,6 +40,14 @@ final class GatewayDataPlane {
     // have many of them.
     static let idleTimeout: TimeInterval = 300
 
+    // How long the threads wait for the traffic of the network.
+    //
+    // The wait is not for ever: the threads have to notice that the gateway
+    // was stopped, and they do it when the wait is over or when the socket
+    // is gone. A wait that is long keeps the processor of the machine free,
+    // and a wait that is short makes the threads wake up for nothing.
+    static let pollForInSeconds: TimeInterval = 0.2
+
     // Why the plane could not start.
     //
     // The reason is a word that can be shown to the person in front of the
@@ -98,6 +106,8 @@ final class GatewayDataPlane {
     private var chains: [String: [String]] = [:]
     // the switches above the rules
     private var options = GatewayRouting.Options()
+    // whether the plane has been given a configuration
+    private var hasConfiguration = false
 
     // MARK: - the traffic of the terminals of the network
 
@@ -380,9 +390,28 @@ final class GatewayDataPlane {
     //
     // The port may be one the system gave, so it is asked of the socket.
     var datagramPort: Int {
-        stateLock.lock()
+        startLock.lock()
         let fd = datagramFD
-        stateLock.unlock()
+        startLock.unlock()
+        guard fd >= 0 else { return 0 }
+        var storage = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &storage) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                Darwin.getsockname(fd, generic, &length)
+            }
+        }
+        guard ok == 0 else { return 0 }
+        return Int(UInt16(bigEndian: storage.sin_port))
+    }
+
+    // The port the connections are taken in on.
+    //
+    // The port may be one the system gave, so it is asked of the socket.
+    var tcpPort: Int {
+        startLock.lock()
+        let fd = listenFD
+        startLock.unlock()
         guard fd >= 0 else { return 0 }
         var storage = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -400,6 +429,25 @@ final class GatewayDataPlane {
     // The socket that waits for the datagrams.
     private var datagramFD: Int32 = -1
     private var running = false
+
+    // Which start of the gateway is the one that is running.
+    //
+    // Every start gets a number of its own, and the threads of a start know
+    // theirs: a thread of the start before is not a thread of this one, and
+    // it does not take the traffic of this one in.
+    //
+    // The number is given when the sockets are made, and not when the
+    // threads begin: the sockets of the start of now are not the sockets of
+    // the start of before from the moment they are made.
+    private var generation = 0
+
+    // The lock of the listener.
+    //
+    // It is a lock of its own, and it is not the lock of the state of the
+    // plane: the finding of the flow of a datagram happens under this lock,
+    // and a flow that is found under the lock of the state would hold the
+    // plane of the whole app while it is made.
+    private let startLock = NSLock()
 
     // The flows of the datagrams, by the client they come from.
     //
@@ -455,7 +503,83 @@ final class GatewayDataPlane {
         proxies = newProxies
         chains = newChains
         options = newOptions
+        hasConfiguration = true
         stateLock.unlock()
+    }
+
+    // The whole configuration of the app goes in, or none of it does.
+    //
+    // A table that names a proxy or a chain that the set does not have is a
+    // table that lets the traffic of that rule straight out. The table of
+    // before is kept in that case - all of it, not the rules that fit: a
+    // table with one rule of the new set and the rest of the old one says
+    // two things at once, and the first rule that speaks about a flow decides.
+    //
+    // The answer says what could not be carried, so that the person who
+    // waits for a rule to work can be told which rule is the one that is
+    // waiting.
+    @discardableResult
+    func commit(rules newRules: [EngineRule],
+                proxies newProxies: [ProxyEndpoint],
+                chains newChains: [String: [String]],
+                options newOptions: GatewayRouting.Options = GatewayRouting.Options()) -> [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let take = GatewayRouting.whatTheGatewayCanTake(rules: newRules, proxies: newProxies, chains: newChains,
+                                                        as: newProxies, otherChains: newChains)
+        if !take.all {
+            var names = take.missing
+            names.append(contentsOf: take.unknown)
+            return names
+        }
+        rules = newRules
+        proxies = newProxies
+        chains = newChains
+        options = newOptions
+        hasConfiguration = true
+        return []
+    }
+
+    // The rules of the app changed, and the plane is the one that carries the
+    // traffic.
+    //
+    // The list goes in whole or not at all, and only when it needs nothing
+    // that the plane does not have. The set the plane was given is the set
+    // that the filter of the machine and the dns of this app were built with:
+    // a rule that needs a proxy that is not in that set would send the
+    // traffic of the network straight out instead of through the proxy.
+    //
+    // There is no other way to put a list of rules in: a list that goes in
+    // without the question would be a list that points at a proxy that is not
+    // there.
+    //
+    // The answer says what was not taken, so that the person who waits for a
+    // rule to work can be told which rule is the one that is waiting - and
+    // whether the gateway mode can make it right or whether the rule is
+    // broken itself.
+    @discardableResult
+    func updateRulesIfTheyCanBeTaken(_ newRules: [EngineRule],
+                                      currentProxies: [ProxyEndpoint],
+                                      currentChains: [String: [String]]) -> GatewayRouting.Take {
+        // The question and the putting in are one thing under one lock.
+        //
+        // The question is asked against the set that is there now, and the
+        // rules are put in right after. If the lock were let go in between,
+        // a whole set could come in - the proxies and the chains of another
+        // profile - and the rules would be put in beside a set they were not
+        // asked about: a rule that names a proxy that is not there would send
+        // the traffic straight out.
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let take = GatewayRouting.whatTheGatewayCanTake(rules: newRules,
+                                                        proxies: currentProxies,
+                                                        chains: currentChains,
+                                                        as: proxies,
+                                                        otherChains: chains)
+        if take.all {
+            rules = newRules
+        }
+        return take
     }
 
     // The rules as they are right now.
@@ -463,6 +587,80 @@ final class GatewayDataPlane {
         stateLock.lock()
         defer { stateLock.unlock() }
         return (rules, proxies, chains, options)
+    }
+
+    // The table that is in the plane right now, told as it is.
+    //
+    // It is read under the same lock the rules are written under, and the
+    // flag that says whether the plane has a configuration at all is read in
+    // the same lock: the two are one state, and a table that was never put
+    // in is not the table of a gateway that is not running.
+    //
+    // It says nothing about the traffic: a table that is there is not a proof
+    // that the traffic went by it.
+    func theTableInThePlane() -> (isConfigured: Bool, count: Int, identity: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (hasConfiguration, rules.count, GatewayTableIdentity.identity(of: rules))
+    }
+
+    // The rules of the gateway and the addresses of this machine, read with
+    // the start that they belong to.
+    //
+    // They are read together and under the same locks, and they are read
+    // before anything else of a connection or of a datagram is looked at: a
+    // connection of the start before is not answered by the rules of the
+    // start of now, and it is not answered by the addresses of the start of
+    // now either.
+    private struct Context {
+        var rules: [EngineRule]
+        var proxies: [ProxyEndpoint]
+        var chains: [String: [String]]
+        var options: GatewayRouting.Options
+        var ownAddresses: Set<String>
+
+        func isOwnAddress(_ address: String) -> Bool {
+            return ownAddresses.contains(address)
+        }
+    }
+
+    private func context(generation mine: Int) -> Context? {
+        startLock.lock()
+        guard running && generation == mine else {
+            startLock.unlock()
+            return nil
+        }
+        stateLock.lock()
+        let current = Context(rules: rules, proxies: proxies, chains: chains,
+                              options: options, ownAddresses: ownAddresses)
+        stateLock.unlock()
+        startLock.unlock()
+        return current
+    }
+
+    // What the set of the proxies cannot carry.
+    //
+    // A rule that names a proxy or a chain that the set does not have is a
+    // rule that the engine sends straight out. The list says which ones they
+    // are, so that the caller can ask before it puts anything in place.
+    func whatTheSetCannotCarry(rules newRules: [EngineRule],
+                                proxies newProxies: [ProxyEndpoint],
+                                chains newChains: [String: [String]]) -> [String] {
+        let take = GatewayRouting.whatTheGatewayCanTake(rules: newRules, proxies: newProxies, chains: newChains,
+                                                        as: newProxies, otherChains: newChains)
+        var names = take.missing
+        names.append(contentsOf: take.unknown)
+        return names
+    }
+
+    // Whether the plane has a configuration at all.
+    //
+    // A plane that has never been given one routes nothing: there is no table
+    // and no set to route by.
+    var hasAConfiguration: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return hasConfiguration
     }
 
     // MARK: - what the traffic has carried
@@ -490,6 +688,38 @@ final class GatewayDataPlane {
     // it redirected, and the client sees the answer of somebody else.
     func start(port: Int = GatewayDataPlane.redirectPort,
                address: String = "127.0.0.1") -> Result<String, Failure> {
+        switch bind(port: port, address: address) {
+        case .failure(let failure):
+            return .failure(failure)
+        case .success:
+            break
+        }
+        switch go() {
+        case .success(let message):
+            return .success(message)
+        case .failure(let failure):
+            // The sockets of this start are closed again: a start that did
+            // not come up leaves nothing behind that holds the port, and the
+            // next start has to be able to bind it.
+            stop()
+            return .failure(failure)
+        }
+    }
+
+    // Binds the port without taking the traffic in yet.
+    //
+    // The port has to be listened on before the rules of the filter are put
+    // in place - a client whose connection is redirected to a port that
+    // nobody listens on is a client with no internet at all - but the traffic
+    // of that port must not be taken in before the configuration of the app
+    // is in force: a connection that is routed by the table of before is a
+    // connection that goes the wrong way.
+    //
+    // So the sockets are bound here, and the threads that take the traffic in
+    // are started by go(), after the configuration went in. The connections
+    // that come in between wait in the machine itself.
+    func bind(port: Int = GatewayDataPlane.redirectPort,
+              address: String = "127.0.0.1") -> Result<String, Failure> {
         stop()
 
         let result = LocalProxySocket.listen(address: address,
@@ -507,27 +737,70 @@ final class GatewayDataPlane {
             return .failure(Failure(datagrams.reason ?? "The socket for the datagrams could not be made."))
         }
 
-        stateLock.lock()
+        // The sockets do not wait.
+        //
+        // The threads that take the traffic in ask with a poll whether there
+        // is any, and they take it in under the lock of the start. A socket
+        // that waits would hold that lock while it waits, and the lock is
+        // the lock of the whole plane.
+        //
+        // A socket that cannot be made to wait is a socket that cannot be
+        // used this way, and the gateway does not come up with it.
+        guard makeNotWaiting(fd), makeNotWaiting(datagramFD) else {
+            Darwin.close(fd)
+            Darwin.close(datagramFD)
+            return .failure(Failure("The sockets of the gateway could not be made to wait for nothing."))
+        }
+
+        startLock.lock()
         listenFD = fd
         self.datagramFD = datagramFD
         redirectAddress = address
         redirectPort = port
+        // The sockets of this start are not the sockets of the start before,
+        // and the number of the start says so from the moment they are made:
+        // a datagram of the start before does not go into a flow of this
+        // start.
+        generation += 1
+        startLock.unlock()
+        stateLock.lock()
         // The addresses of this machine are asked once and then kept: a
         // client that asks this machine for a name has to be told where the
         // query really goes, and the addresses of the machine do not change
         // while the gateway is on.
         ownAddresses = Set(LocalAddresses.all().map { $0.address } + ["127.0.0.1", address])
-        running = true
         stateLock.unlock()
 
+        return .success("The gateway is listening on \(address):\(port).")
+    }
+
+    // Takes the traffic in.
+    //
+    // The threads of this start are the ones that take the traffic of the
+    // sockets of this start: a start that did not come up leaves nothing
+    // behind that a later start could let the traffic in.
+    func go() -> Result<String, Failure> {
+        startLock.lock()
+        let fd = listenFD
+        let datagrams = datagramFD
+        let address = redirectAddress
+        let port = redirectPort
+        let mine = generation
+        if fd < 0 || datagrams < 0 {
+            startLock.unlock()
+            return .failure(Failure("The gateway is not listening."))
+        }
+        running = true
+        startLock.unlock()
+
         let thread = Thread { [weak self] in
-            self?.acceptLoop()
+            self?.acceptLoop(fd: fd, generation: mine)
         }
         thread.stackSize = 512 * 1024
         thread.start()
 
         let datagramThread = Thread { [weak self] in
-            self?.datagramLoop()
+            self?.datagramLoop(fd: datagrams, generation: mine)
         }
         datagramThread.stackSize = 512 * 1024
         datagramThread.start()
@@ -537,84 +810,190 @@ final class GatewayDataPlane {
 
     // Stops listening. The connections that are open are ended as well.
     func stop() {
-        stateLock.lock()
+        startLock.lock()
         let wasRunning = running
         running = false
+        // The start of the gateway is over: the threads of it and the flows
+        // of the datagrams of it are told so under this lock, and a thread of
+        // the start before does not take the traffic of this start in.
+        generation += 1
         let fd = listenFD
         let datagrams = datagramFD
         listenFD = -1
         datagramFD = -1
-        stateLock.unlock()
-
-        if wasRunning, fd >= 0 {
-            // the accept in the thread comes back with an error, and the
-            // thread ends
-            shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
-        if wasRunning, datagrams >= 0 {
-            shutdown(datagrams, SHUT_RDWR)
-            Darwin.close(datagrams)
-        }
-
-        // the flows of the datagrams go with the socket they came in on
+        // The flows of the datagrams go with the socket they came in on, and
+        // they are taken out of their place under the lock of the start: a
+        // datagram that is on its way does not put a flow back into the place
+        // of a start that is over.
         udpLock.lock()
         let sessions = udpSessions.values
         udpSessions.removeAll()
         udpLock.unlock()
+        startLock.unlock()
+
+        // The sockets are closed when they are there, and not when the plane
+        // was running.
+        //
+        // A start that bound the port and did not come up - the helper said
+        // no after that - leaves a socket that is bound and that nobody
+        // takes the traffic of any more. It holds the port, and the next
+        // start cannot bind it: the gateway then stays down until the
+        // machine is restarted, and the reason is in no log at all.
+        if fd >= 0 {
+            if wasRunning {
+                // the accept in the thread comes back with an error, and the
+                // thread ends
+                shutdown(fd, SHUT_RDWR)
+            }
+            Darwin.close(fd)
+        }
+        if datagrams >= 0 {
+            if wasRunning {
+                shutdown(datagrams, SHUT_RDWR)
+            }
+            Darwin.close(datagrams)
+        }
+
+        // the flows of the datagrams are closed outside the lock: a flow
+        // that is closed may say something, and what it says must not be
+        // said while the lock of the start is held.
         for session in sessions {
             session.close()
         }
     }
 
     private var isRunning: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
+        startLock.lock()
+        defer { startLock.unlock() }
         return running
     }
 
     // MARK: - accepting
 
-    private func acceptLoop() {
-        while isRunning {
+    // The thread that takes the connections in.
+    //
+    // It waits for the traffic with a poll, and it takes the traffic in
+    // under the lock of the start.
+    //
+    // The wait is not under the lock: a wait that holds the lock holds the
+    // whole plane while it waits, and the plane of the app has to answer
+    // the questions of the dns of the network while the gateway waits.
+    //
+    // The taking in is under the lock, and the socket is closed under the
+    // same lock: a thread of the start before does not take the traffic of
+    // this start in, and it does not take it in on a socket that the machine
+    // gave to somebody else in the meantime.
+    private func acceptLoop(fd: Int32, generation mine: Int) {
+        var watched = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let ready = poll(&watched, 1, SocketTimeout.milliseconds(GatewayDataPlane.pollForInSeconds))
+            if ready < 0 {
+                // The wait was cut short. The start may be over, and a
+                // thread of the start before has to notice it.
+                if errno == EINTR {
+                    if !isGenerationRunning(mine) { break }
+                    continue
+                }
+                break
+            }
+            if ready == 0 {
+                // Nothing came in. The start may be over, and the thread
+                // has to notice it: the number of the socket may have been
+                // given to the listener of the next start, and a thread that
+                // waits for ever would wait on that one.
+                if !isGenerationRunning(mine) { break }
+                continue
+            }
+            // The socket is not there any more: the plane was stopped while
+            // the thread was waiting for the traffic.
+            if watched.revents & Int16(POLLNVAL) != 0 { break }
+
+            startLock.lock()
+            if !running || generation != mine {
+                startLock.unlock()
+                break
+            }
+            var address = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.accept(fd, generic, &length)
+                }
+            }
+            startLock.unlock()
+            if client < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                break
+            }
+            // The socket of the client waits again: the serving of a client
+            // reads and writes on it. A socket that would not wait again is
+            // not served: the client is closed, and the connection is not
+            // answered by a socket that asks everything again and again.
+            guard makeWaiting(client) else {
+                Darwin.close(client)
+                continue
+            }
+
             // A thread of Foundation has no pool of its own: what the system
             // hands over is given back when a pool is emptied, and a thread
             // without a pool never empties one. Every client that comes in
             // starts a thread of its own, and the round runs inside a pool of
             // its own, so what the round made is given back when it is over.
-            var keepGoing = true
-            autoreleasepool {
-                stateLock.lock()
-                let fd = listenFD
-                stateLock.unlock()
-                if fd < 0 { keepGoing = false; return }
-
-                var address = sockaddr_in()
-                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
-                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                        Darwin.accept(fd, generic, &length)
+            let thread = Thread { [weak self] in
+                // The thread of the client has a pool of its own as well:
+                // what it reads while it serves the client is given back
+                // when the client is gone.
+                autoreleasepool {
+                    // The start of the gateway that took this connection
+                    // in may be over before the thread begins. A
+                    // connection of the start before belongs to the start
+                    // before, and it is closed: the plane of now does
+                    // not carry it, and a client that is answered by
+                    // another start is a client that is answered by
+                    // another table.
+                    guard let self, self.isGenerationRunning(mine) else {
+                        Darwin.close(client)
+                        return
                     }
+                    self.handle(client: client, generation: mine)
                 }
-                if client < 0 {
-                    if errno == EINTR { return }
-                    keepGoing = false
-                    return
-                }
-
-                let thread = Thread { [weak self] in
-                    // The thread of the client has a pool of its own as well:
-                    // what it reads while it serves the client is given back
-                    // when the client is gone.
-                    autoreleasepool {
-                        self?.handle(client: client)
-                    }
-                }
-                thread.stackSize = 512 * 1024
-                thread.start()
             }
-            if !keepGoing { break }
+            thread.stackSize = 512 * 1024
+            thread.start()
         }
+    }
+
+    // Whether this start of the gateway is still the one that runs.
+    private func isGenerationRunning(_ mine: Int) -> Bool {
+        startLock.lock()
+        defer { startLock.unlock() }
+        return running && generation == mine
+    }
+
+    // The socket does not wait for anything.
+    //
+    // It says whether it worked: a socket that cannot be made to wait is a
+    // socket that cannot be used the way the threads of the gateway use it.
+    private func makeNotWaiting(_ fd: Int32) -> Bool {
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0 else { return false }
+        return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
+    }
+
+    // The socket waits again.
+    //
+    // The socket of a client is made to wait again before it is served: the
+    // serving of a client reads and writes on it, and a socket that would
+    // not wait would turn every read into a question that has to be asked
+    // again and again.
+    //
+    // It says whether it worked: a socket that would not wait again is not
+    // served, and the client is not answered by a socket that asks
+    // everything again and again.
+    private func makeWaiting(_ fd: Int32) -> Bool {
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0 else { return false }
+        return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0
     }
 
     // MARK: - the datagrams
@@ -624,51 +1003,60 @@ final class GatewayDataPlane {
     // A datagram is not a connection: it has no opening and no closing, and
     // the client says nothing about where it was going. The kernel is the
     // only one that knows, and it is asked once for every flow.
-    private func datagramLoop() {
+    //
+    // The waiting and the taking in are the same way as the ones of the
+    // connections: the wait is not under the lock, and the taking in is.
+    private func datagramLoop(fd: Int32, generation mine: Int) {
         var buffer = [UInt8](repeating: 0, count: 65535)
-        while isRunning {
-            // A thread of Foundation has no pool of its own: what the system
-            // hands over is given back when a pool is emptied, and a thread
-            // without a pool never empties one. The round runs inside a pool
-            // of its own, so what the round made is given back when it is
-            // over.
-            var keepGoing = true
-            autoreleasepool {
-                stateLock.lock()
-                let fd = datagramFD
-                stateLock.unlock()
-                if fd < 0 { keepGoing = false; return }
-
-                var from = sockaddr_in()
-                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
-                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                        Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
-                    }
+        var watched = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let ready = poll(&watched, 1, SocketTimeout.milliseconds(GatewayDataPlane.pollForInSeconds))
+            if ready < 0 {
+                if errno == EINTR {
+                    if !isGenerationRunning(mine) { break }
+                    continue
                 }
-                if count < 0 {
-                    if errno == EINTR { return }
-                    keepGoing = false
-                    return
-                }
-                if count == 0 { return }
-
-                handle(datagram: Data(buffer[0..<count]), from: from)
+                break
             }
-            if !keepGoing { break }
+            if ready == 0 {
+                if !isGenerationRunning(mine) { break }
+                continue
+            }
+            if watched.revents & Int16(POLLNVAL) != 0 { break }
+
+            startLock.lock()
+            if !running || generation != mine {
+                startLock.unlock()
+                break
+            }
+            var from = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
+                }
+            }
+            startLock.unlock()
+            if count < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                break
+            }
+            if count == 0 { continue }
+
+            handle(datagram: Data(buffer[0..<count]), from: from, generation: mine)
         }
     }
 
     // One datagram of the network.
-    private func handle(datagram: Data, from client: sockaddr_in) {
-        guard let flow = session(for: client) else { return }
+    private func handle(datagram: Data, from client: sockaddr_in, generation mine: Int) {
+        guard let flow = session(for: client, generation: mine) else { return }
         if flow.enqueue(datagram) { return }
         // The flow was over when the datagram came in: it had given its
         // answer and was closing. The question of the terminal must not be
         // lost, so the flow is taken out of the place it is kept and a new
         // one takes the datagram.
         forget(session: flow)
-        guard let fresh = session(for: client) else { return }
+        guard let fresh = session(for: client, generation: mine) else { return }
         _ = fresh.enqueue(datagram)
     }
 
@@ -687,12 +1075,24 @@ final class GatewayDataPlane {
     // is kept until it has been quiet for a while. The flows that are quiet
     // are given up from time to time, and there is a cap on how many there
     // may be.
-    private func session(for client: sockaddr_in) -> GatewayUDPSession? {
+    private func session(for client: sockaddr_in, generation mine: Int) -> GatewayUDPSession? {
         let key = GatewayUDPSession.key(for: client)
 
+        // The flow that is there is looked for under the lock of the start.
+        //
+        // A datagram of the start before does not take the flow of the start
+        // of now: the flow answers with the socket of the start of now, and
+        // two sockets of the same address and the same port are not the same
+        // socket.
+        startLock.lock()
+        guard running && generation == mine else {
+            startLock.unlock()
+            return nil
+        }
         udpLock.lock()
         let held = udpSessions[key]
         udpLock.unlock()
+        startLock.unlock()
         if let held {
             // A flow that is over takes no datagram any more. The terminal
             // that asked again is given a flow of its own.
@@ -700,61 +1100,77 @@ final class GatewayDataPlane {
             forget(session: held)
         }
 
-        stateLock.lock()
+        // The socket of the datagrams is read under the lock of the start:
+        // the flow answers with it, and the answer has to go out of the
+        // socket of the start that took the datagram in.
+        startLock.lock()
         let fd = datagramFD
         let address = redirectAddress
         let port = redirectPort
-        stateLock.unlock()
+        startLock.unlock()
         guard fd >= 0 else { return nil }
 
-        let made = GatewayUDPSession(clientAddress: client, listenFD: fd) { [weak self] host, clientPort, question in
+        let made = GatewayUDPSession(clientAddress: client,
+                                     sender: { [weak self] payload, to in
+                                         self?.sendBack(payload, to: to, generation: mine)
+                                     }) { [weak self] host, clientPort, question in
             guard let self else { return nil }
             return self.planForDatagram(clientAddress: host, clientPort: clientPort,
                                         redirectAddress: address, redirectPort: port,
-                                        question: question)
+                                        question: question, generation: mine)
         }
         // the bytes of the flow go into the count of the terminal it came from
         made.counter = { [weak self] flow, up, down in
             self?.countFlowBytes(flow, up: up, down: down)
         }
 
+        // The flow is put in its place under the lock of the start, and the
+        // start is asked about under the same lock: a datagram of the start
+        // before does not go into a flow of the start of now.
+        //
+        // Two datagrams of the same client may come in at the same moment,
+        // and there is one flow for both of them.
+        startLock.lock()
+        guard running && generation == mine else {
+            startLock.unlock()
+            made.close()
+            return nil
+        }
         udpLock.lock()
-        // two datagrams of the same client may come in at the same moment,
-        // and there is one flow for both of them
-        if let existing = udpSessions[key] {
+        if let existing = udpSessions[key], !existing.isClosed {
             udpLock.unlock()
-            if !existing.isClosed {
-                made.close()
-                return existing
-            }
-            // the flow that was there is over: the new one takes its place
-            forget(session: existing)
+            startLock.unlock()
+            made.close()
+            return existing
         }
         let full = udpSessions.count >= GatewayUDPSession.flowLimit
+        udpSessions[key] = made
         udpLock.unlock()
+        startLock.unlock()
 
         if full {
             // the machine that is the gateway of a big network has many
             // flows, and the quiet ones are given up to make room
+            //
+            // The line is written down and the flows are given up outside
+            // the lock of the start: the line goes to a window, and the
+            // window may ask the plane a question while it is written.
             log("There are already \(GatewayUDPSession.flowLimit) flows of datagrams: the quiet ones are given up",
                 level: "WARN")
             giveUpQuietFlows()
         }
 
-        udpLock.lock()
-        if let existing = udpSessions[key], !existing.isClosed {
-            udpLock.unlock()
-            made.close()
-            return existing
-        }
-        udpSessions[key] = made
-        udpLock.unlock()
-
         // The window is told which flow of the window this flow of datagrams
         // carries, so that the row of the terminal can be closed from the
         // window.
-        made.onOpened = { [weak self] flow in
-            guard let self, let flow else { return }
+        //
+        // The session is taken weakly here: the session holds this closure,
+        // and a closure that holds the session strongly is a ring - the
+        // session keeps itself, and the flow of a terminal that is gone stays
+        // in the memory for ever. The session is kept alive by the place it is
+        // kept in, so the weak reference here costs nothing.
+        made.onOpened = { [weak self, weak made] flow in
+            guard let self, let flow, let made else { return }
             self.trafficLock.lock()
             self.flowSessions[flow] = made
             self.trafficLock.unlock()
@@ -762,16 +1178,47 @@ final class GatewayDataPlane {
 
         // the flow takes itself out of the place it is kept when it is over,
         // and what it carried goes into the count of its terminal
-        made.onEnded = { [weak self] ended, flow in
-            guard let self else { return }
-            self.udpLock.lock()
-            self.udpSessions.removeValue(forKey: ended)
-            self.udpLock.unlock()
+        //
+        // It is taken out by its own identity and not by its name: a flow of
+        // the start before that ends late does not take the flow of the
+        // start of now out of the place, when both have the same name.
+        made.onEnded = { [weak self, weak made] _, flow in
+            guard let self, let made else { return }
+            self.forget(session: made)
             self.closeFlow(flow)
         }
 
         made.start()
         return made
+    }
+
+    // The answer of a flow of datagrams goes back to the client.
+    //
+    // It goes out of the socket the datagram came in on, and the filter
+    // rewrites its address on the way: the client sees the answer from the
+    // place it was asking, and not from this machine.
+    //
+    // The socket is asked for under the lock of the start, and the answer
+    // goes out under the same lock: a socket that is closed and given to
+    // somebody else in the meantime is not a socket to answer from, and an
+    // answer of the start before does not go out of the socket of this
+    // start.
+    private func sendBack(_ payload: Data, to client: sockaddr_in, generation mine: Int) {
+        startLock.lock()
+        defer { startLock.unlock() }
+        guard running && generation == mine else { return }
+        let fd = datagramFD
+        guard fd >= 0 else { return }
+        var to = client
+        payload.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = withUnsafePointer(to: &to) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.sendto(fd, base, raw.count, 0, generic,
+                                  socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
     }
 
     // Where the datagrams of a flow go.
@@ -780,7 +1227,7 @@ final class GatewayDataPlane {
     // redirected it, and the rules of the app say where it goes now.
     private func planForDatagram(clientAddress: String, clientPort: Int,
                                   redirectAddress: String, redirectPort: Int,
-                                  question: Data?) -> GatewayUDPSession.Plan? {
+                                  question: Data?, generation mine: Int) -> GatewayUDPSession.Plan? {
         let answer = askWhereItWasGoing(peer: (clientAddress, clientPort),
                                         local: (redirectAddress, redirectPort),
                                         transport: "UDP")
@@ -792,15 +1239,26 @@ final class GatewayDataPlane {
             return nil
         }
 
+        // The rules of the gateway and the addresses of this machine are read
+        // with the start that they belong to, and they are read after the
+        // question to the helper: a datagram of the start before is not
+        // answered by the rules of the start of now.
+        //
+        // The locks are not held while the helper is asked: a question that
+        // waits must not hold the plane of the app.
+        guard let context = context(generation: mine) else {
+            log("The datagrams of \(clientAddress) were dropped: the gateway was started again while they were coming in", level: "WARN")
+            return nil
+        }
+
         // The query for a name that was meant for this machine goes to a
         // resolver of the system instead. It cannot be answered here: the
         // answer would come back to where the query started, and the client
         // would wait for ever.
-        let destination = dnsDestination(for: originalAddress, port: originalPort)
-
-        let (allRules, allProxies, allChains, allOptions) = snapshot()
-        let plan = GatewayDataPlane.plan(rules: allRules, proxies: allProxies, chains: allChains,
-                                         options: allOptions,
+        let destination = dnsDestination(for: originalAddress, port: originalPort,
+                                         ownAddresses: context.ownAddresses)
+        let plan = GatewayDataPlane.plan(rules: context.rules, proxies: context.proxies, chains: context.chains,
+                                         options: context.options,
                                          originalAddress: destination, originalPort: originalPort,
                                          transport: .udp)
         if let note = plan.note {
@@ -839,8 +1297,8 @@ final class GatewayDataPlane {
     // from here: it would come back to where the query started, and the
     // client would wait for ever. A resolver of the system is asked instead,
     // and it is the one the machine itself uses.
-    private func dnsDestination(for address: String, port: Int) -> String {
-        guard GatewayDNS.isDNS(port: port), isOwnAddress(address) else { return address }
+    private func dnsDestination(for address: String, port: Int, ownAddresses: Set<String>) -> String {
+        guard GatewayDNS.isDNS(port: port), ownAddresses.contains(address) else { return address }
         guard let resolver = GatewayDNS.systemResolver() else { return address }
         return resolver
     }
@@ -870,7 +1328,7 @@ final class GatewayDataPlane {
 
     // MARK: - one connection
 
-    private func handle(client fd: Int32) {
+    private func handle(client fd: Int32, generation mine: Int) {
         defer { Darwin.close(fd) }
 
         // A client that goes away while the bytes are being written must not
@@ -896,6 +1354,23 @@ final class GatewayDataPlane {
             return
         }
 
+        // The rules of the gateway and the addresses of this machine are read
+        // with the start that they belong to, and they are read after the
+        // question to the helper and before anything else.
+        //
+        // A connection of the start before is not answered by the rules of
+        // the start of now, and it is not answered by the dns of the start of
+        // now either: the plane was stopped and started again while the
+        // connection was coming in, or while the helper was asked where it
+        // was going.
+        //
+        // The locks are not held while the helper is asked: a question that
+        // waits must not hold the plane of the app.
+        guard let context = context(generation: mine) else {
+            log("The connection of \(peer.address) was closed: the gateway was started again while it was coming in", level: "WARN")
+            return
+        }
+
         // Where the traffic was really going.
         //
         // The clients of the network are given the address of this machine,
@@ -909,7 +1384,7 @@ final class GatewayDataPlane {
         var names: [String] = []
         var head = Data()
 
-        if isOwnAddress(originalAddress), !GatewayDNS.isDNS(port: originalPort) {
+        if context.isOwnAddress(originalAddress), !GatewayDNS.isDNS(port: originalPort) {
             guard let first = peek(fd: fd), let name = GatewayDataPlane.name(in: first) else {
                 log("The connection of \(peer.address) was closed: the name of the place is not in the first message",
                     level: "ERROR")
@@ -924,7 +1399,7 @@ final class GatewayDataPlane {
             for other in GatewayDNS.names(for: address) where other != name {
                 names.append(other)
             }
-        } else if GatewayDNS.isDNS(port: originalPort), isOwnAddress(originalAddress) {
+        } else if GatewayDNS.isDNS(port: originalPort), context.isOwnAddress(originalAddress) {
             // A question of a name that came over tcp.
             //
             // The dns of this app answers it: the name goes out inside the
@@ -941,12 +1416,11 @@ final class GatewayDataPlane {
             names = GatewayDNS.names(for: originalAddress)
         }
 
-        let (allRules, allProxies, allChains, allOptions) = snapshot()
         // A query for a name that was meant for this machine goes to a
         // resolver of the system instead.
-        let destination = dnsDestination(for: address, port: port)
-        let plan = GatewayDataPlane.plan(rules: allRules, proxies: allProxies, chains: allChains,
-                                         options: allOptions,
+        let destination = dnsDestination(for: address, port: port, ownAddresses: context.ownAddresses)
+        let plan = GatewayDataPlane.plan(rules: context.rules, proxies: context.proxies, chains: context.chains,
+                                         options: context.options,
                                          originalAddress: destination, originalPort: port,
                                          names: names)
         if let note = plan.note {
@@ -1205,12 +1679,23 @@ final class GatewayDataPlane {
                                           transport: transport).response
     }
 
+    // The way the plane dials a place that is not a proxy.
+    //
+    // It is not private, because a test asks it as well: the traffic that
+    // goes straight out has to go somewhere, and a test must not let it go
+    // to the internet. A test puts another dialer here, and the dialer sends
+    // that traffic to a place of its own that can be watched.
+    var directDialHandler: ((String, Int) -> Int32?)?
+
     // The way out.
     private func dial(_ upstream: RuleUpstream, target: FlowTarget) -> Int32? {
         switch upstream {
         case .blocked:
             return nil
         case .direct:
+            if let directDialHandler {
+                return directDialHandler(target.directHost, target.port)
+            }
             let result = LocalProxySocket.connect(host: target.directHost, port: target.port, timeout: 15)
             return result.fd
         case .proxy(let endpoint):

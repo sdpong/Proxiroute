@@ -162,7 +162,7 @@ let theTunnelIsStopped = between(viewModel,
 check(theTunnelIsStopped.contains("whenTheTunnelIsDown.theTunnelWentDown()"),
       "the app remembers that the tunnel went down when the tunnel is stopped")
 let theTunnelCameUp = between(viewModel,
-                               "private func setupLogPolling(session: NETunnelProviderSession)",
+                               "private func setupLogPolling(session: NETunnelProviderSession, round: Int)",
                                "private func startTunnelKeeper()")
 check(theTunnelCameUp.contains("whenTheTunnelIsDown.theTunnelCameUp()"),
       "the app remembers that the tunnel came up where the tunnel comes up")

@@ -57,6 +57,11 @@ final class GatewayController: ObservableObject {
         didSet {
             guard interface != oldValue else { return }
             UserDefaults.standard.set(interface, forKey: GatewayController.interfaceStorageKey)
+            // The gateway follows the card: the card the program waits on and
+            // the card the rules of the filter are for are the same card. A
+            // card that is changed while the gateway is on is a gateway that
+            // has to come up again on the new card.
+            if isEnabled { apply() }
         }
     }
 
@@ -86,13 +91,54 @@ final class GatewayController: ObservableObject {
         return GatewayInstaller.canTurnOn(helperState)
     }
 
-    // The rules of the app, as the engine reads them.
+    // The configuration of the app that the gateway will use the next time
+    // it comes up.
     //
-    // The traffic of the network has no program behind it, so the rules that
-    // name one are skipped by the engine.
-    var rules: [EngineRule] = []
-    var proxies: [ProxyEndpoint] = []
-    var chains: [String: [String]] = [:]
+    // It is an optional snapshot and not three empty tables: a table of
+    // rules that is empty is a configuration that was accepted, and that is
+    // not the same thing as a gateway that was never given a configuration
+    // at all. The first one is a configuration; the second one is nothing.
+    //
+    // The three go together: a table of rules that names a proxy that is not
+    // in the set beside it is a table that lets the traffic of that rule
+    // straight out. So the snapshot is taken as a whole, and it is thrown
+    // away as a whole.
+    private var pending: PendingConfiguration?
+
+    // What the app gave the gateway to use.
+    struct PendingConfiguration {
+        var rules: [EngineRule]
+        var proxies: [ProxyEndpoint]
+        var chains: [String: [String]]
+    }
+
+    // Where the configuration of the app comes from.
+    //
+    // The gateway does not read the settings of the app itself: the app
+    // gives them to it. And it asks for them again every time it is about
+    // to come up, because the switch in the settings card can be turned on
+    // at any time, and the rules and the proxies may have changed since
+    // the last time the app was opened.
+    //
+    // The answer is an optional snapshot: an app that cannot say what its
+    // configuration is says nothing, and a gateway that took an empty
+    // table for that answer would take a configuration that nobody gave it.
+    var configurationProvider: (() -> (rules: [EngineRule], proxies: [ProxyEndpoint], chains: [String: [String]])?)?
+
+    // Whether the program that carries the traffic of the network is
+    // listening.
+    //
+    // It is not the same thing as the switch of the window: the switch says
+    // that the gateway mode is wanted, and this says that the port the
+    // traffic of the clients comes in through is waited on. A helper that
+    // cannot be asked for a moment does not stop the program from carrying
+    // the traffic, and the answer of the helper is not the answer of the
+    // question "is the gateway on".
+    //
+    // It is what tells the two apart: a gateway that never came up has to
+    // go through the whole way again, and a gateway that is carrying the
+    // traffic only needs the rules of the filter put in place again.
+    private var localGatewayIsUp = false
 
     // The dns policy of the window.
     //
@@ -109,6 +155,24 @@ final class GatewayController: ObservableObject {
     // through a proxy at all. The gateway mode reads them the way the
     // extension reads them.
     var routeOptions = GatewayRouting.Options()
+
+    // The proxies that the helper has taken in.
+    //
+    // The filter of the machine has to leave the traffic to those proxies
+    // alone, and to no others: when the rules of the filter are put in place
+    // again - the network came and went - it is put in place again with the
+    // proxies that are in force, and not with the ones that are waiting.
+    private var committedProxies: [ProxyEndpoint] = []
+
+    // Whether the rules of the filter may still be in the machine.
+    //
+    // The helper puts them there and the helper takes them back, and the app
+    // cannot know whether the taking back went through when the helper
+    // cannot be asked. The flag is the memory of that: it says that the
+    // rules of the filter may still be there, that they point at this
+    // machine, and that they have to be taken back when the helper answers
+    // again.
+    private var theFilterMayStillHaveTheRules = false
 
     // What the log says.
     var logHandler: ((String, String) -> Void)?
@@ -180,18 +244,87 @@ final class GatewayController: ObservableObject {
     // The helper does the work, and the app asks it. The answer of the
     // helper is what the person is told: if the helper is not installed, or
     // if it refused, the reason is in words.
+    //
+    // The whole set does not go into the plane here. The plane is given the
+    // set in start(), after the checks that say whether the gateway can come
+    // up at all: a check that says no leaves the old listener and the set it
+    // is routing by as they are, and a set that is put in beside a listener
+    // that keeps running would be a set that the filter of the machine does
+    // not know about.
     func apply() {
-        // the rules of the app are the rules the traffic of the network goes
-        // by, and they may have changed since the last time
-        dataPlane.update(rules: rules, proxies: proxies, chains: chains, options: routeOptions)
-        // The dns of this app answers the queries of the terminals of the
-        // network when the policy says so. The policy and the servers that
-        // carry the question go with it.
-        GatewayDNSChannel.apply(policy: dnsPolicy, proxies: proxies)
+        // The configuration of the app is asked for again before anything
+        // else happens.
+        //
+        // The switch in the settings card can be turned on at any time, and
+        // the rules and the proxies of the app may have changed since the
+        // last time the gateway was asked. A gateway that comes up with the
+        // configuration of an hour ago is a gateway that routes the traffic
+        // of the network by rules that are not the ones of the app.
+        takeTheConfigurationOfTheApp()
         if isEnabled {
             start()
         } else {
             stop()
+        }
+    }
+
+    // The configuration of the app goes in as a whole, or it does not go in.
+    //
+    // The rules, the proxies and the chains go together: a table that names
+    // a proxy that the set does not have is a table that lets the traffic of
+    // that rule straight out. When the configuration of the app cannot be
+    // carried, the configuration that was in force stays as it is - all of
+    // it, and not the rules that fit: the gateway mode does not come up
+    // because of one broken rule, and a snapshot with the new rules and the
+    // old proxies says two things at once.
+    //
+    // The answer says whether the whole set was taken, and what was not
+    // taken.
+    @discardableResult
+    private func takeTheConfiguration(rules newRules: [EngineRule],
+                                      proxies newProxies: [ProxyEndpoint],
+                                      chains newChains: [String: [String]]) -> GatewayRouting.Take {
+        let take = GatewayRouting.whatTheGatewayCanTake(rules: newRules, proxies: newProxies, chains: newChains,
+                                                        as: newProxies, otherChains: newChains)
+        guard take.all else { return take }
+        pending = PendingConfiguration(rules: newRules, proxies: newProxies, chains: newChains)
+        return take
+    }
+
+    // The configuration of the app is asked for and taken in.
+    //
+    // The app is the one that knows the rules, the proxies and the chains,
+    // and it gives them to the gateway. A gateway that was never given a
+    // configuration has no table to route by, and the traffic of the
+    // clients would go straight out.
+    private func takeTheConfigurationOfTheApp() {
+        guard let provider = configurationProvider else { return }
+        guard let configuration = provider() else { return }
+        let take = takeTheConfiguration(rules: configuration.rules,
+                                        proxies: configuration.proxies,
+                                        chains: configuration.chains)
+        guard !take.all else { return }
+        var names = take.missing
+        names.append(contentsOf: take.unknown)
+        log("The rules of the app name \(names.joined(separator: ", ")), which the set of the proxies does not have. The configuration that was in force stays as it is.", level: "ERROR")
+    }
+
+    // The configuration of the app is set.
+    //
+    // The rules, the proxies and the chains go together: a table that names
+    // a proxy that the set does not have is a table that lets the traffic of
+    // that rule straight out. When the configuration of the app cannot be
+    // carried, the configuration that was in force stays as it is - and the
+    // gateway mode does not come up because of one broken rule.
+    func setTheConfiguration(rules newRules: [EngineRule],
+                              proxies newProxies: [ProxyEndpoint],
+                              chains newChains: [String: [String]]) {
+        let take = takeTheConfiguration(rules: newRules, proxies: newProxies, chains: newChains)
+        guard take.all else {
+            var names = take.missing
+            names.append(contentsOf: take.unknown)
+            log("The rules of the app name \(names.joined(separator: ", ")), which the set of the proxies does not have. The configuration that was in force stays as it is.", level: "ERROR")
+            return
         }
     }
 
@@ -201,9 +334,85 @@ final class GatewayController: ObservableObject {
     // when the policy says the names are resolved from somewhere else, so the
     // change is given to it at once: a person who changes the policy expects
     // the next name to be answered the new way.
+    //
+    // The servers that carry the question are the ones the plane is routing
+    // by: a proxy that the filter of the machine does not know about cannot
+    // be given to a client of the network.
     func updateDNSPolicy(_ policy: DNSPolicySettings) {
         dnsPolicy = policy
-        GatewayDNSChannel.apply(policy: policy, proxies: proxies)
+        GatewayDNSChannel.apply(policy: policy, proxies: committedProxies)
+    }
+
+    // The rules of the app changed, and the gateway mode is on.
+    //
+    // The traffic of the terminals of the network goes by the rules of the app,
+    // and those rules are the ones the data plane reads. The data plane reads
+    // them for every connection it takes in, so the new list goes in without
+    // turning the gateway off and on: a person who changes a rule expects the
+    // next connection to go by the new rule, and the gateway does not have to
+    // be restarted for that.
+    //
+    // The connections that are open keep the route they were given: a route is
+    // decided when the connection is made, and the bytes of a connection that
+    // is already going somewhere do not change their way halfway. The same is
+    // true of a datagram session that is already there.
+    //
+    // Only the rules go in. The proxies, the chains and the switches are not
+    // part of this: the proxies are in two places that are not this one - the
+    // filter of the machine has to leave the traffic to them alone, and the dns
+    // of this app has the ones that can carry a datagram - so changing them
+    // here alone would leave those two places saying something different.
+    //
+    // The action of a rule is the id of a proxy or of a chain, so the rules
+    // depend on the proxies and on the chains they name. The plane is asked
+    // whether it can take the list with the set it was given: a rule that
+    // needs a proxy that is not in that set would send the traffic of the
+    // network straight out instead of through the proxy. The answer says what
+    // was not taken, and the list that is running stays as it is.
+    //
+    // The rules of the extension are a different thing: the tunnel of this
+    // machine has its own table, and the app sends that list there by itself.
+    // This is only about the traffic of the other terminals of the network.
+    @discardableResult
+    func updateRules(_ newRules: [EngineRule],
+                      currentProxies: [ProxyEndpoint],
+                      currentChains: [String: [String]]) -> WhatCameOfTheRules {
+        // The configuration that the gateway will use the next time it comes
+        // up is refreshed with the set of the app.
+        //
+        // The set of the app is the one the gateway is given when it comes
+        // up, and a snapshot that keeps an old set of proxies would bring
+        // the gateway up with a set that is not the one of the app. It goes
+        // in as a whole or not at all: a snapshot with the new rules and the
+        // old proxies says two things at once.
+        //
+        // A list that names a proxy that the app does not have is broken in
+        // the app itself, and it must not be the list that goes in later: a
+        // configuration that cannot be carried keeps the gateway from coming
+        // up, and one broken rule would take the whole gateway down. The
+        // configuration that was in force stays as it is in that case.
+        let forTheNextStart = takeTheConfiguration(rules: newRules, proxies: currentProxies, chains: currentChains)
+
+        // The rules that are running are asked about the set that is in
+        // force: the set the filter of the machine and the dns of this app
+        // were built with. A rule that needs a proxy that is not in that set
+        // would send the traffic of the network straight out instead of
+        // through the proxy, so it does not go in.
+        //
+        // The proxies and the chains of the plane are not touched: they are
+        // the ones the filter of the machine and the dns of this app know,
+        // and a proxy that is new to them is not in either of them until
+        // the configuration of the gateway is loaded again.
+        let taken = dataPlane.updateRulesIfTheyCanBeTaken(newRules,
+                                                          currentProxies: currentProxies,
+                                                          currentChains: currentChains)
+        // Whether the gateway was on is read here, at the moment the list was
+        // given: a gateway that comes up or goes down afterwards says nothing
+        // about this list.
+        return WhatCameOfTheRules(taken: taken,
+                                  forTheNextStart: forTheNextStart,
+                                  theGatewayWasOn: isRunning,
+                                  theModeWasOn: isEnabled)
     }
 
     // Turns the gateway on.
@@ -218,6 +427,16 @@ final class GatewayController: ObservableObject {
         guard state.isInstalled else {
             isEnabled = false
             isRunning = false
+            // The program that carries the traffic is stopped, so the local
+            // side of the gateway is not up.
+            //
+            // The cleaning of that state is done here and not left to the
+            // switch of the window: if the switch is already off, the didSet
+            // of it returns at once and the cleaning does not happen, and a
+            // state that says the local side is up while the program waits on
+            // nothing makes the poll believe that the gateway is on.
+            localGatewayIsUp = false
+            listeningAddress = nil
             GatewayDNS.giveAddressToClients(nil)
             dataPlane.stop()
             status = L10n.t("The helper of the gateway mode is not installed. Install it with the button in the card of the helper.")
@@ -245,14 +464,68 @@ final class GatewayController: ObservableObject {
             return
         }
 
-        // The program that takes the traffic in has to be listening before the
-        // rules of the filter are in place: a client whose connection is
-        // redirected to a port that nobody listens on is a client with no
-        // internet at all.
-        switch dataPlane.start(address: redirectAddress) {
+        // The whole configuration of the app is asked about before anything
+        // is touched.
+        //
+        // There has to be one: a gateway that was never given a
+        // configuration has no table to route by, and the traffic of the
+        // clients would go nowhere the person wanted it to go. A table of
+        // rules that is empty is a different thing: it is a configuration
+        // that the app accepted, and the switches above the rules still say
+        // where the traffic that no rule names goes.
+        guard let configuration = pending else {
+            status = L10n.t("The gateway mode has not been given the rules of the app yet, so there is nothing to route the traffic of the network by. The gateway mode did not come up.")
+            isRunning = false
+            log("The gateway mode could not be turned on: the app has not given the gateway a configuration yet", level: "ERROR")
+            return
+        }
+        //
+        // A table that names a proxy or a chain that the set of the proxies
+        // does not have is a table that lets the traffic of that rule straight
+        // out. So the question comes first: when the answer is that the
+        // configuration cannot be carried, the listener of before keeps
+        // running, the rules of the filter are not touched, and the
+        // configuration that is in force stays as it is.
+        let notCarried = dataPlane.whatTheSetCannotCarry(rules: configuration.rules,
+                                                          proxies: configuration.proxies,
+                                                          chains: configuration.chains)
+        if !notCarried.isEmpty {
+            let names = notCarried.joined(separator: ", ")
+            log("The rules of the app name \(names), which the set of the proxies does not have. The configuration that is in force stays as it is.", level: "ERROR")
+            status = L10n.f("The rules name %@, which is not in the list of the proxies. The gateway mode did not come up, and the configuration that was in force stays as it is.", names)
+            return
+        }
+
+        // The listener of before is closed first.
+        //
+        // A listener that is routing by the new table while the old one is
+        // still open would answer the traffic of the old one with the new
+        // table, and the filter of the machine does not know the new table
+        // yet.
+        dataPlane.stop()
+        // The clients are given the address they were given again: nobody
+        // waits on that address any more, and a client that is given an
+        // address where nobody waits has no internet at all.
+        GatewayDNS.giveAddressToClients(nil)
+
+        // The port has to be listened on before the rules of the filter are
+        // in place: a client whose connection is redirected to a port that
+        // nobody listens on is a client with no internet at all.
+        //
+        // The traffic of that port is not taken in yet: the threads that take
+        // it in are started after the configuration of the app went in, so
+        // that the first connection is not routed by the table of before.
+        switch dataPlane.bind(address: redirectAddress) {
         case .failure(let failure):
             isRunning = false
+            localGatewayIsUp = false
             listeningAddress = nil
+            // The rules of the filter are taken back when they may still be
+            // there: nobody waits on the port now, and the rules that point
+            // at this machine would send the traffic of the clients nowhere.
+            if theFilterMayStillHaveTheRules {
+                takeTheRulesOfTheFilterBack("the port could not be bound")
+            }
             status = failure.reason
             log("The gateway mode could not be started: \(failure.reason)", level: "ERROR")
             return
@@ -263,26 +536,98 @@ final class GatewayController: ObservableObject {
             break
         }
 
-        // The clients of the network are given the address of this machine
-        // when they ask for a name.
-        //
-        // The filter of the system can only take the traffic of the clients
-        // in if it changes the port of the traffic and not its address: a
-        // filter that changes an address leaves the checksum of the
-        // transport wrong, and the machine throws the packet away without a
-        // word. The name the client asked for therefore has to become this
-        // address, and the name is taken out of the first message of the
-        // client when the traffic comes in.
-        GatewayDNS.giveAddressToClients(redirectAddress)
-
         // The addresses of the proxies go with it: the traffic to a proxy
         // does not go through a proxy, or the proxy would be talking to
         // itself.
-        let result = enableHelper(redirectAddress: redirectAddress)
+        // The addresses of the proxies that are in force go with it: the
+        // traffic to a proxy does not go through a proxy, or the proxy would
+        // be talking to itself.
+        //
+        // When the configuration of the app cannot be carried by the set of
+        // the proxies, the set that is in force is the set of before - the
+        // filter has to leave the traffic to the same proxies alone that the
+        // plane is routing by, and to no others.
+        let result = enableHelper(redirectAddress: redirectAddress,
+                                   proxyHosts: configuration.proxies.map { $0.host })
         if result.ok {
+            // The whole configuration goes in now, and only now: the helper
+            // has taken the rules of the filter in, so the filter leaves the
+            // traffic to the proxies alone, and the plane can route the
+            // traffic of the network by them.
+            //
+            // The whole configuration goes in, or none of it does: a table
+            // that names a proxy or a chain that the set does not have is a
+            // table that lets the traffic of that rule straight out. The table
+            // of before is kept in that case - all of it, not the rules that
+            // fit: a table with one rule of the new set and the rest of the
+            // old one says two things at once, and the first rule that speaks
+            // about a flow decides.
+            let notTaken = dataPlane.commit(rules: configuration.rules,
+                                            proxies: configuration.proxies,
+                                            chains: configuration.chains,
+                                            options: routeOptions)
+            if !notTaken.isEmpty {
+                // The set of the app did not go in, so the traffic of the
+                // clients is not taken in by anybody. The rules of the filter
+                // are taken back as well: they would point at a port where
+                // nobody waits.
+                let names = notTaken.joined(separator: ", ")
+                log("The rules of the app name \(names), which the set of the proxies does not have. The gateway mode did not come up.", level: "ERROR")
+                status = L10n.f("The rules name %@, which is not in the list of the proxies. The gateway mode did not come up, and the configuration that was in force stays as it is.", names)
+                takeTheRulesOfTheFilterBack("the set of the app did not go in")
+                GatewayDNS.giveAddressToClients(nil)
+                dataPlane.stop()
+                isRunning = false
+                localGatewayIsUp = false
+                listeningAddress = nil
+                return
+            }
+            // The dns of this app answers the queries of the terminals of the
+            // network when the policy says so. The policy and the servers that
+            // carry the question go with it.
+            GatewayDNSChannel.apply(policy: dnsPolicy, proxies: configuration.proxies)
+            // The set is in force now: the helper has taken it in.
+            committedProxies = configuration.proxies
+            // The traffic is taken in now: it is routed by the table that is
+            // in force.
+            //
+            // The gateway is on only when the whole set went in and the
+            // threads that take the traffic in are running. A gateway that
+            // says that it is on while nobody waits on the port sends the
+            // traffic of the clients nowhere.
+            switch dataPlane.go() {
+            case .failure(let failure):
+                log("The gateway mode could not be started: \(failure.reason)", level: "ERROR")
+                status = failure.reason
+                takeTheRulesOfTheFilterBack("the traffic could not be taken in")
+                GatewayDNS.giveAddressToClients(nil)
+                dataPlane.stop()
+                isRunning = false
+                localGatewayIsUp = false
+                listeningAddress = nil
+                return
+            case .success:
+                break
+            }
+            localGatewayIsUp = true
             isRunning = true
             helperInstalled = true
             stopStartRetry()
+            // The clients of the network are given the address of this machine
+            // when they ask for a name.
+            //
+            // The filter of the system can only take the traffic of the
+            // clients in if it changes the port of the traffic and not its
+            // address: a filter that changes an address leaves the checksum
+            // of the transport wrong, and the machine throws the packet away
+            // without a word. The name the client asked for therefore has to
+            // become this address, and the name is taken out of the first
+            // message of the client when the traffic comes in.
+            //
+            // It is said now, and not when the port was bound: a client that
+            // is given the address of this machine while nobody waits on the
+            // port has no internet at all.
+            GatewayDNS.giveAddressToClients(redirectAddress)
             status = L10n.f("The gateway mode is on: the traffic of the network comes in through %@.", name)
             // The address is said as well: the gateway is on an address of this
             // machine, and a person who wonders why the traffic of the clients
@@ -304,11 +649,18 @@ final class GatewayController: ObservableObject {
             // in. The program stops listening as well, or it would wait for
             // a traffic that cannot come.
             //
+            // The rules of the filter are taken back first: the question
+            // was made and the answer was lost, and the rules may be in the
+            // machine even though the helper did not say so. They would
+            // point at a port where nobody waits.
+            takeTheRulesOfTheFilterBack("the helper did not take the rules of the filter in")
+            //
             // The clients are given the addresses they asked for again: the
             // traffic of the clients is not taken in by anybody.
             GatewayDNS.giveAddressToClients(nil)
             dataPlane.stop()
             isRunning = false
+            localGatewayIsUp = false
             listeningAddress = nil
             // A helper that is not there is said in the words of the window,
             // and the words point at the button that puts it there. Anything
@@ -334,11 +686,43 @@ final class GatewayController: ObservableObject {
     // The helper is asked, because the device of the filter is for root
     // alone. The addresses of the proxies go with it: the traffic to a proxy
     // does not go through a proxy, or the proxy would be talking to itself.
-    private func enableHelper(redirectAddress: String) -> GatewayHelperClient.Result {
+    private func enableHelper(redirectAddress: String,
+                               proxyHosts: [String]) -> GatewayHelperClient.Result {
         let name = interface.trimmingCharacters(in: .whitespaces)
-        let proxyHosts = proxies.map { $0.host }
-        return GatewayHelperClient.enable(interface: name, redirectPort: GatewayDataPlane.redirectPort,
-                                          redirectAddress: redirectAddress, proxyHosts: proxyHosts)
+        // The rules of the filter may be in the machine from the moment the
+        // question is asked and not from the moment the answer comes: a
+        // question that was made and whose answer was lost leaves the rules
+        // of the filter in the machine, and nobody knows it.
+        theFilterMayStillHaveTheRules = true
+        let result = GatewayHelperClient.enable(interface: name, redirectPort: GatewayDataPlane.redirectPort,
+                                                redirectAddress: redirectAddress, proxyHosts: proxyHosts)
+        return result
+    }
+
+    // The rules of the filter are taken back.
+    //
+    // The helper has put them in place and the program that carries the
+    // traffic does not carry it any more. The rules would send the traffic
+    // of the clients to a port where nobody waits, and a client that is
+    // sent there has no internet at all.
+    //
+    // A helper that does not take them back is said out loud: the rules are
+    // still in the filter of the machine, and the person in front of it has
+    // to know that the clients have no network. The memory of the app keeps
+    // them as something that may still be there, and they are taken back
+    // when the helper answers again.
+    //
+    // It says what the helper said, so that the caller can say it in the
+    // words of the window.
+    @discardableResult
+    private func takeTheRulesOfTheFilterBack(_ why: String) -> GatewayHelperClient.Result {
+        let result = GatewayHelperClient.disable()
+        if result.ok {
+            theFilterMayStillHaveTheRules = false
+        } else {
+            log("The rules of the filter could not be taken back after \(why): \(result.message). The traffic of the clients may still be sent to a port where nobody waits.", level: "ERROR")
+        }
+        return result
     }
 
     // Turns the gateway off.
@@ -351,24 +735,34 @@ final class GatewayController: ObservableObject {
         GatewayDNS.giveAddressToClients(nil)
         // The app does not wait on any address any more.
         listeningAddress = nil
-        guard helperInstalled else {
-            dataPlane.stop()
-            isRunning = false
-            status = ""
-            return
-        }
-        // The rules of the filter go first: the traffic of the network is not
-        // taken in any more, and only then does the program stop listening.
-        let result = GatewayHelperClient.disable()
-        dataPlane.stop()
-        if result.ok {
-            isRunning = false
-            status = L10n.t("The gateway mode is off.")
-            log("The gateway mode was turned off", level: "INFO")
+        // The rules of the filter go back before the program stops
+        // listening: the traffic of the network is not taken in any more.
+        //
+        // The rules go back when they may still be there. The helper is
+        // asked whether it is there, and not what the window remembers about
+        // it: a question that failed once clears what the window knows, and
+        // the rules of the filter may still be in the machine.
+        if theFilterMayStillHaveTheRules {
+            let result = takeTheRulesOfTheFilterBack("the gateway mode was turned off")
+            if result.ok {
+                status = L10n.t("The gateway mode is off.")
+                log("The gateway mode was turned off", level: "INFO")
+            } else {
+                // The program does not carry the traffic any more, and the
+                // rules of the filter may still be in the machine. The two
+                // are said apart: the gateway is off, and the rules of the
+                // machine may still point at this machine.
+                status = result.message
+            }
         } else {
-            status = result.message
-            log("The gateway mode could not be turned off: \(result.message)", level: "ERROR")
+            status = ""
         }
+        dataPlane.stop()
+        // The program does not carry the traffic of the network any more, so
+        // the gateway mode is off - whatever the helper says about its own
+        // rules.
+        isRunning = false
+        localGatewayIsUp = false
     }
 
     // What the traffic of the terminals of the network carried.
@@ -378,6 +772,20 @@ final class GatewayController: ObservableObject {
     func trafficSnapshot() -> (flows: [GatewayDataPlane.GatewayFlow],
                                 totals: [GatewayDataPlane.GatewayProxyTotal]) {
         return dataPlane.trafficSnapshot()
+    }
+
+    // The table that is in the plane of the gateway, told as it is.
+    //
+    // It is read when it is asked for and not taken from the last line of the
+    // log: the log says what the table was when the table was put in, and a
+    // person who wants to know what is there now has to be told that.
+    //
+    // It says whether the plane has a configuration at all: a plane that was
+    // never given one may still hold a table - the rules can be put in
+    // without the whole configuration - and a plane that has one while the
+    // gateway is off holds a table that is not the one the traffic goes by.
+    func theTableOfTheGateway() -> (isConfigured: Bool, count: Int, identity: String) {
+        return dataPlane.theTableInThePlane()
     }
 
     // The rows of the table of the terminals of the network.
@@ -415,18 +823,85 @@ final class GatewayController: ObservableObject {
             // machine and whose traffic is not taken in has no internet at
             // all, and the helper being taken away is meant to let the
             // traffic go straight out.
+            //
+            // The program that carries the traffic is left as it is: it may
+            // still be waiting on the port, and a helper that comes back can
+            // be given the rules of the filter again without the gateway
+            // being started from the beginning.
             GatewayDNS.giveAddressToClients(nil)
             if !status.isEmpty, !status.contains("not installed") {
                 status = result.message
             }
             return
         }
-        var enabled = result.response.gatewayEnabled ?? false
-        if enabled != isRunning {
-            isRunning = enabled
-            status = enabled
-                ? L10n.t("The gateway mode is on.")
-                : L10n.t("The gateway mode is off.")
+        // The local side of the gateway never came up.
+        //
+        // The whole way has to be gone through again, and not the rules of the
+        // filter alone: a filter that points at a port where nobody waits
+        // sends the traffic of the clients nowhere. The move of the address
+        // is not tried either: a move that waits on an address and puts the
+        // rules of the filter there would make the gateway look as if it
+        // were on, and the program is not carrying the traffic at all.
+        //
+        // It goes through the same door as the switch of the window, so that
+        // the configuration of the app is read at that moment and not the one
+        // of an hour ago. The retry that is waiting for the helper is the
+        // one that does it, so that the attempts are counted in one place and
+        // are not for ever.
+        if isEnabled, !localGatewayIsUp {
+            isRunning = false
+            let now = Date()
+            if now.timeIntervalSince(lastLocalStart) > GatewayController.localStartRetryFor {
+                lastLocalStart = now
+                scheduleStartRetry()
+            }
+            return
+        }
+        // The gateway follows the card and the address of this machine, and
+        // that comes before the state of the gateway is said: the answer of
+        // the helper is from before the move, and a move that changed where
+        // the gateway is makes the answer of before say nothing about the
+        // gateway of now.
+        //
+        // The rules point at an address of this machine, and the app waits on
+        // that address. When the machine is given another address on the
+        // network of the clients, the rules point at an address that is not
+        // there any more, and the traffic of the clients is sent to a place
+        // where nobody waits for it.
+        //
+        // Nobody noticed it before: the path of the machine says that the
+        // network is there, and it does not say which address the machine has
+        // on it. The question is asked here, with the rest of the questions
+        // to the helper, every few seconds.
+        var response = result.response
+        var theHelperAnswered = true
+        if isEnabled {
+            switch followTheAddress(result.response) {
+            case .moved:
+                // The gateway is on the address it should be on now.
+                //
+                // What the helper says about its own rules is asked again:
+                // the answer of before is from before the move, and a move
+                // may have only given the clients their address and left
+                // the rules of the filter alone. The rules of the machine
+                // may still be gone, and the recovery of the rules is not
+                // skipped because of a move.
+                let after = GatewayHelperClient.status()
+                if after.ok {
+                    response = after.response
+                } else {
+                    // The helper did not answer after the move: what it said
+                    // before the move says nothing about the gateway of now.
+                    theHelperAnswered = false
+                }
+            case .failed:
+                // The move has already said what is wrong. The rules are not
+                // put in place again here, or the machine would be told the
+                // same thing twice.
+                break
+            case .nothingToDo:
+                break
+            }
         }
         // The rules of the filter belong to the machine, and the machine may
         // put its own rules over them: the filter is then off, or on with
@@ -445,8 +920,8 @@ final class GatewayController: ObservableObject {
         // The rules are put in place again. Only the rules of the filter are
         // loaded again: the program that carries the traffic keeps carrying
         // it, and the connections that are open are not dropped.
-        let filterOn = result.response.filterEnabled ?? true
-        var forwardingOn = result.response.forwardingEnabled ?? true
+        let filterOn = response.filterEnabled ?? true
+        let forwardingOn = response.forwardingEnabled ?? true
         // The rules may be gone while the filter is on and the forwarding is
         // on: the machine takes its own rules back when the network comes and
         // goes, and the helper still remembers that it put the rules of the
@@ -456,42 +931,94 @@ final class GatewayController: ObservableObject {
         //
         // The helper is asked whether the rules are really in the filter, and
         // the rules are put in place again when they are not.
-        var rulesOn = result.response.rulesInPlace ?? true
-        // The gateway follows the card and the address of this machine.
+        let rulesOn = response.rulesInPlace ?? true
+        // The gateway is on when the traffic of the clients comes in through
+        // the port of this machine, and that port has to be waited on, and
+        // the rules of the filter have to point at it, and the filter and
+        // the forwarding have to be on.
         //
-        // The rules point at an address of this machine, and the app waits on
-        // that address. When the machine is given another address on the
-        // network of the clients, the rules point at an address that is not
-        // there any more, and the traffic of the clients is sent to a place
+        // The answer of the helper is about the rules of the filter, and it
+        // is not the answer of the question "is the gateway on": a helper
+        // that says that its rules are in place while nobody waits on the
+        // port is a gateway that sends the traffic of the clients to a port
         // where nobody waits for it.
-        //
-        // Nobody noticed it before: the path of the machine says that the
-        // network is there, and it does not say which address the machine has
-        // on it. The question is asked here, with the rest of the questions
-        // to the helper, every few seconds.
-        if isEnabled {
-            switch followTheAddress(result.response) {
-            case .moved:
-                // The answer of the helper is from before the move: the rules
-                // are in place now, and the forwarding is on.
-                enabled = true
-                forwardingOn = true
-                rulesOn = true
-            case .failed:
-                // The move has already said what is wrong. The rules are not
-                // put in place again here, or the machine would be told the
-                // same thing twice.
-                break
-            case .nothingToDo:
-                break
-            }
+        let enabled = theHelperAnswered
+            && (response.gatewayEnabled ?? false)
+            && localGatewayIsUp
+            && filterOn
+            && forwardingOn
+            && rulesOn
+            && theRulesPointWhereTheProgramWaits(response)
+        if enabled != isRunning {
+            isRunning = enabled
+            status = enabled
+                ? L10n.t("The gateway mode is on.")
+                : L10n.t("The gateway mode is off.")
         }
-        if isEnabled, !enabled || !filterOn || !forwardingOn || !rulesOn {
+        // The clients are given the address of this machine when the gateway
+        // is ready for it: the program waits on it, and the rules of the
+        // filter point at it.
+        //
+        // They are given it back when the gateway is not ready any more: a
+        // client that is given an address where nobody waits has no internet
+        // at all.
+        if enabled, let listening = listeningAddress {
+            publishTheAddressToTheClients(listening)
+        } else if GatewayDNS.addressGivenToClients != nil {
+            GatewayDNS.giveAddressToClients(nil)
+        }
+        if isEnabled, !enabled {
             reapplyRules()
         }
         // what the traffic of the network has carried so far
         carriedConnections = dataPlane.statistics.connections
     }
+
+    // The clients are given the address the program waits on.
+    //
+    // They are given it when the program waits on it: a client that is given
+    // an address where nobody waits has no internet at all, and a client
+    // that is given an address that the rules of the filter do not point at
+    // has no internet either.
+    private func publishTheAddressToTheClients(_ address: String) {
+        guard localGatewayIsUp, listeningAddress == address else { return }
+        GatewayDNS.giveAddressToClients(address)
+    }
+
+    // Whether the rules of the filter point at the place the program waits on.
+    //
+    // The helper remembers what it put in place, and the machine may have
+    // taken it away, and the app may have moved to another address since.
+    // The gateway is only on when the two say the same place.
+    //
+    // A helper that does not say where its rules point at is a helper that
+    // does not agree: it is not held against it that it is quiet, but it is
+    // not taken for saying that it agrees either.
+    //
+    // The helper that does not say is not held against it: it may not have
+    // the answer, and the question of the filter is asked anyway.
+    private func theRulesPointWhereTheProgramWaits(_ response: GatewayProtocol.Response) -> Bool {
+        guard let listening = listeningAddress else { return false }
+        let card = interface.trimmingCharacters(in: .whitespaces)
+        guard !card.isEmpty else { return false }
+        // The helper has to say where its rules point at: a helper that is
+        // quiet about it is not a helper that agrees.
+        guard let rulesInterface = response.interface, rulesInterface == card else { return false }
+        guard let rulesAddress = response.redirectAddress, rulesAddress == listening else { return false }
+        // The address has to be an address of the card. An address that is not
+        // there any more is not one the clients can reach.
+        let addressesOnCard = LocalAddresses.all().filter { $0.name == card }.map { $0.address }
+        return addressesOnCard.contains(listening)
+    }
+
+    // How long the app waits before it tries to bring the local side of the
+    // gateway up again.
+    //
+    // The question is asked every few seconds, and a gateway that cannot come
+    // up would say so every few seconds otherwise.
+    static let localStartRetryFor: TimeInterval = 10
+
+    private var lastLocalStart = Date.distantPast
 
     // What the attempt to follow the address of this machine said.
     private enum FollowOutcome {
@@ -537,6 +1064,14 @@ final class GatewayController: ObservableObject {
 
         guard let plan = GatewayAddressMover.plan(machine) else { return .nothingToDo }
 
+        // The move is about the program and about the rules of the filter.
+        //
+        // The address that the clients are given is not a move of its own: it
+        // is given by the question that comes every few seconds, and only
+        // when the gateway is ready for it. A move that would only change it
+        // would keep the move that matters from being made.
+        guard plan.listen || plan.rules else { return .nothingToDo }
+
         // A move that did not get through is not tried again at once: the
         // app would say so every few seconds otherwise.
         let now = Date()
@@ -548,25 +1083,65 @@ final class GatewayController: ObservableObject {
         let actions = GatewayAddressMover.Actions(
             listen: { [weak self] address in
                 guard let self else { return false }
+                // The configuration of the app is asked about before the port
+                // is waited on.
+                //
+                // The move does not change the set of the plane, but a plane
+                // that has no set of its own routes the traffic of the
+                // clients by an empty table, and that table sends it
+                // straight out. A gateway that is moved without a
+                // configuration is a gateway that is not a gateway.
+                guard let configuration = self.pending else {
+                    self.log("The gateway could not follow the address of this machine: the app has not given the gateway a configuration yet", level: "ERROR")
+                    return false
+                }
+                let notCarried = self.dataPlane.whatTheSetCannotCarry(rules: configuration.rules,
+                                                                      proxies: configuration.proxies,
+                                                                      chains: configuration.chains)
+                if !notCarried.isEmpty {
+                    self.log("The gateway could not follow the address of this machine: the rules of the app name \(notCarried.joined(separator: ", ")), which the set of the proxies does not have", level: "ERROR")
+                    return false
+                }
+                guard self.dataPlane.hasAConfiguration else {
+                    self.log("The gateway could not follow the address of this machine: the program that carries the traffic has no configuration yet", level: "ERROR")
+                    return false
+                }
+                // The clients are given the address they were given again:
+                // the old listener is closed before the new one is bound, and
+                // nobody waits on the old address from now on.
+                GatewayDNS.giveAddressToClients(nil)
                 switch self.dataPlane.start(address: address) {
                 case .success:
                     self.listeningAddress = address
+                    self.localGatewayIsUp = true
                     return true
                 case .failure(let failure):
+                    // The old listener is closed before the new one is
+                    // bound, so the program waits on nothing now. The state
+                    // of the gateway is cleared with it: the next question
+                    // goes through the whole way again.
+                    self.localGatewayIsUp = false
+                    self.listeningAddress = nil
+                    GatewayDNS.giveAddressToClients(nil)
                     self.log("The gateway could not wait on \(address): \(failure.reason)", level: "ERROR")
                     return false
                 }
             },
             putRulesInPlace: { [weak self] address in
                 guard let self else { return false }
-                let result = self.enableHelper(redirectAddress: address)
+                let result = self.enableHelper(redirectAddress: address,
+                                              proxyHosts: self.committedProxies.map { $0.host })
                 if !result.ok {
                     self.log("The rules of the filter could not point at \(address): \(result.message)", level: "ERROR")
                 }
                 return result.ok
             },
-            tellTheClients: { address in
-                GatewayDNS.giveAddressToClients(address)
+            tellTheClients: { _ in
+                // The clients are given the address by the question that
+                // comes every few seconds, and only when the gateway is
+                // ready for it: the program waits on the address, and the
+                // rules of the filter point at it. A client that is given an
+                // address where nobody waits has no internet at all.
             })
 
         switch GatewayAddressMover.move(plan, actions) {
@@ -611,9 +1186,24 @@ final class GatewayController: ObservableObject {
 
         let name = interface.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
-        guard let redirectAddress = LocalAddresses.address(ofInterface: name) else { return }
+        // The rules of the filter are only put in place again when the
+        // program that carries the traffic is really waiting on the address
+        // they are going to point at: a filter that points at a port where
+        // nobody waits sends the traffic of the clients nowhere.
+        guard localGatewayIsUp, let listening = listeningAddress else { return }
+        // The address has to be an address of the card. An address that is
+        // not there any more is not one the clients can reach, and the move
+        // that follows the address of the machine is the one that has to
+        // come first.
+        let addressesOnCard = LocalAddresses.all().filter { $0.name == name }.map { $0.address }
+        guard addressesOnCard.contains(listening) else { return }
+        let redirectAddress = listening
 
-        let result = enableHelper(redirectAddress: redirectAddress)
+        // The rules of the filter are put in place again with the proxies that
+        // are in force: the filter has to leave the traffic to the same
+        // proxies alone that the plane is routing by, and to no others.
+        let result = enableHelper(redirectAddress: redirectAddress,
+                                   proxyHosts: committedProxies.map { $0.host })
         if result.ok {
             log("The rules of the gateway were put in place again", level: "INFO")
             // The filter is asked again at once. A filter that says that the
@@ -651,7 +1241,10 @@ final class GatewayController: ObservableObject {
     // dropped by the filter when the rules go in, and the clients open them
     // again - which they would have done anyway, the network having changed.
     func networkChanged() {
-        guard isEnabled, isRunning else { return }
+        // The local side of the gateway is what has to be up: the rules of
+        // the filter are put in place again for the program that carries the
+        // traffic, and not for a program that is not carrying it.
+        guard isEnabled, localGatewayIsUp else { return }
         // the rules are not put in place again on every change: the filter
         // forgets the connections that are open when it reads its rules
         // again, and a machine whose network flutters would drop them over
@@ -684,16 +1277,21 @@ final class GatewayController: ObservableObject {
         GatewayDNS.giveAddressToClients(nil)
         // The app does not wait on any address any more.
         listeningAddress = nil
-        guard isRunning else {
-            dataPlane.stop()
-            return
+        // The rules of the filter go back when they may still be there: the
+        // app is going away and nothing waits on the port, and the rules
+        // that point at this machine would send the traffic of the clients
+        // nowhere.
+        //
+        // It is the same door as the one of the gateway being turned off,
+        // and the memory of the app is what says whether they may still be
+        // there: a question that failed once clears what the window knows,
+        // and the rules of the filter may still be in the machine.
+        if theFilterMayStillHaveTheRules {
+            takeTheRulesOfTheFilterBack("the app went away")
         }
-        let result = GatewayHelperClient.disable()
         dataPlane.stop()
         isRunning = false
-        if !result.ok {
-            log("The gateway mode could not be turned off when the app went away: \(result.message)", level: "ERROR")
-        }
+        localGatewayIsUp = false
     }
 
     // The gateway is asked to start again in a moment.
@@ -711,11 +1309,25 @@ final class GatewayController: ObservableObject {
     private let maxStartAttempts = 5
 
     private func scheduleStartRetry() {
+        // A retry that is already waiting is the retry that is used.
+        //
+        // The question is asked again in a moment either way, and a second
+        // one would only take the place of the first: it would wait again
+        // and it would take one of the attempts of the budget away from the
+        // retries that are left.
+        guard startRetry == nil else { return }
         guard startAttempts < maxStartAttempts else { return }
         startAttempts += 1
-        startRetry?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.start()
+            // The place of the waiting retry is free before the work is
+            // done: a retry that is asked for while this one is running is
+            // a new one, and it may be scheduled.
+            self?.startRetry = nil
+            // The whole configuration goes in again, and not only the
+            // listener: the rules that were saved while the gateway was
+            // waiting are the ones the first connection after it comes up
+            // goes by.
+            self?.apply()
         }
         startRetry = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -802,6 +1414,7 @@ final class GatewayController: ObservableObject {
         // gone, so nothing comes in any more
         dataPlane.stop()
         isRunning = false
+        localGatewayIsUp = false
         // the switch goes off with the helper: there is nothing left to turn
         // it on, and a switch that stays on is a switch that fails at every
         // start of the app.
@@ -854,4 +1467,35 @@ final class GatewayController: ObservableObject {
     private func showInWindow(_ message: String, level: String) {
         logHandler?(message, level)
     }
+}
+
+// What became of a list of rules that was given to the gateway.
+//
+// The two answers are not one answer: the plane that carries the traffic and
+// the snapshot for the next start are two tables. A list can go into the one
+// and not into the other.
+//
+// What the second answer says is only whether this snapshot was accepted. The
+// gateway asks the app for its configuration again every time it is about to
+// come up, so it does not say which table the next start will route by.
+struct WhatCameOfTheRules: Equatable {
+    // The answer of the plane that carries the traffic: the list went in
+    // whole or not at all.
+    var taken: GatewayRouting.Take
+    // The answer about the snapshot for the next start: it was refreshed with
+    // the set of the app, or it was refused because a rule names something the
+    // app itself does not have.
+    var forTheNextStart: GatewayRouting.Take
+    // Whether the gateway said that it was on at the moment the list was
+    // given. A gateway that says that it is off is not a proof that no
+    // traffic was flowing: the port may be waited on while the filter of the
+    // machine is not in place.
+    var theGatewayWasOn: Bool
+    // Whether the gateway mode was on at the moment the list was given.
+    var theModeWasOn: Bool
+
+    // The answer of the plane, under the names the places that read it use.
+    var all: Bool { taken.all }
+    var missing: [String] { taken.missing }
+    var unknown: [String] { taken.unknown }
 }

@@ -40,7 +40,7 @@ enum DNSProxyProbe {
     // carries no record at all - that refusal is the mark of the provider of
     // this app.
     static func probeName(now: Date = Date(), serial: Int = nextSerial()) -> String {
-        return "alive?\(Int(now.timeIntervalSince1970))-\(serial).probe.proxiroute"
+        return OwnQuestions.probeName(epoch: Int(now.timeIntervalSince1970), serial: serial)
     }
 
     // How many steps the wait between two questions of the try has.
@@ -149,7 +149,7 @@ enum DNSProxyProbe {
     // It lives under the .test domain, which is reserved for this and never
     // resolves (RFC 6761), so that the name cannot be anybody's.
     static func roadName(now: Date = Date(), serial: Int = nextSerial()) -> String {
-        return "p\(Int(now.timeIntervalSince1970))-\(serial).proxiroute.test"
+        return OwnQuestions.roadName(epoch: Int(now.timeIntervalSince1970), serial: serial)
     }
 
     // The number that makes the name of the road different every time.

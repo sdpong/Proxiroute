@@ -299,7 +299,10 @@ func read(_ name: String) -> String {
 }
 
 let viewModel = read("ProxiRouteViewModel.swift")
-check(viewModel.contains("func startProxy()"), "the app has a place where it starts the proxy")
+// The name of the function, and not its whole signature: the start of the
+// proxy now says whether it is part of a restart, and that has nothing to do
+// with the upstream and with this check.
+check(viewModel.contains("func startProxy("), "the app has a place where it starts the proxy")
 check(viewModel.contains("UpstreamReadiness.wait(for: endpoints"), "the start waits for the upstream")
 check(viewModel.contains("func localUpstreamEndpoints()"), "the app knows which upstream run on this machine")
 check(viewModel.contains("UpstreamWait.orderedLocalEndpoints(usage)"), "the upstream of this machine are picked out")

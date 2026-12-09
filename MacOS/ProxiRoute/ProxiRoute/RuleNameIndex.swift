@@ -108,8 +108,15 @@ enum RulePatternMatch {
 
     // a host: the same name, or a name a wildcard of the other rule covers
     static func sameHost(pattern: String, entry: String) -> Bool {
-        let pattern = pattern.lowercased()
-        let host = entry.lowercased()
+        return sameHost(lowerPattern: pattern.lowercased(), lowerHost: entry.lowercased())
+    }
+
+    // the same, when both are in lower case already
+    //
+    // The names of the index are in lower case, and the name of the entry is
+    // made lower case once for the whole list of the names, and not once for
+    // every pair of the list and the index.
+    static func sameHost(lowerPattern pattern: String, lowerHost host: String) -> Bool {
         if pattern == "*" { return false }
         if pattern == host { return true }
         // "*.example.com" covers "example.com" as well, the matcher reads it
@@ -152,17 +159,43 @@ enum RulePatternMatch {
 
     // the pattern of the index that names the same host as the entry
     static func hostPattern(host: String, entries: Set<String>) -> String? {
-        for pattern in entries.sorted() {
-            if sameHost(pattern: pattern, entry: host) { return pattern }
+        return hostPattern(host: host, patterns: sortedPatterns(entries))
+    }
+
+    // the same, when the order of the patterns is already made
+    //
+    // The patterns of an index are in lower case, and they are compared with
+    // the name of the entry in lower case as well, so that the name is not
+    // made lower case once for every pair of the list and the index.
+    static func hostPattern(host: String, patterns: [String]) -> String? {
+        let lower = host.lowercased()
+        for pattern in patterns {
+            if sameHost(lowerPattern: pattern, lowerHost: lower) { return pattern }
         }
         return nil
     }
 
     // the pattern of the index that names the same program as the entry
     static func programEntryPattern(entry: String, entries: Set<String>) -> String? {
-        for pattern in entries.sorted() {
-            if sameProgram(pattern: pattern, entry: entry) { return pattern }
+        return programEntryPattern(entry: entry, patterns: sortedPatterns(entries))
+    }
+
+    // the same, when the order of the patterns is already made
+    static func programEntryPattern(entry: String, patterns: [String]) -> String? {
+        let lower = entry.lowercased()
+        for pattern in patterns {
+            if sameProgram(pattern: pattern, entry: lower) { return pattern }
         }
         return nil
+    }
+
+    // the patterns of an index, in the order they are looked at
+    //
+    // The entries of an index are in a set, and a set has no order of its
+    // own, so the order is made here. It was made again for every entry of
+    // the list the person typed, and a list of a hundred and eighty names
+    // made it a hundred and eighty times.
+    static func sortedPatterns(_ entries: Set<String>) -> [String] {
+        return entries.sorted()
     }
 }

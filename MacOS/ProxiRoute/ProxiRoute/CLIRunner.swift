@@ -959,13 +959,33 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         send(["action": "setTrafficLogging", "enabled": verbose >= 2]) { _ in
             self.send(["action": "setProxyConfigs", "configs": self.proxyMessages(profile), "chains": self.chainMessages(profile)]) { _ in
                 self.sendDNSPolicy(profile) { _ in
-                    RuleManager.applyRulesReporting(session: session, rules: profile.rules) { _, count, answer in
+                    RuleManager.applyRulesReporting(session: session, rules: profile.rules) { outcome in
                         if providerChannel {
-                            CLI.say("Profile \"\(CLIText.safe(profile.name))\": \(profile.proxies.count) proxies, \(count) rules applied")
-                            // the extension skips a rule it can't read, don't let that pass silently
-                            if count < profile.rules.count {
-                                let reason = answer?["message"] as? String
-                                CLI.warn("\(profile.rules.count - count) rule(s) were rejected by the extension" + (reason.map { ": \($0)" } ?? ""))
+                            switch outcome {
+                            case .theRulesAreIn(let count):
+                                CLI.say("Profile \"\(CLIText.safe(profile.name))\": \(profile.proxies.count) proxies, \(count) rules applied")
+                            case .theRulesWereRefused(let count, let skipped, let reason):
+                                CLI.say("Profile \"\(CLIText.safe(profile.name))\": \(profile.proxies.count) proxies, \(count) rules applied")
+                                // the extension skips a rule it can't read, don't let that pass silently
+                                CLI.warn("\(skipped) rule(s) were rejected by the extension" + (reason.map { ": \($0)" } ?? ""))
+                            case .theTableRunsAnotherList:
+                                // The extension was asked what is in its table
+                                // and it said: it is another list. That is a
+                                // fact and not a guess.
+                                CLI.warn("the extension says that another list of rules is running, and not the one that was asked for")
+                            case .unconfirmed:
+                                // The message did not go through, so it says
+                                // nothing about the table of the extension. The
+                                // command line does not guess.
+                                CLI.warn("the message did not go through, so it says nothing about the table of the extension")
+                            case .theRulesWereLeftBehind:
+                                // The command line runs on its own and it is
+                                // the only one that writes the table while it
+                                // runs: there is no change of the rules window
+                                // to take over, so the list cannot be left
+                                // behind here. The case is here so that the
+                                // switch is complete.
+                                break
                             }
                         } else {
                             // the extension never answered, so it cannot say how many

@@ -90,15 +90,23 @@ enum RulePatternValidator {
         var start = 0
         while start < ns.length {
             var end = start
+            // The text is read one unit at a time, and not one string at a
+            // time. A string of one unit was made for every unit of the text,
+            // and the list of the names of a rule is read again for every
+            // name of it.
             while end < ns.length {
-                let ch = ns.substring(with: NSRange(location: end, length: 1))
-                guard let scalar = ch.unicodeScalars.first else { break }
+                guard let scalar = Unicode.Scalar(ns.character(at: end)) else {
+                    // a character outside the basic plane is two units, and
+                    // neither of them separates anything
+                    end += 1
+                    continue
+                }
                 if separators.contains(scalar) {
                     if keepRangesTogether {
                         // a space next to a dash belongs to the range
-                        let previous = end > start ? ns.substring(with: NSRange(location: end - 1, length: 1)) : ""
-                        let next = end + 1 < ns.length ? ns.substring(with: NSRange(location: end + 1, length: 1)) : ""
-                        if previous == "-" || next == "-" {
+                        let previous = end > start ? ns.character(at: end - 1) : 0
+                        let next = end + 1 < ns.length ? ns.character(at: end + 1) : 0
+                        if previous == dash || next == dash {
                             end += 1
                             continue
                         }
@@ -123,9 +131,11 @@ enum RulePatternValidator {
         return out
     }
 
+    // the dash of a range
+    private static let dash: unichar = 0x2D
+
     private static func isSpace(_ ns: NSString, _ index: Int) -> Bool {
-        let ch = ns.substring(with: NSRange(location: index, length: 1))
-        guard let scalar = ch.unicodeScalars.first else { return false }
+        guard let scalar = Unicode.Scalar(ns.character(at: index)) else { return false }
         return scalar.properties.isWhitespace
     }
 
@@ -134,13 +144,6 @@ enum RulePatternValidator {
         return entries(text, separators: separators, keepRangesTogether: keepRangesTogether)
             .map { $0.text }
             .joined(separator: "; ")
-    }
-
-    // the form the editor shows: the entries, one per line
-    static func displayForm(_ stored: String, separators: CharacterSet, keepRangesTogether: Bool = false) -> String {
-        return entries(stored, separators: separators, keepRangesTogether: keepRangesTogether)
-            .map { $0.text }
-            .joined(separator: "\n")
     }
 
     // MARK: - the checks
@@ -181,15 +184,31 @@ enum RulePatternValidator {
     private static func markCoveredHosts(_ entries: inout [RulePatternEntry]) {
         let count = entries.count
         guard count > 1 else { return }
-        for i in 0..<count {
-            let a = entries[i].text.lowercased()
-            guard isDomain(a) else { continue }
-            for j in 0..<count where j != i {
-                let b = entries[j].text.lowercased()
-                guard a != b, isDomain(b) else { continue }
-                if domainCovers(b, a) {
-                    entries[i].problems.append(.redundant)
-                    entries[i].notes.append("covered by \"\(entries[j].text)\"")
+        // Only an entry with a star in it can cover another one, and only an
+        // entry without a star in it can be covered. The two lists are made
+        // once, before the pairs are looked at.
+        //
+        // The old way read every entry again for every pair, and the reading
+        // of an entry is not free: it is the reading of a name as an address
+        // or as a name. The list of a hundred and eighty names was read
+        // thirty thousand times, and the editor of the rules was not usable
+        // while it did it.
+        var covers: [(text: String, index: Int)] = []
+        var covered: [(text: String, index: Int)] = []
+        for (index, entry) in entries.enumerated() {
+            let text = entry.text.lowercased()
+            guard isDomain(text) else { continue }
+            if hasStar(text) {
+                covers.append((text, index))
+            } else {
+                covered.append((text, index))
+            }
+        }
+        for one in covered {
+            for other in covers {
+                if domainCovers(other.text, one.text) {
+                    entries[one.index].problems.append(.redundant)
+                    entries[one.index].notes.append("covered by \"\(entries[other.index].text)\"")
                     break
                 }
             }
@@ -399,13 +418,54 @@ enum RulePatternValidator {
         }
     }
 
+    // whether the name has a star in it
+    //
+    // The star is looked for in the bytes of the name and not with the search
+    // of Foundation: that search goes through the rules of a language, and it
+    // is slow. The editor of the rules asks the question once for every name
+    // of the list of the rule and once for every name the other rules name.
+    static func hasStar(_ text: String) -> Bool {
+        return text.utf8.contains(0x2A)
+    }
+
     // does a pattern cover a name? the matcher reads a wildcard in the same
     // way, and *.example.com also covers example.com
     static func domainCovers(_ cover: String, _ other: String) -> Bool {
-        guard cover.contains("*"), cover != "*", !other.contains("*") else { return false }
+        guard hasStar(cover), cover != "*", !hasStar(other) else { return false }
+        // The match is not tried when the name cannot be covered at all.
+        // The stars stand for any number of characters, so the name has to
+        // begin with the part of the cover that is before the first star and
+        // end with the part that is after the last one. The match itself
+        // builds two lists of characters and reads them, and the editor of
+        // the rules asks the question once for every name of the list and
+        // once for every name the other rules name.
+        guard couldCover(cover, other) else { return false }
         if globMatch(cover, other) { return true }
         if cover.hasPrefix("*."), other == String(cover.dropFirst(2)) { return true }
         return false
+    }
+
+    // could this cover cover this name at all?
+    //
+    // The answer is no when the name cannot begin with the part of the
+    // cover before its first star, or cannot end with the part after its
+    // last star. The name that is covered by "*.example.com" is the one that
+    // is "example.com" itself, and it is the one case the end of the cover
+    // does not tell.
+    static func couldCover(_ cover: String, _ other: String) -> Bool {
+        // the part before the first star
+        if !cover.hasPrefix("*") {
+            let head = String(cover.prefix(while: { $0 != "*" }))
+            if !other.hasPrefix(head) { return false }
+        }
+        // the part after the last star
+        if !cover.hasSuffix("*") {
+            let tail = String(cover.reversed().prefix(while: { $0 != "*" }).reversed())
+            if other.hasSuffix(tail) { return true }
+            if cover.hasPrefix("*."), other == String(cover.dropFirst(2)) { return true }
+            return false
+        }
+        return true
     }
 
     // wildcard match, the way the matcher does it

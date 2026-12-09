@@ -217,21 +217,59 @@ run_shared_test() {   # <test file>
     run_test "$test" "$@"
 }
 
-run_test matcher_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
+run_test matcher_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
 run_test proxytargetname_tests.swift "$EXT/ProxyTargetName.swift" "$EXT/DNSPolicy.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" 
-run_test udprule_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
-run_test dnsremote_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
+run_test udprule_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
+run_test dnsremote_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
 # The book of the pairs: the pairs of a tunnel and a resolver are counted one
 # by one, and the pairs are asked two at a time, the ones that answer first.
-run_test dnspairbook_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
+run_test dnspairbook_tests.swift "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
 run_shared_test dnsmap_tests.swift
+# The rules that were changed in the window: the list has to reach the
+# extension, and the answer of the extension says whether it did. When it does
+# not, the tunnel is restarted and the rules go in with the start of it.
+run_test rulesync_tests.swift "$APP/RuleSyncBook.swift" "$APP/TunnelRestartPlan.swift" "$APP/RuleSyncDelivery.swift" "$APP/RuleSyncDecision.swift" "$APP/OneTime.swift" "$APP/ManualStop.swift" "$APP/RuleChunks.swift"
+# The silence of the provider channel: what the handshakes have seen since the
+# app started decides whether the rule sync messages are held back. The count
+# and the threshold are asked about here without a tunnel, and the places in
+# the app that ask them are looked at in the source.
+run_test channelsilence_tests.swift "$APP/ProviderChannelSilence.swift"
+run_test ruletableverdict_tests.swift "$APP/RuleTableVerdict.swift"
+run_test rulechunks_tests.swift "$APP/RuleChunks.swift"
+# The order of the rules: what a drag does to the list, and where a new rule
+# goes when it is put behind another one. The window asks these two, and the
+# list that is written into the preferences is what they give back.
+run_test ruleorder_tests.swift "$APP/RuleOrder.swift"
+# The generations of the list of the rules, whether a change that began in one
+# of them may still be written, and what became of a list that was given to
+# the gateway. The places of the window and of the view model that use them
+# are looked at in the sources.
+run_test rulelistclaim_tests.swift "$APP/RuleListClaim.swift" "$APP/GatewayRulesChange.swift"
 run_test dnsprobe_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift"
+# The names the app asks the proxy about itself: the shape of them is written
+# down in one place, and the extension keeps them out of its log. Every line
+# of the extension that writes about a name has to give the name to the gate.
+run_test ownquestions_tests.swift "$EXT/ProviderDiagnostics.swift"
+# The five levels of the log, and the gate that lets the lines through: the
+# level first, then the name of the app's own question, then the table of
+# the lines that were said.
+run_test loglevel_tests.swift "$EXT/ProviderDiagnostics.swift"
 run_test dnsfallback_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSProxyProbe.swift" "$SHARED/DNSRoadBook.swift"
 
 # The answer of the machine itself, for the time when the road of the other
 # side of the world is dark: the extension asks a resolver that the policy
 # names, in plain text, and answers the program with what it says.
 run_test dnsnetworkfallback_tests.swift "$EXT/DNSNetworkFallback.swift"
+run_test dnsfallbacktiming_tests.swift "$EXT/DNSNetworkFallback.swift" "$EXT/DNSFallbackTiming.swift"
+
+# The clock of the roads: the moment the two roads are dark together, every
+# answer that comes in, and the moment the machine answers the program
+# itself, all of them on one clock.
+run_test dnsroadclock_tests.swift "$EXT/DNSNetworkFallback.swift"
+
+run_test dnsprovideranswerplan_tests.swift "$EXT/DNSProviderAnswerPlan.swift"
+run_test dnsqueuegate_tests.swift "$EXT/DNSQueueGate.swift"
+run_test dnsprovidercompiles_tests.swift "$EXT/DNSProxyProvider.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/DNSStatusWriter.swift" "$EXT/DNSNetworkFallback.swift" "$EXT/DNSRelayStore.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSProviderAnswerPlan.swift" "$EXT/DNSFallbackTiming.swift" "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift"
 run_test dnsfirstanswer_tests.swift "$APP/DNSFirstAnswerWatch.swift" "$APP/DNSFallbackBook.swift" "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProxyProbe.swift"
 run_test dnsproviderbook_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
 run_test dnsthedarksofthemachine_tests.swift "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProviderBook.swift" "$APP/DNSFallbackBook.swift"
@@ -243,10 +281,15 @@ run_test dnsstaleness_tests.swift "$APP/DNSTheAnswerOfTheMachine.swift" "$APP/DN
 # had that since the beginning and the road over tcp did not, so the same dead
 # proxy was asked over tcp seven hundred and twelve times in sixty one
 # milliseconds.
-run_test dnstcpbook_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
+run_test dnstcpbook_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/DNSRelayStore.swift"
 # The verdict of the book of the provider: the two branches of it have to ask
 # for the same number, and the head of the book says two.
 run_test dnsproviderverdict_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"
+# The answer of the provider breaks the row of the silences: the row was not a
+# row of silences in a row, and the silence that comes back late was counted
+# over an answer that had already broken it. Both were measured on the machine
+# on the second of December 2026.
+run_test dnsprovideranswered_tests.swift "$APP/DNSProviderBook.swift"
 # The road of the other side of the world is dark: the names of the machine
 # must not go out in plain text, and the shape of that way out is in the code.
 run_test dnsdarknesswindow_tests.swift "$EXT/DNSNetworkFallback.swift"
@@ -263,6 +306,7 @@ run_test dnsexit_tests.swift "$APP/DNSExitBook.swift" "$APP/AppLog.swift" "$APP/
 run_test dnsroadprobe_tests.swift "$APP/ExtensionRoadState.swift"
 run_test dnsroad_tests.swift
 run_test dnsroad_tls_tests.swift
+run_test dnsovertlskept_tests.swift
 # The answer to the question of the entry of the dns proxy: whether it has to
 # be written on or written off. The answer used to be worked out before the
 # entry was read, and the write that followed it landed with an answer that
@@ -332,7 +376,7 @@ run_test refusalwitness_tests.swift "$APP/AppLog.swift"
 # more than one cause, and the app said the same words for all of them.
 run_test darknesswitness_tests.swift "$APP/DNSFallbackBook.swift" "$APP/DNSTheDarksOfTheMachine.swift" "$APP/DNSProxyProbe.swift" "$APP/AppLog.swift"
 run_test socks5relay_tests.swift "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
-run_test socks5dns_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSRelayStore.swift"
+run_test socks5dns_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/DNSRelayStore.swift"
 run_test udp_routes_tests.swift "$EXT/UDPRouteTable.swift"
 run_test dnsrelaystore_tests.swift "$EXT/DNSRelayStore.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/ProviderDiagnostics.swift"
 run_shared_test relayselection_tests.swift
@@ -347,10 +391,18 @@ run_test chain_tests.swift "$EXT/ChainAction.swift" "$APP/ProxyChain.swift" "$AP
 run_test chainstorage_tests.swift "$APP/ProxyChain.swift" "$APP/L10n.swift"
 run_test ppx_tests.swift "$APP/PPXImporter.swift" "$APP/ProxyChain.swift" "$APP/L10n.swift"
 run_test socks4_tests.swift "$EXT/Socks4Request.swift"
-run_test handshake_tests.swift "$APP/ExtensionHandshake.swift" "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
+run_test handshake_tests.swift "$APP/ExtensionHandshake.swift" "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
 run_test extensionlog_tests.swift "$APP/ExtensionLogReader.swift" "$APP/ToolRunner.swift" "$APP/L10n.swift"
 run_test configurationremoved_tests.swift "$APP/ExtensionLogReader.swift" "$APP/ToolRunner.swift" "$APP/L10n.swift"
-run_test rulepattern_tests.swift "$APP/RulePatternValidator.swift" 
+run_test rulepattern_tests.swift "$APP/RulePatternValidator.swift"
+# The speed of the check of the list of the names of a rule, and the fact that
+# it says the same things as the slow way said: the editor of the rules was
+# not usable while the list of the names was read again for every pair.
+run_test rulepatternspeed_tests.swift "$APP/RulePatternValidator.swift" "$APP/RuleNameIndex.swift"
+# The family of an entry: the head that the entries of one family share, and
+# the colors of the table are built on it.
+run_test rulefamily_tests.swift "$APP/RuleEntryFamily.swift"
+run_test ruleoverlap_tests.swift "$APP/RuleOverlapIndex.swift" "$APP/RulePatternValidator.swift"
 run_test ruleusage_tests.swift "$APP/RuleProgramUsage.swift" "$APP/RuleNameIndex.swift" "$APP/RulePatternValidator.swift" "$APP/ProcessList.swift"
 run_test appid_tests.swift "$EXT/ProxyAppIdentity.swift"
 run_test chainhealth_tests.swift "$EXT/ChainHealth.swift"
@@ -360,7 +412,7 @@ run_shared_test localaddress_tests.swift
 run_test proxyhandshake_tests.swift "$APP/LocalProxyUpstream.swift" "$APP/LocalProxySocket.swift" "$APP/ProxyRuleEngine.swift"
 run_test localproxy_tests.swift "$APP/LocalProxyServer.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/LocalProxyUDPRelay.swift" "$APP/UDPRelayClients.swift" "$APP/LocalProxySettings.swift" "$APP/LocalAddresses.swift" "$APP/ToolRunner.swift" "$APP/ProxyRuleEngine.swift"
 run_test ruleengine_tests.swift "$APP/ProxyRuleEngine.swift"
-run_test rule_agreement_tests.swift "$APP/ProxyRuleEngine.swift" "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" 
+run_test rule_agreement_tests.swift "$APP/ProxyRuleEngine.swift" "$APP/EngineRulesFromPreferences.swift" "$EXT/AppProxyProvider.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift"
 run_test runtimemode_tests.swift "$APP/RuntimeMode.swift"
 run_test trafficmerge_tests.swift "$APP/TrafficMerge.swift"
 run_test gatewayfilter_tests.swift "$APP/GatewayProtocol.swift" "$HELPER/GatewayFilter.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift" "$HELPER/GatewayNetwork.swift" "$HELPER/GatewayEnablePlan.swift"
@@ -376,16 +428,18 @@ run_test gateway_putback_tests.swift "$APP/GatewayProtocol.swift" "$HELPER/Gatew
 run_test gateway_socketguard_tests.swift "$APP/GatewayProtocol.swift"
 run_test gateway_pfwatch_tests.swift "$HELPER/GatewayPfWatch.swift" "$APP/ToolRunner.swift"
 run_test gateway_pffiles_tests.swift "$HELPER/GatewayPfWatch.swift" "$HELPER/GatewayPfFiles.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift"
-run_test gateway_dataplane_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
-run_test gateway_routing_tests.swift "$APP/GatewayRouting.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_dataplane_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_hotrules_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG"
+run_test gateway_routing_tests.swift "$APP/GatewayRouting.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/EngineRulesFromPreferences.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG"
 run_test gateway_coverage_tests.swift "$APP/GatewayCoverage.swift" "$APP/ProxyRuleEngine.swift" "$APP/L10n.swift"
-run_test gateway_dns_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
-run_test gateway_dns_flow_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
-run_test gateway_dnschannel_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
-run_test gateway_dnsresolver_tests.swift "$APP/GatewayDNSChannel.swift" "$APP/GatewayHelperClient.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayDNS.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/ProxyRuleEngine.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDataPlane.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_dns_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_dns_flow_tests.swift "$APP/GatewayDNS.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_dnschannel_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_dnsresolver_tests.swift "$APP/GatewayDNSChannel.swift" "$APP/GatewayHelperClient.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayDNS.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/ProxyRuleEngine.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
 run_shared_test gateway_fakedns_tests.swift
-run_test gateway_traffic_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
-run_test gateway_flowrows_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_traffic_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gateway_flowrows_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
+run_test gatewaytable_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayTableReading.swift" "$APP/EngineRulesFromPreferences.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
 run_test gateway_installer_tests.swift "$APP/GatewayInstaller.swift" "$APP/ToolRunner.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayProtocol.swift"
 run_test menu_tests.swift "$APP/WindowMenuNoise.swift"
 run_test signature_tests.swift "$APP/WindowMenuNoise.swift"

@@ -16,6 +16,9 @@ struct OptionsTabView: View {
     // the language of the app: the strings are read through it, so a change of
     // the language redraws the window
     @ObservedObject private var loc = LocalizationManager.shared
+    // the level of the log is a setting of the app, and the app is what
+    // hands it to the extension
+    @ObservedObject var viewModel: ProxiRouteViewModel
 
     // the switches of the app itself
     @AppStorage("closeToMenuBar") private var closeToMenuBar = false
@@ -29,6 +32,7 @@ struct OptionsTabView: View {
         ScrollView {
             VStack(spacing: 16) {
                 languageCard
+                logCard
                 applicationCard
                 extensionCard
                 rulesCard
@@ -67,6 +71,63 @@ struct OptionsTabView: View {
             get: { LocalizationManager.shared.language },
             set: { LocalizationManager.shared.language = $0 }
         )
+    }
+
+    // MARK: - the log
+
+    // How much of the log is written down.
+    //
+    // The extension writes a line for every question it is asked, and a busy
+    // machine asks a lot of questions. The level is what the person chooses
+    // to let through.
+    private var logCard: some View {
+        SettingsCard(icon: "doc.text.magnifyingglass", title: L10n.t("The level of the log")) {
+            Form {
+                Section {
+                    Picker(L10n.t("The level of the log"), selection: logLevelBinding) {
+                        ForEach(LogLevel.allCases, id: \.self) { level in
+                            Text(levelName(level)).tag(level)
+                        }
+                    }
+                    .labelsHidden()
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.t("The extension writes a line for every question it is asked. This says how much of that is written down."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L10n.t("The level is taken when the tunnel starts, so the tunnel is restarted after a change."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L10n.t("At debug everything is written, including the lines that are only of use when something is wrong. Those lines are only in the log when the log is asked for with --debug."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    // The level, and the name of it in the language of the app.
+    private var logLevelBinding: Binding<LogLevel> {
+        Binding(
+            get: { viewModel.logLevel },
+            set: { viewModel.setLogLevel($0) }
+        )
+    }
+
+    private func levelName(_ level: LogLevel) -> String {
+        switch level {
+        case .error: return L10n.t("Error")
+        case .warning: return L10n.t("Warning")
+        case .notice: return L10n.t("Notice")
+        case .info: return L10n.t("Info")
+        case .debug: return L10n.t("Debug")
+        }
     }
 
     // MARK: - the app itself

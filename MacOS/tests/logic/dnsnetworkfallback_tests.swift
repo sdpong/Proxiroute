@@ -239,12 +239,23 @@ t("the failure is still written when the machine did not answer either",
 //
 // A name that is known is answered without going out at all, and the answer
 // of the machine is the last way out, not the first one.
-if let cacheAt = providerSource.range(of: "DNSCache.answer(for: key)"),
-   let machineAt = providerSource.range(of: "answerFromTheMachine(query: query, name: name, to: server, on: flow)") {
+//
+// The order moved into a file of its own in the round 112: the account of A3
+// is that the provider side could only be checked by really compiling it and
+// really measuring a window, and the order is now a thing that the logic
+// tests can read. So the order is looked for there now, and the provider has
+// to ask it.
+let planSource = (try? String(contentsOf: extensionDir.appendingPathComponent("DNSProviderAnswerPlan.swift"),
+                               encoding: .utf8)) ?? ""
+t("the source of the order of the provider is there", !planSource.isEmpty)
+if let cacheAt = planSource.range(of: "if cacheHasAnAnswer { return .answerFromTheCache }"),
+   let machineAt = planSource.range(of: "return .askTheMachineFirst") {
     t("the cache of the provider comes before the answer of the machine", cacheAt.lowerBound < machineAt.lowerBound)
 } else {
     t("the cache of the provider comes before the answer of the machine", false)
 }
+t("the provider asks the order of its own",
+  providerSource.contains("DNSProviderAnswerPlan.firstStep("))
 
 // The answer of the machine is not put in the cache of the roads.
 //

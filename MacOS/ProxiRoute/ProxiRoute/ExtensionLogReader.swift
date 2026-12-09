@@ -35,12 +35,7 @@ enum ExtensionLogReader {
     /// refuses to run at all ("log: Cannot run while sandboxed"). So the
     /// question is put to the tool.
     static func canRead() -> Bool {
-        let arguments = [
-            "show",
-            "--last", "1s",
-            "--style", "compact",
-            "--predicate", "subsystem == \"\(subsystem)\""
-        ]
+        let arguments = ExtensionLogReader.showArguments(last: "1s")
         // The tool says why it cannot run on its error output, and in a
         // sandboxed build that is the whole answer: "Cannot run while
         // sandboxed". So the error output is the one that is kept.
@@ -361,11 +356,124 @@ enum ExtensionLogReader {
         guard let date = compactFormatter.date(from: "\(parts[0]) \(parts[1])") else { return nil }
         // the tool writes the level in two letters: "Ee" is an error, the rest
         // is what the extension writes its notes as
-        let level = parts[2] == "Ee" ? "ERROR" : "INFO"
+        let level = ExtensionLogReader.levelText(String(parts[2]))
         let text = String(parts[5])
         return Line(date: date, text: text, connection: parse(text), flowEvent: parseFlow(text),
                     proxyTotals: parseProxyTotals(text), chainHealth: parseChainHealth(text),
                     roadEvent: parseRoad(text), level: level)
+    }
+
+    /// The arguments that ask the tool of the system for the lines.
+    ///
+    /// The kinds of the lines are asked for as well: the tool of the system
+    /// leaves out the lines of the info and of the debug kind unless it is
+    /// told to show them, and the extension writes lines of both kinds.
+    static func showArguments(last: String) -> [String] {
+        return [
+            "show",
+            "--last", last,
+            "--style", "compact",
+            "--info", "--debug",
+            "--predicate", "subsystem == \"\(subsystem)\""
+        ]
+    }
+
+    /// The arguments that ask for the lines about the table of rules only.
+    ///
+    /// The log of the extension is full of the lines of the traffic, and
+    /// reading all of it takes seconds on a busy machine. The line about the
+    /// table is one line out of thousands, and it is the one the app needs
+    /// when the tunnel comes up.
+    static func ruleTableArguments(last: String) -> [String] {
+        return [
+            "show",
+            "--last", last,
+            "--style", "compact",
+            "--info", "--debug",
+            "--predicate", "subsystem == \"\(subsystem)\" AND eventMessage BEGINSWITH \"Rules: \""
+        ]
+    }
+
+    /// The arguments that follow the lines as they are written.
+    static func streamArguments() -> [String] {
+        return [
+            "stream",
+            "--style", "compact",
+            "--info", "--debug",
+            "--predicate", "subsystem == \"\(subsystem)\""
+        ]
+    }
+
+    /// The kind of a line in the log of the system.
+    ///
+    /// The tool writes it in two letters: "Ee" is an error, "Ft" is a fault
+    /// (a warning), "Db" is a debug line, and "Df" is the rest.
+    static func levelText(_ kind: String) -> String {
+        switch kind {
+        case "Ee": return "ERROR"
+        case "Ft": return "WARN"
+        case "Db": return "DEBUG"
+        default: return "INFO"
+        }
+    }
+
+    /// What the extension said about the table of rules.
+    ///
+    /// The line is the fact about the table of the extension, and it is the
+    /// only fact there is on a build that is not signed by a developer: the
+    /// message channel is closed there, and the log is the way around it.
+    struct RuleTableEvent {
+        /// How many rules are in the table.
+        let count: Int
+        /// The identity of the list that is in the table.
+        ///
+        /// The number of the rules cannot say which list it is: two different
+        /// lists can have the same number of rules. The name can.
+        let identity: String
+        /// How long the table was empty before that list went in.
+        ///
+        /// Zero means that the table was never empty: the list replaced the
+        /// old one in one step.
+        let emptyMs: Int
+        /// Whether the list went in with the start of the tunnel.
+        let fromTheStartOfTheTunnel: Bool
+    }
+
+    /// Reads what the extension said about the table of rules out of one of
+    /// its lines.
+    ///
+    // The extension writes:
+    //   Rules: 26 applied, 0 rejected [with the start of the tunnel] (the table was empty for 0 ms) [the list is 3f2a]
+    //   Rules: 26 applied, 0 rejected [request r7, the first rule is now number 27] (the table was empty for 0 ms) [the list is 3f2a]
+    static func parseRuleTable(_ text: String) -> RuleTableEvent? {
+        guard text.hasPrefix("Rules: ") else { return nil }
+        guard let count = firstNumber(in: text, after: "Rules: ", before: " applied"),
+              let identity = firstWord(in: text, after: "the list is ", upTo: "]"),
+              let emptyMs = firstNumber(in: text, after: "the table was empty for ", before: " ms") else {
+            return nil
+        }
+        return RuleTableEvent(count: count,
+                               identity: identity,
+                               emptyMs: emptyMs,
+                               fromTheStartOfTheTunnel: text.contains("[with the start of the tunnel]"))
+    }
+
+    /// The number that is written down between two pieces of text.
+    private static func firstNumber(in text: String, after start: String, before end: String) -> Int? {
+        guard let from = text.range(of: start) else { return nil }
+        let rest = text[from.upperBound...]
+        guard let to = rest.range(of: end) else { return nil }
+        let digits = rest[rest.startIndex..<to.lowerBound].trimmingCharacters(in: .whitespaces)
+        return Int(digits)
+    }
+
+    /// The word that is written down between two pieces of text.
+    private static func firstWord(in text: String, after start: String, upTo end: String) -> String? {
+        guard let from = text.range(of: start) else { return nil }
+        let rest = text[from.upperBound...]
+        guard let to = rest.range(of: end) else { return nil }
+        let word = rest[rest.startIndex..<to.lowerBound].trimmingCharacters(in: .whitespaces)
+        return word.isEmpty ? nil : word
     }
 
     /// Reads the state of the road of the resolvers that speak tls out of one
@@ -457,11 +565,7 @@ final class UnifiedLogTail {
     /// Starts following the log.
     func start() {
         process.executableURL = URL(fileURLWithPath: ExtensionLogReader.toolPath)
-        process.arguments = [
-            "stream",
-            "--style", "compact",
-            "--predicate", "subsystem == \"\(ExtensionLogReader.subsystem)\""
-        ]
+        process.arguments = ExtensionLogReader.streamArguments()
         process.standardOutput = output
         process.standardError = errors
         process.standardInput = FileHandle.nullDevice
@@ -610,12 +714,7 @@ final class UnifiedLogTail {
 // before, so the list starts with something in it.
 enum UnifiedLogBacklog {
     static func read(seconds: Int, completion: @escaping ([ExtensionLogReader.Line]) -> Void) {
-        let arguments = [
-            "show",
-            "--last", "\(seconds)s",
-            "--style", "compact",
-            "--predicate", "subsystem == \"\(ExtensionLogReader.subsystem)\""
-        ]
+        let arguments = ExtensionLogReader.showArguments(last: "\(seconds)s")
 
         // The tool is run on a queue of its own: it takes about half a
         // second, and the window should not wait for it.
@@ -624,6 +723,34 @@ enum UnifiedLogBacklog {
             let text = answer?.text ?? ""
             let lines = text.split(separator: "\n").compactMap { ExtensionLogReader.parseCompact(String($0)) }
             completion(lines)
+        }
+    }
+}
+
+// Reads what the extension said about its table of rules, once.
+//
+// The read is narrow on purpose: only the lines about the table are asked
+// for, and they are few. The whole log of the extension is full of the lines
+// of the traffic, and reading it all takes seconds on a busy machine.
+//
+// The app reads this when the tunnel comes up. The tail of the log follows
+// the log from the moment it starts, and a line that was written while the
+// tunnel was going down and coming up can be missed by it. The fact about
+// the table must not depend on catching a line in the moment it is written.
+enum RuleTableBacklog {
+    static func read(seconds: Int, completion: @escaping ([(date: Date, table: ExtensionLogReader.RuleTableEvent)]) -> Void) {
+        let arguments = ExtensionLogReader.ruleTableArguments(last: "\(seconds)s")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let answer = ToolRunner.run(ExtensionLogReader.toolPath, arguments, capture: .output)
+            let text = answer?.text ?? ""
+            var facts: [(Date, ExtensionLogReader.RuleTableEvent)] = []
+            for raw in text.split(separator: "\n") {
+                guard let line = ExtensionLogReader.parseCompact(String(raw)),
+                      let table = ExtensionLogReader.parseRuleTable(line.text) else { continue }
+                facts.append((line.date, table))
+            }
+            completion(facts)
         }
     }
 }

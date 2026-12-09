@@ -15,10 +15,19 @@ struct ContentView: View {
     // the language redraws the window
     @ObservedObject private var loc = LocalizationManager.shared
     @ObservedObject var viewModel: ProxiRouteViewModel
+    // What the machine is doing right now. It is watched on its own and not
+    // through the view model: it changes every second, and a window that
+    // watches the view model is drawn again every time anything in it changes.
+    @ObservedObject private var activity: ProxiRouteViewModel.MachineActivity
     @State private var selectedTab = 0
     @State private var activitySearchText = ""
     // whether the long form of the notice is shown
     @State private var showNoticeDetails = false
+
+    init(viewModel: ProxiRouteViewModel) {
+        self.viewModel = viewModel
+        self.activity = viewModel.activity
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -160,7 +169,7 @@ struct ContentView: View {
             // what the app is doing right now, at the end of the row of the
             // tabs. The mode is a thing a person wants to see without opening
             // a tab for it.
-            TabStatusView(viewModel: viewModel)
+            TabStatusView(viewModel: viewModel, activity: activity)
         }
         .frame(height: 40)
         .background(Color(NSColor.controlBackgroundColor))
@@ -170,13 +179,13 @@ struct ContentView: View {
         Group {
             switch selectedTab {
             case 0:
-                ProxyTrafficView(rows: viewModel.proxyTraffic,
+                ProxyTrafficView(rows: activity.proxyTraffic,
                                 showsSource: viewModel.runtimeMode != .local,
                                 emptyTitle: emptyTrafficTitle,
                                 emptyHint: emptyTrafficHint)
             case 1:
                 LiveConnectionsView(
-                    flows: viewModel.liveFlows,
+                    flows: activity.liveFlows,
                     canTerminate: viewModel.canTerminateFlows || viewModel.canTerminateGatewayFlows,
                     onKill: viewModel.killFlow,
                     onKillProcess: viewModel.killFlows,
@@ -186,12 +195,14 @@ struct ContentView: View {
             case 3:
                 SettingsTabView(viewModel: viewModel)
             case 4:
-                OptionsTabView()
+                OptionsTabView(viewModel: viewModel)
             default:
                 ActivityLogsView(
                     logs: filteredActivityLogs,
                     searchText: $activitySearchText,
-                    onClear: viewModel.clearActivityLogs
+                    onClear: viewModel.clearActivityLogs,
+                    onQueryTheRuleTableOfTheGateway: viewModel.queryTheRuleTableOfTheGateway,
+                    theLastTableQuery: viewModel.theLastTableQuery
                 )
             }
         }
@@ -242,9 +253,9 @@ struct ContentView: View {
     private var filteredActivityLogs: [ProxiRouteViewModel.ActivityLog] {
         let q = activitySearchText
         if q.isEmpty {
-            return viewModel.activityLogs
+            return activity.activityLogs
         }
-        return viewModel.activityLogs.filter {
+        return activity.activityLogs.filter {
             $0.timestamp.localizedCaseInsensitiveContains(q) ||
             $0.level.localizedCaseInsensitiveContains(q) ||
             $0.message.localizedCaseInsensitiveContains(q)
@@ -287,6 +298,10 @@ struct TabStatusView: View {
     // the language redraws the window
     @ObservedObject private var loc = LocalizationManager.shared
     @ObservedObject var viewModel: ProxiRouteViewModel
+    // the clients of the proxy server are part of what the machine is doing
+    // right now: they are watched on their own, so that the window is drawn
+    // again when they change and not on every change of the view model
+    @ObservedObject var activity: ProxiRouteViewModel.MachineActivity
 
     var body: some View {
         HStack(spacing: 6) {
@@ -325,7 +340,7 @@ struct TabStatusView: View {
             return "\(L10n.t("Gateway")) \u{00b7} \(state)\(waiting)"
         case .server:
             let state = viewModel.localProxyRunning ? L10n.t("Running") : L10n.t("Not Running")
-            let clients = viewModel.localProxyClients
+            let clients = activity.localProxyClients
             return "\(L10n.t("Proxy Server")) \u{00b7} \(state) \u{00b7} \(L10n.f("Clients: %@", "\(clients)"))"
         }
     }
@@ -622,14 +637,57 @@ struct LiveConnectionsView: View {
 struct ActivityLogsView: View {    let logs: [ProxiRouteViewModel.ActivityLog]
     @Binding var searchText: String
     let onClear: () -> Void
-    
+    let onQueryTheRuleTableOfTheGateway: () -> Void
+    let theLastTableQuery: ProxiRouteViewModel.GatewayTableQuerySnapshot?
+
     var body: some View {
         VStack(spacing: 0) {
+            // The answer is above the search bar and not under it: the search
+            // bar filters the lines of the log, and an answer that was
+            // filtered away by a word in the search would be an answer that
+            // is not there.
+            if let theLastTableQuery {
+                answerPanel(theLastTableQuery)
+                Divider()
+            }
             searchBar
             Divider()
             LogTextView(logs: logs)
         }
     }
+
+    // The answer of the last question, with the moment it was made at.
+    //
+    // It is not a part of the log: it is a question and its answer, and the
+    // log can be cleared while it is still on the screen.
+    private func answerPanel(_ answer: ProxiRouteViewModel.GatewayTableQuerySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(L10n.t("Last query result"))
+                    .font(.headline)
+                Spacer()
+                Text(L10n.f("The question was asked at %@.", Self.timeOfTheDay.string(from: answer.when)))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            ForEach(Array(answer.lines.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(.system(.callout, design: .monospaced))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(NSColor.controlBackgroundColor))
+    }
+
+    // The time of the day of the answer.
+    private static let timeOfTheDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     private var searchBar: some View {
         HStack {
@@ -638,6 +696,15 @@ struct ActivityLogsView: View {    let logs: [ProxiRouteViewModel.ActivityLog]
             TextField(L10n.t("Search logs..."), text: $searchText)
                 .textFieldStyle(.plain)
             Spacer()
+            // It asks the gateway for the table it holds right now, and puts
+            // the answer above the log: the table of the gateway lives in the
+            // memory of the app, and a person who wants to know which table
+            // is there has to ask for it.
+            //
+            // It is a reading of the memory and of what the controller has
+            // recorded. It does not ask the helper again and it does not show
+            // that the traffic of a terminal went by the table.
+            Button(L10n.t("Query the rule table of the gateway"), action: onQueryTheRuleTableOfTheGateway)
             Button(L10n.t("Clear"), action: onClear)
         }
         .padding()

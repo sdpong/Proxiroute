@@ -227,6 +227,28 @@ check(ExtensionLogReader.parseChainHealth("Chain health: SOCKS5 1.2.3.4:1080 has
 check(ExtensionLogReader.parseChainHealth("Connection TCP curl -> host:443 via Direct") == nil,
       "a connection is not a health line")
 
+// what the extension says about the table of rules
+//
+// The line is the fact about the table of the extension, and on a build that
+// is not signed by a developer it is the only fact there is: the message
+// channel is closed there, and the app reads this line out of the log.
+let theTable = ExtensionLogReader.parseRuleTable("Rules: 26 applied, 0 rejected [with the start of the tunnel] (the table was empty for 0 ms) [the list is 3f2a]")
+check(theTable?.count == 26, "the number of the rules in the table is read")
+check(theTable?.identity == "3f2a", "the name of the list in the table is read")
+check(theTable?.emptyMs == 0, "the time the table was empty is read")
+check(theTable?.fromTheStartOfTheTunnel == true, "a list that went in with the start of the tunnel is told apart")
+
+let theTableOfAMessage = ExtensionLogReader.parseRuleTable("Rules: 26 applied, 0 rejected [request r7, the first rule is now number 27] (the table was empty for 120 ms) [the list is 3f2a]")
+check(theTableOfAMessage?.count == 26, "the number of the rules is read when the list came with a message")
+check(theTableOfAMessage?.identity == "3f2a", "the name of the list is read when the list came with a message")
+check(theTableOfAMessage?.emptyMs == 120, "the time the table was empty is read when it was not zero")
+check(theTableOfAMessage?.fromTheStartOfTheTunnel == false, "a list that came with a message is told apart")
+
+check(ExtensionLogReader.parseRuleTable("Connection TCP WeChat -> 240e:978:d04:3001::1d:80 via Direct (rule 3)") == nil,
+      "a line that is not about the table is not a table")
+check(ExtensionLogReader.parseRuleTable("Rules: 26 applied, 0 rejected") == nil,
+      "a line of an extension that does not say which list it is does not say anything")
+
 if failures > 0 {
     print("extension log tests: \(failures) FAILED")
     exit(1)

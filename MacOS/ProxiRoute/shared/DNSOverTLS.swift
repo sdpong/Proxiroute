@@ -140,20 +140,62 @@ enum DNSOverTLS {
     private final class KeptConnection {
         let endpoint: Endpoint
         let connection: NWConnection
+        // The name of this connection.
+        //
+        // It is a number of its own and not a moment: two connections of one
+        // generation have to be told apart, and a connection of a generation
+        // that is over has to be told apart from one of the generation that
+        // is going on.
+        let id: UInt64
+        // The generation this connection belongs to.
+        //
+        // A connection of a generation that is over is not used any more: it
+        // is bound to a run of the provider that is over, and the question
+        // that is put on it is answered by nothing.
+        let generation: UInt64
+        // When it was made.
+        let createdAt: Date
+        // Whether the connection is to be taken as if it were open.
+        //
+        // A connection of the network is only taken when it is ready, and a
+        // connection that was never opened is never ready. The rule of the
+        // generation of the road is about the pool and not about the network,
+        // and it cannot be proved with a connection that was never opened.
+        // So a connection made for a test is taken as if it were open.
+        //
+        // It is false everywhere else: the only place that says true is the
+        // place that makes a connection for a test.
+        let isReadyForTheTest: Bool
         private let lock = NSLock()
         private var inUse = false
         private var dead = false
         private var lastUsed: TimeInterval = Date().timeIntervalSince1970
 
-        init(endpoint: Endpoint, connection: NWConnection) {
+        init(endpoint: Endpoint, connection: NWConnection,
+             id: UInt64, generation: UInt64,
+             isReadyForTheTest: Bool = false) {
             self.endpoint = endpoint
             self.connection = connection
+            self.id = id
+            self.generation = generation
+            self.createdAt = Date()
+            self.isReadyForTheTest = isReadyForTheTest
         }
 
         /// whether the connection is free to take
         var isFree: Bool {
             lock.lock(); defer { lock.unlock() }
             return !inUse && !dead
+        }
+
+        /// whether the connection is of no use any more
+        //
+        // The pool throws connections away and kills them, and a test has to
+        // be able to see that a connection that was thrown away is dead and
+        // not only that it is not in the pool any more.
+        var isDead: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return dead
         }
 
         /// how long nobody has used the connection
@@ -166,7 +208,7 @@ enum DNSOverTLS {
         func take() -> Bool {
             lock.lock(); defer { lock.unlock() }
             if inUse || dead { return false }
-            if connection.state != .ready {
+            if !isReadyForTheTest && connection.state != .ready {
                 dead = true
                 return false
             }
@@ -202,8 +244,160 @@ enum DNSOverTLS {
     // how long a connection is kept when nobody asks anything on it
     private static let poolIdle: TimeInterval = 300
 
+    // The generation of the road.
+    //
+    // Every set of connections that the road of the resolvers that speak tls
+    // uses belongs to one generation, and a generation is over when the
+    // provider is started again.
+    //
+    // The number goes up first and the connections of the generation that is
+    // over are thrown away after it: a task of the run that is over that
+    // gives its connection back sees a number that is not the current one,
+    // and that connection is not put back into the pool.
+    //
+    // It is guarded by the lock of the pool, and the lock of the pool is
+    // taken before the lock of the road everywhere it is taken with it: the
+    // number of the generation, the pool and the belief of the road are read
+    // and written in one order, and never in another one.
+    private static var generation: UInt64 = 0
+
+    // The number of the connections that were made.
+    //
+    // It is a number of its own and not a moment: two connections made in
+    // the same microsecond have to be told apart.
+    private static var connectionsMade: UInt64 = 0
+
+    // The generation that is going on right now.
+    static func currentGeneration() -> UInt64 {
+        poolLock.lock(); defer { poolLock.unlock() }
+        return generation
+    }
+
+    // A new generation of the road begins.
+    //
+    // The connections of the generation that is over are thrown away, and the
+    // belief that the road is there is forgotten with them: the road of a
+    // provider that has just started is not there until it answers.
+    //
+    // The number of the generation goes up first, and the pool is emptied in
+    // the same critical section, so that a task that is still running sees
+    // one number and one pool and never a mixture of the two.
+    //
+    // The belief of the road is forgotten in the same critical section as
+    // well: a task of the generation that is over that finishes after this
+    // must not be able to say that the road of the new generation is there.
+    //
+    // The whole of it is in the order of the clock of the roads, the same
+    // order the looks of the state of the road are in.
+    //
+    // The looks of the state read the number of the generation, and they say
+    // what they read to the hook after they have let go of the locks. A
+    // rollover that came in between would let a look of the generation that
+    // is over say that the road of the generation that is going on is there.
+    // The order of the clock keeps them apart: a rollover and a look are
+    // never in between each other.
+    static func beginAGeneration() -> UInt64 {
+        var number: UInt64 = 0
+        DNSRoadClock.shared.serialize {
+            poolLock.lock()
+            generation &+= 1
+            number = generation
+            let all = pool.values.flatMap { $0 }
+            pool.removeAll()
+            roadLock.lock()
+            roadAnswered = false
+            road.forget()
+            roadLock.unlock()
+            poolLock.unlock()
+            all.forEach { $0.kill() }
+        }
+        return number
+    }
+
+    // The name of a connection that is made now.
+    private static func nextConnectionId() -> UInt64 {
+        poolLock.lock(); defer { poolLock.unlock() }
+        connectionsMade &+= 1
+        return connectionsMade
+    }
+
+    // The connections that are in the pool, for a test.
+    //
+    // The pool is private, and the rules of the generation of the road are
+    // about it: a connection of a generation that is over must not be taken
+    // out of it, and a connection that is given back late must not go into
+    // it.
+    static func thePoolForTheTest() -> [(id: UInt64, generation: UInt64)] {
+        poolLock.lock(); defer { poolLock.unlock() }
+        return pool.values.flatMap { $0 }.map { (id: $0.id, generation: $0.generation) }
+    }
+
+    // A connection of a generation is put into the pool, for a test.
+    //
+    // The connection is never opened: the test is about the pool and about
+    // the generation, and not about the network.
+    //
+    // The connection is kept, so that the test can look at it after the pool
+    // has thrown it away: a connection that is not in the pool any more must
+    // also be dead, and not only be somewhere else.
+    static func putAConnectionIntoThePoolForTheTest(id: UInt64, generation: UInt64) {
+        let kept = aConnectionForTheTest(id: id, generation: generation)
+        theConnectionOfTheTest = kept
+        poolLock.lock()
+        var list = pool[kept.endpoint.address] ?? []
+        list.append(kept)
+        pool[kept.endpoint.address] = list
+        poolLock.unlock()
+    }
+
+    // The connection the test put into the pool is of no use any more.
+    static func isTheConnectionOfTheTestDeadForTheTest() -> Bool {
+        theConnectionOfTheTest?.isDead ?? false
+    }
+
+    // The connection the test made, so that the test can look at it.
+    private static var theConnectionOfTheTest: KeptConnection?
+
+    // A connection of a generation is given back to the pool, for a test.
+    //
+    // It says whether the connection is of no use any more: a connection of a
+    // generation that is over does not go back into the pool, and it is of no
+    // use any more.
+    static func giveBackAConnectionForTheTest(id: UInt64, generation: UInt64) -> Bool {
+        let kept = aConnectionForTheTest(id: id, generation: generation)
+        theConnectionOfTheTest = kept
+        giveBack(kept)
+        return kept.isDead
+    }
+
+    // A connection of a generation is taken out of the pool, for a test.
+    //
+    // The generation is the one of the question: a question only ever goes
+    // on a connection of its own generation.
+    static func takeAConnectionFromThePoolForTheTest(generation: UInt64) -> (id: UInt64, generation: UInt64)? {
+        let endpoint = Endpoint(address: "127.0.0.1", name: "test.invalid", port: 1)
+        guard let kept = takeKept(endpoint, generation: generation) else { return nil }
+        let out = (id: kept.id, generation: kept.generation)
+        kept.kill()
+        return out
+    }
+
+    // A connection of a generation that is never opened, for a test.
+    private static func aConnectionForTheTest(id: UInt64, generation: UInt64) -> KeptConnection {
+        let endpoint = Endpoint(address: "127.0.0.1", name: "test.invalid", port: 1)
+        let connection = NWConnection(host: NWEndpoint.Host(endpoint.address),
+                                      port: NWEndpoint.Port(rawValue: UInt16(endpoint.port))!,
+                                      using: .tcp)
+        return KeptConnection(endpoint: endpoint, connection: connection,
+                              id: id, generation: generation,
+                              isReadyForTheTest: true)
+    }
+
     // takes a connection that is kept open, when there is one
-    private static func takeKept(_ endpoint: Endpoint) -> KeptConnection? {
+    //
+    // The generation is the one of the question that asks for it: a question
+    // goes on a connection of its own generation and on no other one.
+    private static func takeKept(_ endpoint: Endpoint, generation: UInt64) -> KeptConnection? {
         poolLock.lock()
         var list = pool[endpoint.address] ?? []
         var found: KeptConnection?
@@ -211,6 +405,18 @@ enum DNSOverTLS {
         var index = 0
         while index < list.count {
             let candidate = list[index]
+            if candidate.generation != generation {
+                // The connection is not of the generation of the question: it
+                // is not used again, and it is thrown away.
+                //
+                // The rule is the same in both directions, and that is known:
+                // a question of a generation that is over throws away a
+                // connection of the generation that is going on as well. The
+                // question only wants a connection of its own generation.
+                list.remove(at: index)
+                stale.append(candidate)
+                continue
+            }
             if candidate.idleFor > poolIdle {
                 // nobody has used it for a long time: the other side has
                 // probably closed it
@@ -241,6 +447,14 @@ enum DNSOverTLS {
     private static func giveBack(_ kept: KeptConnection) {
         kept.giveBack()
         poolLock.lock()
+        // A connection of a generation that is over does not go back into the
+        // pool: the next question must not find it, and it is bound to a run
+        // of the provider that is over.
+        if kept.generation != generation {
+            poolLock.unlock()
+            kept.kill()
+            return
+        }
         var list = pool[kept.endpoint.address] ?? []
         if list.count >= poolSize {
             poolLock.unlock()
@@ -267,11 +481,39 @@ enum DNSOverTLS {
     // the question and nothing else, and the handshake is most of what a
     // question costs.
     static func ask(query: Data, endpoint: Endpoint, timeout: TimeInterval,
-                    shouldStop: (() -> Bool)? = nil) -> Data? {
+                    shouldStop: (() -> Bool)? = nil,
+                    isProbe: Bool = false,
+                    generation: UInt64? = nil) -> Data? {
         let mark0 = Date()
-        if let kept = takeKept(endpoint) {
+        // The run of the provider this question was asked in.
+        let session = DNSRoadClock.shared.sessionToken()
+        // The generation of the road this question belongs to.
+        //
+        // It is taken here, before anything is asked and before anything is
+        // dispatched, and it is not taken again: a question of a generation
+        // that is over is a question of that generation, whatever becomes of
+        // it later.
+        let theGeneration = generation ?? currentGeneration()
+        // The connection that is taken is of the generation of the question.
+        //
+        // A question of a generation that is over does not go on a connection
+        // of the generation that is going on: the answer of that connection
+        // would be the answer of another generation, and the log would say
+        // that it belongs to the generation that is going on.
+        if let kept = takeKept(endpoint, generation: theGeneration) {
+            // A connection that was kept open may be dead without saying so:
+            // the other side closed it and this machine did not hear it.
+            //
+            // A question that is put on it and never answered is a question
+            // that is lost, while the resolver itself may be answering
+            // everybody else. So the question gets only the first part of its
+            // time here, and the rest of the time is for a new connection.
+            let share = DNSOverTLSKept.firstShare(ofBudget: timeout)
             switch run(kept.connection, alreadyOpen: true, query: query,
-                       timeout: timeout, shouldStop: shouldStop, mark0: mark0) {
+                       timeout: share, limit: timeout,
+                       shouldStop: shouldStop, mark0: mark0, isProbe: isProbe,
+                       session: session,
+                       connectionId: kept.id, generation: kept.generation) {
             case .answered(let data):
                 // the connection is good: it is kept for the next question
                 giveBack(kept)
@@ -291,22 +533,47 @@ enum DNSOverTLS {
                 // on a new one, with the time that is left
                 DNSCosts.shared.noteBrokeKept()
                 kept.kill()
-                let left = timeout - Date().timeIntervalSince(mark0)
-                guard left > 0.1 else { return nil }
-                return askOnNew(query: query, endpoint: endpoint, timeout: left,
-                                shouldStop: shouldStop, mark0: mark0)
+                switch DNSOverTLSKept.nextAfterSilence(budget: timeout,
+                                                       waited: Date().timeIntervalSince(mark0)) {
+                case .askOnNewConnection(let left):
+                    return askOnNew(query: query, endpoint: endpoint, timeout: left,
+                                    shouldStop: shouldStop, mark0: mark0, isProbe: isProbe,
+                                    session: session, generation: theGeneration)
+                case .giveUp:
+                    return nil
+                }
             case .timedOut:
+                // The old connection stayed silent: it is thrown away, and
+                // the question goes on a new one with the time that is left.
+                //
+                // This is the account of the round 67 (30.67.11): "the old
+                // connection that timed out is not asked again on a new
+                // connection" - the question was lost, and the resolver was
+                // there all the time.
                 kept.kill()
-                return nil
+                guard shouldStop?() != true else { return nil }
+                switch DNSOverTLSKept.nextAfterSilence(budget: timeout,
+                                                       waited: Date().timeIntervalSince(mark0)) {
+                case .askOnNewConnection(let left):
+                    return askOnNew(query: query, endpoint: endpoint, timeout: left,
+                                    shouldStop: shouldStop, mark0: mark0, isProbe: isProbe,
+                                    session: session, generation: theGeneration)
+                case .giveUp:
+                    return nil
+                }
             }
         }
         return askOnNew(query: query, endpoint: endpoint, timeout: timeout,
-                        shouldStop: shouldStop, mark0: mark0)
+                        shouldStop: shouldStop, mark0: mark0, isProbe: isProbe,
+                        session: session, generation: theGeneration)
     }
 
     // Asks one resolver on a connection that has to be opened first.
     private static func askOnNew(query: Data, endpoint: Endpoint, timeout: TimeInterval,
-                                  shouldStop: (() -> Bool)?, mark0: Date) -> Data? {
+                                  shouldStop: (() -> Bool)?, mark0: Date,
+                                  isProbe: Bool = false,
+                                  session: UInt64 = 0,
+                                  generation: UInt64 = 0) -> Data? {
         let tls = NWProtocolTLS.Options()
         // The name the resolver is asked under. The certificate is checked
         // against it, and a resolver that is asked under another name refuses
@@ -319,24 +586,41 @@ enum DNSOverTLS {
         guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return nil }
         let connection = NWConnection(host: host, port: port, using: parameters)
 
+        // The name of this connection, and the generation it belongs to.
+        //
+        // The name is given out here, where the connection is made, and it is
+        // written down at once: a connection that is made after the road was
+        // thrown away is a connection of the new generation, and that is what
+        // the log has to say.
+        let id = nextConnectionId()
+        connectionHookLock.lock()
+        let hook = connectionHook
+        connectionHookLock.unlock()
+        hook?(id, generation, "\(endpoint.name):\(endpoint.port)")
+
         switch run(connection, alreadyOpen: false, query: query,
-                   timeout: timeout, shouldStop: shouldStop, mark0: mark0) {
+                   timeout: timeout, shouldStop: shouldStop, mark0: mark0,
+                   isProbe: isProbe, session: session,
+                   connectionId: id, generation: generation) {
         case .answered(let data):
             // the connection has paid its handshake: it is kept for the next
             // question
-            giveBack(KeptConnection(endpoint: endpoint, connection: connection))
+            giveBack(KeptConnection(endpoint: endpoint, connection: connection,
+                                    id: id, generation: generation))
             return data
         case .dropped:
             // another resolver answered first, but the answer of this one
             // was read: the connection is open and clean, and it is of no
             // use to throw it away: the next question goes on it
-            giveBack(KeptConnection(endpoint: endpoint, connection: connection))
+            giveBack(KeptConnection(endpoint: endpoint, connection: connection,
+                                    id: id, generation: generation))
             return nil
         case .unused:
             // the question was of no use any more and it was never put on
             // the connection: the connection is open and clean, and the
             // handshake is paid
-            giveBack(KeptConnection(endpoint: endpoint, connection: connection))
+            giveBack(KeptConnection(endpoint: endpoint, connection: connection,
+                                    id: id, generation: generation))
             return nil
         case .broken, .timedOut:
             connection.cancel()
@@ -345,9 +629,19 @@ enum DNSOverTLS {
     }
 
     // The question on a connection, and what came out of it.
+    //
+    // The timeout is how long the question may wait on this connection, and
+    // the limit is how long the question had in all: they are two numbers
+    // when the question is put on a connection that was kept open, because
+    // that connection only gets the first part of the time and the rest is
+    // for a new connection.
     private static func run(_ connection: NWConnection, alreadyOpen: Bool, query: Data,
-                            timeout: TimeInterval, shouldStop: (() -> Bool)?,
-                            mark0: Date) -> Outcome {
+                            timeout: TimeInterval, limit: TimeInterval? = nil,
+                            shouldStop: (() -> Bool)?,
+                            mark0: Date, isProbe: Bool = false,
+                            session: UInt64 = 0,
+                            connectionId: UInt64 = 0,
+                            generation: UInt64 = 0) -> Outcome {
         let answer = Answer()
         let finished = DispatchSemaphore(value: 0)
         let sendLock = NSLock()
@@ -401,7 +695,11 @@ enum DNSOverTLS {
                     return
                 }
                 DNSOverTLS.receive(connection: connection, into: Data(),
-                                   answer: answer, finished: finished)
+                                   answer: answer, finished: finished,
+                                   query: query, isProbe: isProbe,
+                                   session: session,
+                                   connectionId: connectionId,
+                                   generation: generation)
             })
         }
 
@@ -461,7 +759,7 @@ enum DNSOverTLS {
         DNSCosts.shared.note(opening: alreadyOpen ? 0 : (opened.never ? -1 : opened.value),
                              waiting: mark2.timeIntervalSince(mark1),
                              closing: 0,
-                             limit: timeout, kept: alreadyOpen)
+                             limit: limit ?? timeout, kept: alreadyOpen)
         if !alreadyOpen && opened.never {
             // The connection never said that it was open.
             //
@@ -542,25 +840,96 @@ enum DNSOverTLS {
     private static var road = DNSRoadBook()
 
     // The road did not answer: it is closed, or it is broken.
-    static func noteRoadClosed(now: TimeInterval = Date().timeIntervalSince1970) {
-        roadLock.lock()
-        road.noteClosed(now: now)
-        let changed = roadAnswered
-        roadAnswered = false
-        let hook = roadStateHook
-        roadLock.unlock()
-        if changed { hook?(false) }
+    static func noteRoadClosed(now: TimeInterval = Date().timeIntervalSince1970,
+                                session: UInt64? = nil,
+                                generation: UInt64? = nil) {
+        // The observer is told before the change and after it.
+        //
+        // Before, so that a belief that ended by itself is seen: the memory of
+        // the road is over after ten seconds, and a road that is found dark
+        // again after that is a new stretch of darkness - and not the same one
+        // that went on without anybody looking at it.
+        //
+        // The look before, the change and the look after are one order: a
+        // change that came in between the two looks would put the look
+        // before one change together with the look after another one.
+        //
+        // The observer is called outside of the lock of the road: it asks the
+        // road what it believes, and that is the lock that is held here.
+        DNSRoadClock.shared.serialize {
+            roadLock.lock()
+            let observer = roadStateObserver
+            roadLock.unlock()
+            let run = session ?? DNSRoadClock.shared.sessionToken()
+            // A task of a run that is over does not change the state of the
+            // road: the state is what the run that is going on believes, and
+            // a task of the old run must not make it believe something.
+            let live = DNSRoadClock.shared.isCurrent(run)
+            observer?(.before, run)
+            // The work of a generation that is over does not change the state
+            // of the road of the generation that is going on, and it does not
+            // say anything about it either.
+            //
+            // The number of the generation and the belief of the road are
+            // read and written in one critical section, so that a rollover of
+            // the generation and a change of the belief cannot come apart:
+            // the lock of the pool is taken before the lock of the road, and
+            // that is the one order.
+            poolLock.lock()
+            let mine = generation == nil || generation == DNSOverTLS.generation
+            roadLock.lock()
+            if live && mine { road.noteClosed(now: now) }
+            let changed = roadAnswered
+            if live && mine { roadAnswered = false }
+            let hook = roadStateHook
+            roadLock.unlock()
+            poolLock.unlock()
+            // The hook is quiet for the work of a run that is over and for
+            // the work of a generation that is over: it says what the road
+            // of the run that is going on is like, and the app believes it.
+            if changed && live && mine { hook?(false) }
+            observer?(.after, run)
+        }
     }
 
     // The road answered: it is open.
-    static func noteRoadOpen(now: TimeInterval = Date().timeIntervalSince1970) {
-        roadLock.lock()
-        road.noteOpen(now: now)
-        let changed = !roadAnswered
-        roadAnswered = true
-        let hook = roadStateHook
-        roadLock.unlock()
-        if changed { hook?(true) }
+    static func noteRoadOpen(now: TimeInterval = Date().timeIntervalSince1970,
+                              session: UInt64? = nil,
+                              generation: UInt64? = nil) {
+        DNSRoadClock.shared.serialize {
+            roadLock.lock()
+            let observer = roadStateObserver
+            roadLock.unlock()
+            let run = session ?? DNSRoadClock.shared.sessionToken()
+            // A task of a run that is over does not change the state of the
+            // road: the state is what the run that is going on believes, and
+            // a task of the old run must not make it believe something.
+            let live = DNSRoadClock.shared.isCurrent(run)
+            observer?(.before, run)
+            // The work of a generation that is over does not open the road of
+            // the generation that is going on, and it does not say that it is
+            // open either.
+            //
+            // The number of the generation and the belief of the road are
+            // read and written in one critical section, so that a rollover of
+            // the generation and a change of the belief cannot come apart:
+            // the lock of the pool is taken before the lock of the road, and
+            // that is the one order.
+            poolLock.lock()
+            let mine = generation == nil || generation == DNSOverTLS.generation
+            roadLock.lock()
+            if live && mine { road.noteOpen(now: now) }
+            let changed = !roadAnswered
+            if live && mine { roadAnswered = true }
+            let hook = roadStateHook
+            roadLock.unlock()
+            poolLock.unlock()
+            // The hook is quiet for the work of a run that is over and for
+            // the work of a generation that is over: it says what the road
+            // of the run that is going on is like, and the app believes it.
+            if changed && live && mine { hook?(true) }
+            observer?(.after, run)
+        }
     }
 
     // Whether the road answered the last time it was asked.
@@ -602,6 +971,87 @@ enum DNSOverTLS {
         roadLock.unlock()
     }
 
+    // When the state of the road is looked at.
+    //
+    // The extension sets it, so that the clock of the roads can write down the
+    // moment the two roads are dark together. It is called before a change of
+    // the state and after it, and not only when a question comes in: the
+    // check of the road goes on in the background, and the state can change
+    // between two questions without anybody asking.
+    enum RoadChange {
+        // the state is looked at before the change
+        case before
+        // the state is looked at after the change
+        case after
+    }
+
+    // The observer is told which run the change belongs to.
+    //
+    // A change that a task of an earlier run makes must not open a stretch
+    // of darkness in the run that came after it: the task is still running,
+    // and the run it belongs to is over.
+    private static var roadStateObserver: ((RoadChange, UInt64) -> Void)?
+
+    static func setRoadStateObserver(_ observer: ((RoadChange, UInt64) -> Void)?) {
+        roadLock.lock()
+        roadStateObserver = observer
+        roadLock.unlock()
+    }
+
+    // An answer that came in from this road.
+    //
+    // The extension sets it, so that every answer that comes in is written
+    // down and not only the one that wins. A late answer is an answer too,
+    // and the answer of the check of the road is an answer as well: a window
+    // that says "no answer came in" has to mean it.
+    //
+    // verified says whether the answer was checked against the question it
+    // answers. The id of a dns message is what says so.
+    struct Arrival {
+        let verified: Bool
+        let probe: Bool
+        // The run of the provider the question was asked in.
+        //
+        // The answer of a question of a run that is over must not be written
+        // down in the run that came after it, and the answer knows the run it
+        // belongs to because the question was asked in it.
+        let session: UInt64
+        // The name of the connection the answer came on.
+        //
+        // It is what says whether the answer came on a connection of the
+        // generation that is going on: a connection that was made before the
+        // road was thrown away is a connection of the generation that is
+        // over.
+        let connection: UInt64
+        // The generation the question was asked in.
+        let generation: UInt64
+    }
+
+    private static var answerObserver: ((Arrival) -> Void)?
+
+    // Told when a connection of the road is made.
+    //
+    // The extension sets it, so that the log says which connection every
+    // answer came on: a connection that is made after the road was thrown
+    // away is a connection of the new generation, and the log has to say so.
+    private static var connectionHook: ((UInt64, UInt64, String) -> Void)?
+
+    static func setConnectionHook(_ hook: ((UInt64, UInt64, String) -> Void)?) {
+        connectionHookLock.lock()
+        connectionHook = hook
+        connectionHookLock.unlock()
+    }
+
+    private static let connectionHookLock = NSLock()
+
+    static func setAnswerObserver(_ observer: ((Arrival) -> Void)?) {
+        answerObserverLock.lock()
+        answerObserver = observer
+        answerObserverLock.unlock()
+    }
+
+    private static let answerObserverLock = NSLock()
+
     // Whether the road is believed to be closed.
     static func roadIsClosed(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
         roadLock.lock()
@@ -629,15 +1079,30 @@ enum DNSOverTLS {
     //
     // It is called when the machine wakes up and when the network of the
     // machine changes.
-    static func forgetTheRoad() {
+    //
+    // It does not begin a new generation of the road: the number of the
+    // generation stays the same, and the connections that are thrown away
+    // here are of the generation that is going on.
+    //
+    // A new generation is begun when the provider is started again, and only
+    // then: the network changing and the provider being started are two
+    // different things, and only the second one changes the run.
+    static func forgetTheRoad(session: UInt64? = nil) {
         poolLock.lock()
         let all = pool.values.flatMap { $0 }
         pool.removeAll()
         poolLock.unlock()
         all.forEach { $0.kill() }
-        roadLock.lock()
-        road.forget()
-        roadLock.unlock()
+        DNSRoadClock.shared.serialize {
+            roadLock.lock()
+            let observer = roadStateObserver
+            roadLock.unlock()
+            observer?(.before, session ?? DNSRoadClock.shared.sessionToken())
+            roadLock.lock()
+            road.forget()
+            roadLock.unlock()
+            observer?(.after, session ?? DNSRoadClock.shared.sessionToken())
+        }
     }
 
     // The check of the road that goes on in the background.
@@ -666,16 +1131,42 @@ enum DNSOverTLS {
     // answered already - only the state of the road matters here: the road is
     // either open, and the questions go to it, or it is closed, and the
     // questions go to the road of the other side of the world.
-    static func startRoadProbe(query: Data, endpoints: [Endpoint]) {
+    static func startRoadProbe(query: Data, endpoints: [Endpoint], session: UInt64? = nil,
+                               generation: UInt64? = nil) {
+        // The generation of the road this check belongs to.
+        //
+        // It is taken here, before the check goes on, and it is not taken
+        // again: a check of a generation that is over does not say anything
+        // about the road of the generation that is going on, and the question
+        // it asks is a question of that generation and not of this one.
+        //
+        // The check goes on for a long time, and the provider can be started
+        // again while it goes on. The question of the check and the state the
+        // check says about the road must be of one generation: if the question
+        // took the generation that is going on while the state kept the one
+        // that is over, the answer of the check would be written down as the
+        // answer of the generation that is going on, and it would be the
+        // answer of a check that belongs to the run that is over.
+        //
+        // The one that is given is the one of the question that began the
+        // check: the check belongs to that question and not to the moment it
+        // is started in.
+        let theGeneration = generation ?? currentGeneration()
         startRoadProbe(
             query: query,
             endpoints: endpoints,
             asking: { endpoint, budget in
-                DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget)
+                // The answer of the check is an answer of the road: it is
+                // written down as one, so that a window in which the road
+                // came back is a window in which the road was not dark.
+                DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget,
+                               isProbe: true, generation: theGeneration)
             },
             comingBackAfter: { seconds, body in
                 probeQueue.asyncAfter(deadline: .now() + seconds) { body() }
-            })
+            },
+            session: session,
+            generation: theGeneration)
     }
 
     // The check asks one resolver, and not all of them.
@@ -694,14 +1185,18 @@ enum DNSOverTLS {
     static func startRoadProbe(query: Data,
                                endpoints: [Endpoint],
                                asking: @escaping (Endpoint, TimeInterval) -> Data?,
-                               comingBackAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void) {
+                               comingBackAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void,
+                               session: UInt64? = nil,
+                               generation: UInt64? = nil) {
         guard !endpoints.isEmpty else { return }
         startRoadProbe(
             askingTheRoad: {
                 guard let first = endpoints.first else { return false }
                 return asking(first, 1.2) != nil
             },
-            comingBackAfter: comingBackAfter)
+            comingBackAfter: comingBackAfter,
+            session: session,
+            generation: generation)
     }
 
     // The check of the road, with the question and the clock given to it.
@@ -721,7 +1216,19 @@ enum DNSOverTLS {
     static func startRoadProbe(askingTheRoad: @escaping () -> Bool,
                                comingBackAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void,
                                isOpen: @escaping () -> Bool = { theRoadIsOpen() },
-                               rounds: Int = 400) {
+                               rounds: Int = 400,
+                               session: UInt64? = nil,
+                               generation: UInt64? = nil) {
+        // The generation of the road this check belongs to.
+        //
+        // It is taken here, before the check goes on, and it is not taken
+        // again: a check of a generation that is over does not say anything
+        // about the road of the generation that is going on.
+        //
+        // The one that is given is the one the check was begun with: the
+        // question of the check and the state the check says about the road
+        // must be of one generation and not of two.
+        let theGeneration = generation ?? currentGeneration()
         probeLock.lock()
         if probeRunning {
             probeLock.unlock()
@@ -733,10 +1240,10 @@ enum DNSOverTLS {
         runTheProbeChain(
             ask: {
                 if askingTheRoad() {
-                    noteRoadOpen()
+                    noteRoadOpen(session: session, generation: theGeneration)
                     return true
                 }
-                noteRoadClosed()
+                noteRoadClosed(session: session, generation: theGeneration)
                 return false
             },
             isOpen: isOpen,
@@ -822,12 +1329,20 @@ enum DNSOverTLS {
     // pays the margin.
     static func askFirst(query: Data, endpoints: [Endpoint],
                          timeout: TimeInterval,
-                         untilAllGiveUp: Bool = false) -> (answer: Data, endpoint: Endpoint)? {
-        askFirst(query: query, endpoints: endpoints, timeout: timeout,
+                         untilAllGiveUp: Bool = false,
+                         generation: UInt64? = nil) -> (answer: Data, endpoint: Endpoint)? {
+        // The generation of the road this question belongs to.
+        //
+        // It is taken here, before the question is handed to another lane,
+        // and it is not taken again: a question of a generation that is over
+        // is a question of that generation, whatever becomes of it later.
+        let theGeneration = generation ?? currentGeneration()
+        return askFirst(query: query, endpoints: endpoints, timeout: timeout,
                  restTimeout: DNSOverTLS.restBudget,
                  untilAllGiveUp: untilAllGiveUp,
                  askOne: { endpoint, budget in
-                     DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget)
+                     DNSOverTLS.ask(query: query, endpoint: endpoint, timeout: budget,
+                                    generation: theGeneration)
                  })
     }
 
@@ -918,7 +1433,11 @@ enum DNSOverTLS {
     // It comes in pieces, and the two bytes in front say how long the whole
     // of it is: the pieces are put together until there are enough of them.
     private static func receive(connection: NWConnection, into carried: Data,
-                                 answer: Answer, finished: DispatchSemaphore) {
+                                 answer: Answer, finished: DispatchSemaphore,
+                                 query: Data, isProbe: Bool,
+                                 session: UInt64,
+                                 connectionId: UInt64 = 0,
+                                 generation: UInt64 = 0) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65535) { data, _, isComplete, error in
             var buffer = carried
             if let data, !data.isEmpty {
@@ -928,7 +1447,25 @@ enum DNSOverTLS {
                 let start = buffer.startIndex
                 let length = (Int(buffer[start]) << 8) | Int(buffer[start + 1])
                 if buffer.count >= 2 + length {
-                    answer.set(Data(buffer[(start + 2)..<(start + 2 + length)]))
+                    let message = Data(buffer[(start + 2)..<(start + 2 + length)])
+                    // The answer is written down before it is used.
+                    //
+                    // An answer that is late and is thrown away is an answer
+                    // all the same, and so is the answer of the check of the
+                    // road: a window that says "no answer came in" has to
+                    // mean it.
+                    //
+                    // The message is checked against the question it answers.
+                    // A message that cannot be checked is not the answer of
+                    // the question, and a window in which one came in cannot
+                    // be used to say that the road was quiet.
+                    answerObserverLock.lock()
+                    let observer = answerObserver
+                    answerObserverLock.unlock()
+                    observer?(Arrival(verified: DNSRoadClock.isTheAnswer(of: query, message),
+                                      probe: isProbe, session: session,
+                                      connection: connectionId, generation: generation))
+                    answer.set(message)
                     finished.signal()
                     return
                 }
@@ -938,7 +1475,11 @@ enum DNSOverTLS {
                 return
             }
             DNSOverTLS.receive(connection: connection, into: buffer,
-                                      answer: answer, finished: finished)
+                                      answer: answer, finished: finished,
+                                      query: query, isProbe: isProbe,
+                                      session: session,
+                                      connectionId: connectionId,
+                                      generation: generation)
         }
     }
 

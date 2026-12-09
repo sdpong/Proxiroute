@@ -749,7 +749,13 @@ t("the one that hands the answer to the program counts it",
   providerSource.components(separatedBy: "DNSTCPBook.shared.noteName(overTCP: kind == .tcp)").count == 2)
 // The counting has to be after the answer is in hand: a name that the
 // program never got is not a name that was saved.
-let answerInHand = providerSource.range(of: "guard let answer = box.value")
+//
+// The answer is in hand where the counting happens: the function that counts
+// the name gets the answer of the road, and the guard that says there is one
+// is the first thing it does. Before, the answer was read out of a box and
+// the guard said so; the answer comes the same way and the guard is in the
+// same place.
+let answerInHand = providerSource.range(of: "guard let answer else { return nil }")
 let theCounting = providerSource.range(of: "DNSTCPBook.shared.noteName")
 t("the counting is done after the answer is in hand",
   answerInHand != nil && theCounting != nil && answerInHand!.lowerBound < theCounting!.lowerBound)
@@ -908,7 +914,7 @@ t("the extension does not count the names",
   !remoteSource.contains("DNSTCPBook.shared.noteName"))
 t("the provider counts the names",
   providerSource.components(separatedBy: "DNSTCPBook.shared.noteName(overTCP: kind == .tcp)").count == 2)
-let inHand = providerSource.range(of: "guard let answer = box.value")
+let inHand = providerSource.range(of: "guard let answer else { return nil }")
 let counted = providerSource.range(of: "DNSTCPBook.shared.noteName")
 t("the counting is after the answer is in hand",
   inHand != nil && counted != nil && inHand!.lowerBound < counted!.lowerBound)
@@ -1019,8 +1025,15 @@ if lateServer.start() {
     // The shape of the change: the moment of the question is handed over, the
     // budget of the provider is the budget of the book, and the wait is said
     // in the status of the provider.
+    //
+    // The moment is not written down with a clock any more: the gate of the
+    // queue writes it down, because the gate is the thing that has to say how
+    // long the question waited there. The provider takes the moment from the
+    // gate and gives it to the gate again, and that is where the wait is
+    // measured.
     t("the provider writes down the moment the question was handed out",
-      providerSource.contains("let dispatchedAt = Date()"))
+      providerSource.contains("guard let dispatchedAt = DNSQueueGate.provider.enter()")
+        && providerSource.contains("DNSQueueGate.provider.start(at: dispatchedAt)"))
     t("the provider tells the moment to the extension",
       providerSource.contains("dispatchedAt: dispatchedAt"))
     t("the extension takes the moment of the question",

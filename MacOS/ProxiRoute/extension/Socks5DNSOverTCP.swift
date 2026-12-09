@@ -379,6 +379,8 @@ final class Socks5DNSOverTCP {
     // question over tcp is a connection of its own, and there is nothing that
     // could be kept for the next question.
     func ask(query: Data, destination: String, port: UInt16, timeout: TimeInterval) -> Data? {
+        // The run of the provider this question is asked in.
+        let session = DNSRoadClock.shared.sessionToken()
         let pair = "\(endpoint.label) -> \(destination):\(port)"
         let started = Date()
         // The pair is left alone for a moment: it failed a moment ago, and
@@ -401,6 +403,7 @@ final class Socks5DNSOverTCP {
             // is asked again by every name until it is left alone, and a line
             // for every one of them fills the log with the same sentence.
             ProviderDiagnostics.note("Socks5 tcp dns: cannot open a connection to \(endpoint.label)",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcpgone:\(endpoint.label)")
             // the server is not there: the caller has to know it
             onTheServerIsNotThere?()
@@ -419,6 +422,7 @@ final class Socks5DNSOverTCP {
         guard let methodReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
               methodReply.count == 2, methodReply[0] == 0x05 else {
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the greeting",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcpgreet:\(endpoint.label)")
             return fail(pair, "the greeting was not answered", theServerIsNotThere: true)
         }
@@ -426,6 +430,7 @@ final class Socks5DNSOverTCP {
         if method == 0xFF {
             // the server does not accept any method this client knows
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) accepts no method this client knows",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcpmethod:\(endpoint.label)")
             return fail(pair, "the server accepts no method this client knows", theServerIsNotThere: true)
         }
@@ -442,6 +447,7 @@ final class Socks5DNSOverTCP {
             guard let authReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
                   authReply.count == 2, authReply[1] == 0x00 else {
                 ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the name and the password",
+                                         level: .warning,
                                          atMostEvery: 30, key: "tcppass:\(endpoint.label)")
                 return fail(pair, "the name and the password were refused", theServerIsNotThere: true)
             }
@@ -450,6 +456,7 @@ final class Socks5DNSOverTCP {
         // the request: connect to the resolver
         guard var request = Socks5DNSOverTCP.connectRequest(destination: destination, port: port) else {
             ProviderDiagnostics.note("Socks5 tcp dns: cannot ask \(destination):\(port)",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcpask:\(endpoint.label):\(destination)")
             return fail(pair, "the question could not be asked")
         }
@@ -459,6 +466,7 @@ final class Socks5DNSOverTCP {
         guard let head = Socks5UDPRelay.readExactly(socket, count: 4, deadline: deadline),
               head.count == 4, head[0] == 0x05 else {
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the request for a tunnel",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcpreq:\(endpoint.label)")
             return fail(pair, "the request for the tunnel was not answered", theServerIsNotThere: true)
         }
@@ -470,6 +478,7 @@ final class Socks5DNSOverTCP {
             // keep shut. The udp road is still there, and the question is
             // asked there.
             ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the tunnel to \(destination):\(port) with \(head[1])",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcprefuse:\(endpoint.label):\(destination)")
             return fail(pair, "the server refused the tunnel")
         }
@@ -521,12 +530,26 @@ final class Socks5DNSOverTCP {
         // the answer has to be about the question that was asked: the id of a
         // dns message is what says so, and an answer with another id belongs
         // to another question
+        // The answer is written down before it is used.
+        //
+        // The two bytes that are compared here are the number of the message
+        // and nothing else, so the message is checked properly as well: the
+        // flags of it and the question that is in it have to be the question
+        // that was asked. A message that cannot be checked is written down
+        // as one that cannot be checked - not as the absence of an answer.
+        let verified = DNSRoadClock.isTheAnswer(of: query, answer)
         guard query.count >= 2, answer.count >= 2,
               answer[0] == query[0], answer[1] == query[1] else {
+            DNSRoadClock.shared.noteAnswer(road: .remote, verified: false,
+                                           why: "another-question", token: session)
             ProviderDiagnostics.note("Socks5 tcp dns: the answer of \(destination):\(port) is about another question",
+                                     level: .warning,
                                      atMostEvery: 30, key: "tcpwrong:\(endpoint.label):\(destination)")
             return fail(pair, "the answer was about another question")
         }
+        DNSRoadClock.shared.noteAnswer(road: .remote, verified: verified,
+                                       why: verified ? "" : "id-mismatch",
+                                       token: session)
         DNSTCPBook.shared.note(pair: pair, answered: true, reason: nil,
                                ms: Date().timeIntervalSince(started) * 1000)
         return answer

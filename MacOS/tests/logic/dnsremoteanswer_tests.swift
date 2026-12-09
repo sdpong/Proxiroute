@@ -240,21 +240,30 @@ func body(of source: String, after marker: String) -> String {
 
 let flat = dnsProviderSource.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
     .joined(separator: " ")
-let remoteBody = body(of: dnsProviderSource, after: "private func answerRemotely(query: Data, excluded: Bool) -> Data?")
+// The question goes out in one function and the answer comes back in another:
+// the one that asks the road of the other side of the world, and the one that
+// turns what came back into an answer for the program.
+let answerBody = body(of: dnsProviderSource, after: "private func answerRemotely(query: Data, excluded: Bool,")
 t("the function that asks the road of the other side of the world is there",
-  !remoteBody.isEmpty, true)
+  !answerBody.isEmpty, true)
+// The road is really asked: the function that is there has to use it, and not
+// only be there.
+t("the road is asked for the answer of the question",
+  answerBody.contains("RemoteDNS.answer("), true)
 
-// The gate is the message and not the address.
+// The gate is the message and not the address. It is in the function that
+// turns the answer of the road into the answer of the program.
+let countingBody = body(of: dnsProviderSource, after: "private func theAnswerOfTheOtherSideOfTheWorld(")
 t("the road is asked whether the message that came back is a response",
-  remoteBody.contains("DNSParser.remoteAnswer(answer)"), true)
+  countingBody.contains("DNSParser.remoteAnswer(answer)"), true)
 t("the answer is not thrown away when the parser says nothing about it",
-  !remoteBody.contains("DNSParser.parse(answer)"), true)
+  !countingBody.contains("DNSParser.parse(answer)"), true)
 
 // Nothing between the gate and the return may throw the answer away: the
 // answer of the road has to go back to the program even when it carries no
 // address.
-if let gate = remoteBody.range(of: "DNSParser.remoteAnswer(answer)") {
-    var after = String(remoteBody[gate.upperBound...])
+if let gate = countingBody.range(of: "DNSParser.remoteAnswer(answer)") {
+    var after = String(countingBody[gate.upperBound...])
     // the guard of the gate itself is allowed to say no: the road said
     // nothing at all, and that is the one way out of this function that does
     // not write an answer back.
@@ -274,8 +283,13 @@ if let gate = remoteBody.range(of: "DNSParser.remoteAnswer(answer)") {
 
 // The gate of the whole thing: the provider has to ask the road of the other
 // side of the world at all, and it has to write back what came back.
+//
+// The answer comes back through the completion now: the question is not
+// waited for where it is asked, and the answer of the road is given to the
+// program when it is there.
 t("the answer of the road of the other side of the world goes back to the program",
-  flat.contains("if let answered = answerRemotely(response: response, excluded: excluded) { return answered }"), true)
+  flat.contains("answerRemotely(response: response, excluded: excluded)")
+    && flat.contains("if let answered { completion(answered) return }"), true)
 
 // The tunnel has to be named in the log.
 //

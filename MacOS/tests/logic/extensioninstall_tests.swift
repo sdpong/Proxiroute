@@ -68,7 +68,7 @@ check("the app still asks macOS for the extension when it is not there",
 // The tunnel is repaired by itself when macOS bound it to an extension that
 // is gone. The person is only asked to run a command when that did not work.
 check("the saved network configuration is removed and written again",
-      viewModelSource.contains("TunnelRepair.removeSavedConfigurations(extensionIdentifier: self.extensionIdentifier)"))
+      viewModelSource.contains("TunnelRepair.removeSavedConfigurations("))
 check("the repair of the configuration is tried before the person is asked",
       viewModelSource.contains("if !self.tunnelRepairTried {"))
 
@@ -128,7 +128,7 @@ let repairFunction = viewModelSource.components(separatedBy: "private func tunne
 check("the repair takes the old records out of the system",
       repairFunction.contains("ExtensionCleanup.removeOldRecords()"))
 check("the repair writes the network configuration again",
-      repairFunction.contains("TunnelRepair.removeSavedConfigurations(extensionIdentifier: self.extensionIdentifier)"))
+      repairFunction.contains("TunnelRepair.removeSavedConfigurations("))
 check("the repair installs the extension again",
       repairFunction.contains("self.installAndStartProxy()"))
 check("the repair is tried once", repairFunction.contains("if !self.tunnelRepairTried {"))

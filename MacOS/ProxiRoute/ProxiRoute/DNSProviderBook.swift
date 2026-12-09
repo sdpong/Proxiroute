@@ -80,8 +80,48 @@ enum DNSProviderBook {
         // How many silences in a row were seen.
         private(set) var silences = 0
 
+        // How many times the provider was heard answering.
+        //
+        // The number is not a state of the provider: it says how many answers
+        // came since this book was made, and it is read to tell a silence
+        // that was heard before an answer from a silence that was heard
+        // after it.
+        //
+        // It is what a silence that comes back late needs. The question of
+        // the machine goes out on a thread of its own, and the provider can
+        // answer while that question is on its way: the silence was heard
+        // first, and the answer came after it, and the silence is not a
+        // silence in a row with the one that follows it.
+        private(set) var answers = 0
+
         // Is the entry off because the provider was not there?
         private(set) var holding = false
+
+        // The provider answered: the row of the silences starts over.
+        //
+        // It was not so before, and the row was not a row of silences in a
+        // row. The book was asked about the provider only while it was
+        // holding the entry off - the answer of the provider comes to the
+        // book through the question of the machine, and that question is only
+        // asked while the entry is off - and so a provider that answered
+        // while the entry was on never came to the book at all. The silence
+        // of the provider stayed in the row, and the next silence was the
+        // second one of a row that an answer in between had broken.
+        //
+        // It was measured on this machine on the second of December 2026: the
+        // extension was put back in place at 16:12 and the provider was
+        // silent for a moment while the machine was in the dark, so the row
+        // was at one. The provider was stopped at 16:16:38 and the entry went
+        // off on that first silence of the stop - and the rule says two
+        // silences in a row.
+        //
+        // An answer is what breaks the row: a provider that answers is not a
+        // provider that is gone, and the silence that came before the answer
+        // is not the silence that comes after it.
+        mutating func noteTheProviderAnswered() {
+            answers += 1
+            silences = 0
+        }
 
         // The provider was asked whether it is answering, and the machine was
         // asked whether it has a name.
@@ -126,7 +166,12 @@ enum DNSProviderBook {
         // still answered a real name with "the server failed" twelve seconds
         // later. So the entry is turned on again only when the machine itself
         // can get an answer - the provider being there is not enough.
-        mutating func note(providerAnswers: Bool, machineHasAName: Bool, darksInARow: Int) -> Decision {
+        // answersBeforeTheQuestion: how many answers the provider had given
+        // when the question of the machine went out. It is what tells a
+        // silence that was heard before an answer from a silence that was
+        // heard after it - see the row of the silences below.
+        mutating func note(providerAnswers: Bool, machineHasAName: Bool, darksInARow: Int,
+                           answersBeforeTheQuestion: Int? = nil) -> Decision {
             if providerAnswers {
                 silences = 0
                 if machineHasAName {
@@ -202,6 +247,23 @@ enum DNSProviderBook {
                 // The machine has a name: the machine is not in the dark, and
                 // the silence of the provider is a provider that is busy.
                 return .none
+            }
+            // A silence that was heard before an answer of the provider is not
+            // a silence in a row with the one that follows it.
+            //
+            // The question of the machine goes out on a thread of its own and
+            // the answer comes back on the main thread, and the provider can
+            // answer in between: the silence was heard, and then the provider
+            // was heard, and the silence that comes back late is not a silence
+            // in a row with the next one. The row of the silences is not
+            // touched by it, and the silence is not counted.
+            //
+            // It was not so before: the silence was counted whenever it came
+            // back, and it was counted over a row that an answer had already
+            // broken. The rule of the book says two silences in a row, and
+            // the count has to be a count of a row.
+            if let answersBeforeTheQuestion = answersBeforeTheQuestion {
+                guard answers == answersBeforeTheQuestion else { return .none }
             }
             silences += 1
             // Two silences in a row are a provider that is gone, and not one.

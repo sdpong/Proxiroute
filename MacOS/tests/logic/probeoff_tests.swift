@@ -214,7 +214,17 @@ check(!viewModel.isEmpty, "the source of the app is there to be looked at")
 
 if !bookSource.isEmpty && !probeSource.isEmpty && !viewModel.isEmpty {
     // The book has two doors now, and the new one is for the entry being off.
-    check(bookSource.contains("mutating func note(providerAnswers: Bool, machineHasAName: Bool, darksInARow: Int) -> Decision"),
+    //
+    // The door of the entry being on takes one thing more than it did: the
+    // number of the answers of the provider at the moment the question of the
+    // machine went out. A silence that comes back after an answer is not a
+    // silence in a row, and the book has to know which silence it is.
+    //
+    // The words of this check are the same as they were: the door is still the
+    // door of the entry being on, and it still takes the same three things and
+    // gives a decision.
+    check(bookSource.contains("mutating func note(providerAnswers: Bool, machineHasAName: Bool, darksInARow: Int,")
+          && bookSource.contains("answersBeforeTheQuestion: Int? = nil) -> Decision"),
           "the book still has the door of the entry being on")
     check(bookSource.contains("mutating func noteTheEntryIsOff(machineHasAName: Bool) -> Decision"),
           "the book has a door of its own for the entry being off")

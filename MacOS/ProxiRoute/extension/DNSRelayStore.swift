@@ -38,7 +38,7 @@ final class DNSRelayStore {
         cached = endpoints
         lastRead = ProcessInfo.processInfo.systemUptime
         lock.unlock()
-        ProviderDiagnostics.note("DNS relay list: \(endpoints.count) server(s) published")
+        ProviderDiagnostics.note("DNS relay list: \(endpoints.count) server(s) published", level: .notice)
 
         guard let url = DNSRelayStore.sharedURL,
               let data = try? JSONSerialization.data(withJSONObject: DNSRelayStore.wire(endpoints)) else { return }
@@ -63,7 +63,7 @@ final class DNSRelayStore {
         cached = loaded
         lastRead = ProcessInfo.processInfo.systemUptime
         lock.unlock()
-        ProviderDiagnostics.note("DNS relay list: \(loaded.count) server(s) from the configuration")
+        ProviderDiagnostics.note("DNS relay list: \(loaded.count) server(s) from the configuration", level: .notice)
     }
 
     // The list is the list of the proxies of the profile, not a part of the

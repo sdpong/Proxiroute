@@ -1204,11 +1204,23 @@ let callbacksOfTheSystem = [
     "request", "requestNeedsUserApproval",
     // swiftui
     "makeNSView", "updateNSView", "makeCoordinator", "textDidChange", "fileWrapper",
+    // the delegate of a drop in swiftui: the protocol asks for them, so they
+    // cannot be left out, and swiftui calls them when something is dragged
+    // over a row and when it is let go
+    "dropEntered", "dropUpdated", "dropExited", "performDrop",
     // the delegate of the session of the update
     "urlSession",
     // the delegate of the parser of a profile
     "parser", "foundCharacters", "foundCDATA", "didStartElement", "didEndElement",
 ]
+
+// The callbacks that belong to a type of ours and are called by the system
+// under the name of that type.
+//
+// The list above is written down by name, and the name of a callback of this
+// kind belongs to every type of every program: so the exemption is written
+// down with the type in front of it, and only a type of ours is let go.
+let callbacksOfTheType: [String] = []
 
 // Every declaration of a name, with the type it is written in.
 //
@@ -1459,6 +1471,9 @@ for file in sourceFiles {
         // the objective c runtime calls an @objc function by its name
         if function.isObjc { continue }
         if callbacksOfTheSystem.contains(function.name) { continue }
+        // a callback of the system that belongs to one of our own types
+        if let owner = function.owner,
+           callbacksOfTheType.contains("\(owner).\(function.name)") { continue }
         namesSeen[function.name, default: 0] += 1
         let usesOfIt = uses(of: function.name, of: function.owner)
         if usesOfIt == 0 {

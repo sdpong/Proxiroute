@@ -40,6 +40,6 @@ enum OldNetwork {
         // The answers of the names of the old network. They are about
         // addresses that are not the addresses any more.
         DNSCache.clear()
-        ProviderDiagnostics.note("the network of this machine changed: the old connections are thrown away")
+        ProviderDiagnostics.note("the network of this machine changed: the old connections are thrown away", level: .notice)
     }
 }

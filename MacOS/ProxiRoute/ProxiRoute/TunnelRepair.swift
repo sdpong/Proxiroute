@@ -27,7 +27,19 @@ nonisolated enum TunnelRepair {
     // is not installed"). This is the repair path, it only runs when the tunnel has already
     // failed, so a configuration that cannot start is worth throwing away.
     // the completion gets one line that says what was removed.
-    static func removeSavedConfigurations(extensionIdentifier: String, completion: @escaping (String) -> Void) {
+    //
+    // The removals are done one after the other, and each removal is done
+    // inside `runIfItMayRemove`: the caller asks a question that changes with
+    // time - whether a start was asked for or a tunnel came up since the
+    // repair was asked for - and the question and the removal are done under
+    // one lock, so that a start that is asked for in between waits for the
+    // removal. The question is asked on the main queue, where the notices of
+    // the tunnel come, and without waiting for the main queue from a thread
+    // that the main queue may be waiting for. When the answer is no, nothing
+    // more is taken out, and the summary says that.
+    static func removeSavedConfigurations(extensionIdentifier: String,
+                                          runIfItMayRemove: @escaping (() -> Void) -> Bool = { $0(); return true },
+                                          completion: @escaping (String) -> Void) {
         var removed: [String] = []
         var problems: [String] = []
         let lock = NSLock()
@@ -45,30 +57,60 @@ nonisolated enum TunnelRepair {
                 if proto?.providerBundleIdentifier == extensionIdentifier { return true }
                 return NetworkConfigOwner.isOurs($0)
             }
-            let group = DispatchGroup()
-            for manager in ours {
-                group.enter()
-                manager.removeFromPreferences { error in
-                    if let error = error { note("could not remove the network configuration: \(describe(error))", problem: true) }
-                    else { note("network configuration", problem: false) }
-                    group.leave()
+            // The removal is done on the main queue, inside the gate of the
+            // caller. The answer of the system comes back on a thread of its
+            // own, and the next removal waits for it.
+            var stoppedByTheAnswer = false
+            func stopByTheAnswer() {
+                lock.lock(); stoppedByTheAnswer = true; lock.unlock()
+            }
+            var itWasStoppedByTheAnswer: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return stoppedByTheAnswer
+            }
+            func removeTheNextOne(_ index: Int, _ done: @escaping () -> Void) {
+                guard index < ours.count else { return done() }
+                DispatchQueue.main.async {
+                    let itWasRemoved = runIfItMayRemove {
+                        ours[index].removeFromPreferences { error in
+                            if let error = error { note("could not remove the network configuration: \(describe(error))", problem: true) }
+                            else { note("network configuration", problem: false) }
+                            removeTheNextOne(index + 1, done)
+                        }
+                    }
+                    if !itWasRemoved {
+                        stopByTheAnswer()
+                        done()
+                    }
                 }
             }
+
+            let group = DispatchGroup()
+            group.enter()
+            removeTheNextOne(0) { group.leave() }
             group.enter()
             let dns = NEDNSProxyManager.shared()
             dns.loadFromPreferences { dnsLoadError in
-                if dnsLoadError == nil, dns.providerProtocol?.providerBundleIdentifier == extensionIdentifier {
-                    dns.removeFromPreferences { error in
-                        if let error = error { note("could not remove the DNS proxy entry: \(describe(error))", problem: true) }
-                        else { note(L10n.t("DNS proxy entry"), problem: false) }
+                guard dnsLoadError == nil, dns.providerProtocol?.providerBundleIdentifier == extensionIdentifier else { return group.leave() }
+                DispatchQueue.main.async {
+                    let itWasRemoved = runIfItMayRemove {
+                        dns.removeFromPreferences { error in
+                            if let error = error { note("could not remove the DNS proxy entry: \(describe(error))", problem: true) }
+                            else { note(L10n.t("DNS proxy entry"), problem: false) }
+                            group.leave()
+                        }
+                    }
+                    if !itWasRemoved {
+                        stopByTheAnswer()
                         group.leave()
                     }
-                } else {
-                    group.leave()
                 }
             }
             group.notify(queue: .main) {
                 var text = removed.isEmpty ? L10n.t("Nothing to remove") : L10n.f("Removed the saved %@", removed.joined(separator: " and "))
+                if itWasStoppedByTheAnswer {
+                    text = L10n.t("Nothing more was removed: a tunnel came up since the repair was asked for")
+                }
                 if !problems.isEmpty { text += L10n.f(". Problems: %@", problems.joined(separator: "; ")) }
                 completion(text)
             }

@@ -117,6 +117,132 @@ enum GatewayRouting {
         return Decision(upstream: .proxy(endpoint), note: decision.note)
     }
 
+    // What the gateway can take of a list of rules.
+    //
+    // The list of the rules goes into the gateway whole or not at all, so the
+    // answer is about the whole list.
+    struct Take: Equatable {
+        // The actions that need a proxy or a chain that the gateway was not
+        // given. They go in when the gateway mode is switched and the whole
+        // set goes in with it.
+        var missing: [String] = []
+        // The actions that name something that is not in the list of the app
+        // either: the rule is the one that is broken, and switching the
+        // gateway mode does not make it right.
+        var unknown: [String] = []
+        // Whether the whole list can go into the gateway.
+        var all: Bool { missing.isEmpty && unknown.isEmpty }
+    }
+
+    // What the gateway can take of a list of rules with the set it was given.
+    //
+    // The action of a rule is the id of a proxy or of a chain, so a rule
+    // depends on the proxies and on the chains it names. Only the rules that
+    // are on and that are about the traffic of the network are looked at: a
+    // rule that is off is not read, and a rule that names a program is about
+    // the traffic of this machine, which does not go through the gateway.
+    //
+    // Only the proxies and the chains that those rules really name are
+    // looked at. A proxy that is in the list and that no rule names is not
+    // the business of the rules: it must not stop them from going in, or
+    // every proxy that is added would ask for the gateway to be switched.
+    //
+    // The set the gateway was given is the set that the filter of the machine
+    // and the dns of this app were built with. A rule that names a proxy that
+    // is not in that set - or that names one that is there but is a different
+    // place now - would send the traffic of the network straight out instead
+    // of through the proxy, so the rules are not given to the gateway then.
+    static func whatTheGatewayCanTake(rules: [EngineRule],
+                                       proxies: [ProxyEndpoint],
+                                       chains: [String: [String]],
+                                       as otherProxies: [ProxyEndpoint],
+                                       otherChains: [String: [String]]) -> Take {
+        var out = Take()
+        for rule in rules {
+            // a rule that is off is not read, and a rule that names a program
+            // is about the traffic of this machine
+            guard rule.enabled, !rule.hasProgram else { continue }
+            let action = rule.action
+            // the two actions that are not a proxy and not a chain
+            if action == "DIRECT" || action == "BLOCK" { continue }
+            if out.missing.contains(action) || out.unknown.contains(action) { continue }
+            switch canTake(action: action, proxies: proxies, chains: chains,
+                           as: otherProxies, otherChains: otherChains) {
+            case .taken:
+                continue
+            case .missing:
+                out.missing.append(action)
+            case .unknown:
+                out.unknown.append(action)
+            }
+        }
+        return out
+    }
+
+    // Whether the gateway can take the action of a rule with the set it was
+    // given.
+    //
+    // A proxy has to be the same place in both sets: the same kind, the same
+    // host, the same port and the same name to get into it. The name of the
+    // proxy is not compared: the person may have renamed it, and the traffic
+    // goes to the same place either way.
+    //
+    // A chain has to be the same walk: the same proxies in the same order,
+    // and every one of them has to be a proxy the gateway was given.
+    //
+    // A chain that cannot work is not taken either. The engine sends the
+    // traffic of a chain that has no proxy in it, or a proxy that is not there,
+    // or a proxy of a kind that cannot be in a chain, straight out - so such a
+    // rule would let the traffic of the network out, and switching the gateway
+    // mode would not make it right: the chain is broken in the app itself.
+    private enum Verdict {
+        case taken
+        // the gateway was not given it: switching the gateway mode puts the
+        // whole set in, and the rule goes in with it
+        case missing
+        // it is not in the list of the app either: the rule is the broken one
+        case unknown
+    }
+
+    private static func canTake(action: String,
+                                proxies: [ProxyEndpoint],
+                                chains: [String: [String]],
+                                as otherProxies: [ProxyEndpoint],
+                                otherChains: [String: [String]]) -> Verdict {
+        if let chainId = ProxyRuleEngine.chainId(from: action) {
+            guard let hops = chains[chainId] else { return .unknown }
+            // a chain that cannot work sends the traffic straight out
+            guard !hops.isEmpty else { return .unknown }
+            // The hops of the list of the app are looked at first: a chain that
+            // is broken in the app is broken whatever the gateway was given,
+            // and switching the gateway mode does not make it right.
+            var endpoints: [ProxyEndpoint] = []
+            for id in hops {
+                guard let mine = proxies.first(where: { $0.id == id }) else { return .unknown }
+                endpoints.append(mine)
+            }
+            // the same problems the engine finds when it walks a chain
+            guard ProxyRuleEngine.chainProblems(endpoints).isEmpty else { return .unknown }
+            // now the set that the gateway was given
+            guard let otherHops = otherChains[chainId], otherHops == hops else { return .missing }
+            for (index, id) in hops.enumerated() {
+                guard let theirs = otherProxies.first(where: { $0.id == id }) else { return .missing }
+                guard sameEndpoint(endpoints[index], theirs) else { return .missing }
+            }
+            return .taken
+        }
+        guard let mine = proxies.first(where: { $0.id == action }) else { return .unknown }
+        guard let theirs = otherProxies.first(where: { $0.id == action }) else { return .missing }
+        guard sameEndpoint(mine, theirs) else { return .missing }
+        return .taken
+    }
+
+    // Whether the two proxies are the same place.
+    private static func sameEndpoint(_ one: ProxyEndpoint, _ other: ProxyEndpoint) -> Bool {
+        return one.type == other.type && one.host == other.host && one.port == other.port
+            && one.username == other.username && one.password == other.password
+    }
+
     // Whether the address is on the network of the clients.
     //
     // The clients of the network are on the network of the interface the

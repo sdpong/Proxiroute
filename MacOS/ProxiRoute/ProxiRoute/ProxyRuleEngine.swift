@@ -256,9 +256,20 @@ struct EngineRule: Equatable {
     }
 
     // a port pattern: "80", "8000-9000", "*"
+    //
+    // The empty pattern matches no port at all. It is not the same thing as
+    // a rule with no port condition in it: that one is a rule about every
+    // port, and the empty pattern is a rule that is about a port that is
+    // not there. The list of the ports holds the empty pattern when the
+    // person wrote a list of separators and nothing else - "80," or "," -
+    // and the extension reads such a rule the same way: it holds no port,
+    // and so it holds nothing.
+    //
+    // The star is the other thing: it is the list that is about every port.
     static func port(_ pattern: String, matches port: Int) -> Bool {
         let pattern = pattern.trimmingCharacters(in: .whitespaces)
-        if pattern.isEmpty || pattern == "*" { return true }
+        if pattern == "*" { return true }
+        if pattern.isEmpty { return false }
         if let dash = pattern.firstIndex(of: "-") {
             let low = Int(pattern[pattern.startIndex..<dash]) ?? -1
             let high = Int(pattern[pattern.index(after: dash)...]) ?? -1

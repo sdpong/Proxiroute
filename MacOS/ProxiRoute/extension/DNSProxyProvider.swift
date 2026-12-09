@@ -58,9 +58,22 @@ class DNSProxyProvider: NEDNSProxyProvider {
         func countAnswer(name: String, addresses: [String]) {
             lock.lock()
             answers += 1
-            namesSeen.insert(name)
-            lastName = name
-            lastAddresses = addresses.joined(separator: ", ")
+            // The name of a question the app asked the proxy about itself is
+            // not counted, and it does not become the last name either.
+            //
+            // The log does not show it: the line of the answer is not written
+            // for a name of ours, and the line of the status says the last
+            // name that the log knows. A book that says more names than the
+            // log shows is a book that counts something that never happened.
+            //
+            // The answers themselves are still counted: they are answers of
+            // the proxy, and the numbers of the answers are the numbers of
+            // the traffic of the machine.
+            if !OwnQuestions.isOurs(name) {
+                namesSeen.insert(name)
+                lastName = name
+                lastAddresses = addresses.joined(separator: ", ")
+            }
             lock.unlock()
         }
 
@@ -213,7 +226,30 @@ class DNSProxyProvider: NEDNSProxyProvider {
     override func startProxy(options: [String: Any]?, completionHandler: @escaping (Error?) -> Void) {
         // start with a clean map so old browsing domains don't linger on disk
         DNSMapStore.shared.clear()
-        ProviderDiagnostics.note("DNS proxy starting")
+        // The level of the log is the one the app chose, and it comes with the
+        // configuration of the provider: a message does not arrive at a build
+        // that is not signed by a developer, and the level has to work there
+        // as well.
+        ProviderDiagnostics.takeLevel(from: options)
+        ProviderDiagnostics.note("DNS proxy starting", level: .notice)
+        // The level of the log is written whatever the level of the log says:
+        // a log that cannot say what level it was written at cannot be read.
+        ProviderDiagnostics.noteTheLevel()
+        // A new generation of the road begins.
+        //
+        // The connections of the run that is over are thrown away, and the
+        // belief that the road is there is forgotten with them: the road of
+        // a provider that has just started is not there until it answers.
+        //
+        // The line says that the generation began, and it is written before
+        // any work of this run: the connections that are made after it and
+        // the answers that come in after it are of this generation.
+        //
+        // It is a line of its own, and the lines of the state of the road
+        // keep their shape: the app reads them and it reads them for the
+        // run that is going on.
+        let generation = DNSOverTLS.beginAGeneration()
+        ProviderDiagnostics.noteTheState("DNS road: a new generation begins, gen=\(generation), the connections of the old one are thrown away")
         // The network of the machine is watched, so that the state of the old
         // network is thrown away when the network changes.
         //
@@ -233,9 +269,9 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // proxy whether it is answering, instead of reading a file from it.
         if let container = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: "group.com.sdpong.ProxiRoute") {
-            ProviderDiagnostics.note("DNS shared container: \(container.path)")
+            ProviderDiagnostics.note("DNS shared container: \(container.path)", level: .info)
         } else {
-            ProviderDiagnostics.note("DNS shared container: none")
+            ProviderDiagnostics.note("DNS shared container: none", level: .info)
         }
         // The configuration of the dns proxy is handed to the provider when it
         // starts.
@@ -262,7 +298,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // this name" and "the name was never asked" is worth a line of its
         // own: it is the difference between a site that is down and a site
         // that the app gave up on.
-        ProviderDiagnostics.note(DNSProxyProvider.policySummary())
+        ProviderDiagnostics.note(DNSProxyProvider.policySummary(), level: .notice)
         // The state of the road of the resolvers that speak tls is said when
         // it changes.
         //
@@ -276,12 +312,145 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // road that flaps would fill the log with it, and the app follows the
         // log and reads every line of it.
         DNSOverTLS.setRoadStateHook { open in
-            ProviderDiagnostics.note(open ? "DNS road: light" : "DNS road: dark")
+            ProviderDiagnostics.noteTheState(open ? "DNS road: light" : "DNS road: dark")
+        }
+        // A connection that is made is written down: the name of it and the
+        // generation it belongs to.
+        //
+        // A connection that is made after the road was thrown away is a
+        // connection of the new generation, and that is what the log has to
+        // say: it is the only way to tell a connection of this run from a
+        // connection of the run that came before it.
+        //
+        // The line says that the connection was made and not that it is open:
+        // the connection is written down before it is asked anything, so the
+        // handshake of it has not happened yet. What it says is the moment
+        // the connection came into being, and that is what the criteria R3
+        // and R4 are about.
+        DNSOverTLS.setConnectionHook { id, generation, endpoint in
+            ProviderDiagnostics.note("DNS connection: made conn=\(id) gen=\(generation) endpoint=\(endpoint)",
+                                     level: .debug)
+        }
+        // The clock of the roads.
+        //
+        // It writes down the moment the two roads are dark together, every
+        // answer that comes in, and the moment the machine answers the
+        // program itself - all of them on one clock, so that the difference
+        // between two of them is a thing that can be measured.
+        //
+        // It is only written when the log is at the debug level: a line for
+        // every answer is a lot of lines, and the log of the extension is
+        // read by the app and by the person.
+        // The run begins here, whatever the level of the log is: the numbers
+        // of the clock are the numbers of this run, and a line of a run that
+        // is over is not counted in the run that came after it.
+        //
+        // The number of the run is written down at every level, because the
+        // guard that uses it has to work at the level the product runs at: a
+        // task of the run that is over must not change the state of the run
+        // that is going on.
+        DNSRoadClock.shared.beginSession()
+        let session = DNSRoadClock.shared.sessionToken()
+        DNSProxyProvider.session = session
+        if ProviderDiagnostics.theLevel == .debug {
+            DNSRoadClock.setWriter { line in
+                ProviderDiagnostics.note(line, level: .debug)
+            }
+            // The state of the two roads is looked at when it changes, and
+            // not only when a question comes in: the check of the road goes on
+            // in the background, and the state can change between two
+            // questions without anybody asking.
+            DNSOverTLS.setRoadStateObserver { _, change in
+                // The look belongs to the run that made the change: a road
+                // that a task of an earlier run finds dark is not the road of
+                // the run that came after it, and it must not open a stretch
+                // of darkness in it.
+                guard change == DNSProxyProvider.session else { return }
+                DNSProxyProvider.lookAtTheRoads()
+            }
+            // Every answer that comes in is written down, and not only the
+            // one that wins: a late answer is an answer too, and so is the
+            // answer of the check of the road.
+            DNSOverTLS.setAnswerObserver { arrival in
+                // An answer that comes in after the provider stopped belongs
+                // to the run that is over.
+                // So does the answer of a question that was asked in that
+                // run: the question knows the run it was asked in.  The run
+                // is checked again under the lock of the clock, in the same
+                // moment as the line is written.
+                DNSRoadClock.shared.noteAnswer(road: .tls, verified: arrival.verified,
+                                               probe: arrival.probe,
+                                               why: arrival.verified ? "" : "id-mismatch",
+                                               token: arrival.session)
+                // Every answer that was checked against its question says
+                // which connection it came on: that is what says whether it
+                // came on a connection of the generation that is going on.
+                //
+                // The line is written for the answers that were checked and
+                // for nothing else: an answer that was not checked is not
+                // the answer of the question.
+                if arrival.verified {
+                    ProviderDiagnostics.note("DNS answer: verified over tls gen=\(arrival.generation) conn=\(arrival.connection) probe=\(arrival.probe ? 1 : 0)",
+                                             level: .debug)
+                }
+            }
+            DNSProxyProvider.startTheClockOfTheRoads(session: session)
         }
         // the road has not answered yet: it is not known to be there
-        ProviderDiagnostics.note("DNS road: dark")
+        ProviderDiagnostics.noteTheState("DNS road: dark")
         writeStatus(running: true)
         completionHandler(nil)
+    }
+
+    // The state of the two roads is looked at.
+    //
+    // The clock of the roads is told what the two roads are believed to be.
+    // It is said every time that belief can have changed: when a road is
+    // found dark, when a road answers, when the memory of a road is over,
+    // and when a question comes in.
+    private static func lookAtTheRoads() {
+        DNSRoadClock.shared.observe(tlsDark: DNSOverTLS.roadIsClosed(),
+                                    remoteDark: DNSProxyProvider.remoteDarkness.isDark(),
+                                    token: DNSProxyProvider.session)
+    }
+
+    // The run of this provider.
+    private static var session: UInt64 = 0
+
+    // The checkpoint of the clock.
+    //
+    // It is written every ten seconds whatever happens, so that a stretch in
+    // which nothing was written down is a stretch in which nothing happened:
+    // the numbers of the counters say so.
+    private static let clockInterval: TimeInterval = 10
+    private static let clockQueue = DispatchQueue(label: "com.sdpong.proxiroute.dns.clock")
+    private static var clockTimer: DispatchSourceTimer?
+
+    private static func startTheClockOfTheRoads(session: UInt64) {
+        DNSProxyProvider.clockTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DNSProxyProvider.clockQueue)
+        timer.schedule(deadline: .now() + DNSProxyProvider.clockInterval,
+                       repeating: DNSProxyProvider.clockInterval)
+        timer.setEventHandler {
+            // The timer of a run that is over is not the timer of the run
+            // that came after it: it is refused before it looks at the roads
+            // at all.
+            // The checkpoint is taken in the same order as the changes of the
+            // roads, and the expiry of a belief is applied before it is
+            // written: a belief that ended by itself is over at the next
+            // checkpoint as well.
+            //
+            // The timer of a run that is over is refused in the same order:
+            // the check and the look are one thing, and the look of a run
+            // that is over is not written down.
+            DNSRoadClock.shared.serialize {
+                guard DNSRoadClock.shared.isCurrent(session) else { return }
+                DNSProxyProvider.lookAtTheRoads()
+                DNSRoadClock.shared.checkpoint(for: session)
+            }
+        }
+        timer.resume()
+        DNSProxyProvider.clockTimer = timer
     }
 
     // The policy of this provider, in one line, for the log.
@@ -322,11 +491,26 @@ class DNSProxyProvider: NEDNSProxyProvider {
         if changed { saidPolicy = summary }
         saidPolicyLock.unlock()
         guard changed else { return }
-        ProviderDiagnostics.note("DNS policy in force: \(summary)")
+        ProviderDiagnostics.note("DNS policy in force: \(summary)", level: .notice)
     }
 
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        ProviderDiagnostics.note("DNS proxy stopping: \(ProviderDiagnostics.text(for: reason))")
+        ProviderDiagnostics.note("DNS proxy stopping: \(ProviderDiagnostics.text(for: reason))", level: .notice)
+        // The clock of this run stops with it.
+        //
+        // The answers that come in after this are of the run that is over, and
+        // they must not be written into the run that comes next: the window
+        // of the next run has to be a window of that run.
+        DNSProxyProvider.clockTimer?.cancel()
+        DNSProxyProvider.clockTimer = nil
+        DNSRoadClock.setWriter(nil)
+        DNSOverTLS.setRoadStateObserver(nil)
+        DNSOverTLS.setAnswerObserver(nil)
+        DNSOverTLS.setConnectionHook(nil)
+        // The run is over: a callback of it cannot write into the run that
+        // comes after it, and not into the one that comes before the next
+        // start either.
+        DNSRoadClock.shared.endSession()
         writeStatus(running: false)
         statesLock.lock()
         let all = Array(flowStates.values)
@@ -376,7 +560,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // map looks the same as a provider that never started at all
         DNSProxyProvider.noteAnswers += 1
         if DNSProxyProvider.noteAnswers <= 20 {
-            ProviderDiagnostics.note("DNS provider is taking a query")
+            ProviderDiagnostics.note("DNS provider is taking a query", level: .info)
         }
         udp.open(withLocalEndpoint: nil) { [weak self] error in
             guard error == nil, let self = self else {
@@ -385,7 +569,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 // It used to happen without a word.
                 self?.arrivals.countFailed()
                 ProviderDiagnostics.note("DNS: a flow could not be opened: \(error?.localizedDescription ?? "unknown")",
-                                         error: true,
+                                         level: .error,
                                          atMostEvery: DNSProxyProvider.sayInterval,
                                          key: "openfailed")
                 udp.closeReadWithError(error)
@@ -417,7 +601,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         if !force, now - lastStatusAt < statusInterval { return }
         lastStatusAt = now
         let snapshot = counters.snapshot()
-        ProviderDiagnostics.note(DNSStatusWriter.make(running: running,
+        ProviderDiagnostics.noteTheState(DNSStatusWriter.make(running: running,
                                                    road: DNSOverTLS.theRoadIsOpen(),
                                                    queries: snapshot.queries,
                                                    answers: snapshot.answers,
@@ -433,19 +617,20 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // name that does not resolve.
         let seen = arrivals.take()
         ProviderDiagnostics.note("DNS arrivals: \(seen.flows) flow(s), \(seen.opened) opened, "
-            + "\(seen.failed) failed, \(seen.refused) refused, \(seen.queries) query(s)")
+            + "\(seen.failed) failed, \(seen.refused) refused, \(seen.queries) query(s)",
+            level: .info)
         // what the cache of the names did.
         //
         // The two numbers are said here so that a person who watches the
         // machine can see how much of the work the cache does, and how many
         // questions had to go out to the network.
         let cache = DNSCache.statistics()
-        ProviderDiagnostics.note("DNS cache: \(cache.hits) hit(s), \(cache.misses) miss(es)")
+        ProviderDiagnostics.note("DNS cache: \(cache.hits) hit(s), \(cache.misses) miss(es)", level: .info)
         // how long the two roads took
-        ProviderDiagnostics.note("DNS roads: \(self.roads.summary())")
+        ProviderDiagnostics.note("DNS roads: \(self.roads.summary())", level: .info)
         // what the three parts of a question over tls cost: the opening of the
         // connection, the waiting for the answer, and the closing of it
-        ProviderDiagnostics.note("DNS tls costs: \(DNSCosts.shared.summary())")
+        ProviderDiagnostics.note("DNS tls costs: \(DNSCosts.shared.summary())", level: .info)
         // how many resolvers the road of the resolvers that speak tls holds.
         //
         // It is the number of connections that a question of the machine opens
@@ -453,14 +638,14 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // resolvers of the policy were asked from here as well, and three of
         // them cannot be reached from here at all.
         let road = DNSProxyProvider.tlsEndpoints(policy: DNSPolicyStore.shared.policy)
-        ProviderDiagnostics.note("DNS road: \(road.count) resolver(s) that can be reached from here: "
+        ProviderDiagnostics.noteTheState("DNS road: \(road.count) resolver(s) that can be reached from here: "
             + road.map { $0.label }.joined(separator: ", "))
         // what the tunnel side costs: the wait for a socket, the round trip,
         // and the time the answer lay there waiting to be seen
-        ProviderDiagnostics.note("DNS tunnel costs: \(DNSTunnelCosts.shared.summary())")
+        ProviderDiagnostics.note("DNS tunnel costs: \(DNSTunnelCosts.shared.summary())", level: .info)
         // the same numbers, with the questions that were answered apart from
         // the questions that were lost
-        ProviderDiagnostics.note("DNS tunnel answers: \(DNSTunnelCosts.shared.answeredSummary())")
+        ProviderDiagnostics.note("DNS tunnel answers: \(DNSTunnelCosts.shared.answeredSummary())", level: .info)
         // the pairs of a tunnel and a resolver, and what every one of them did
         //
         // The loss of the tunnel was one number for the whole of it, and it
@@ -468,7 +653,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // a tunnel that answers for one resolver does not answer for another
         // one, and which pairs answer changes with the node behind the
         // tunnel.
-        ProviderDiagnostics.note("DNS tunnel pairs: \(DNSTunnelCosts.shared.pairsSummary())")
+        ProviderDiagnostics.note("DNS tunnel pairs: \(DNSTunnelCosts.shared.pairsSummary())", level: .info)
         // what the road over tcp did
         //
         // The road over tcp had no count of its own: there were 1748 questions
@@ -482,7 +667,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // The book says it now: every pair of a server and a resolver is
         // counted on its own with the reasons of the misses, and the names are
         // counted by the road that answered them.
-        ProviderDiagnostics.note("DNS road over tcp: \(DNSTCPBook.shared.summary())")
+        ProviderDiagnostics.note("DNS road over tcp: \(DNSTCPBook.shared.summary())", level: .info)
         // how long the questions waited before they were really asked
         //
         // The wait is the reason a name does not answer: the provider waits
@@ -492,7 +677,14 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // fact, which meant the numbers were only there when somebody looked
         // for them - and the machine that needed them most was the one that
         // was busiest.
-        ProviderDiagnostics.note("DNS queue of the questions: \(DNSQueueBook.shared.summary())")
+        ProviderDiagnostics.note("DNS queue of the questions: \(DNSQueueBook.shared.summary())", level: .info)
+        // how deep the two queues were, and how long a question waited in them
+        //
+        // The wait of the book above is the wait of a question that went out;
+        // these two are the wait of a question that was still waiting when the
+        // thread that does the work took it up - and how many were waiting at
+        // the same time.
+        ProviderDiagnostics.note("DNS queues: \(DNSQueueGate.provider.summary()); \(DNSQueueGate.tlsRoad.summary()); \(DNSQueueGate.remoteRoad.summary()); \(DNSQueueGate.relay.summary())", level: .info)
     }
 
     private func finish(_ flow: NEAppProxyUDPFlow, _ state: FlowSessions) {
@@ -515,7 +707,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
                     // answers it. It used to happen without a word.
                     self.arrivals.countFailed()
                     ProviderDiagnostics.note("DNS: a flow could not be read: \(error.localizedDescription)",
-                                             error: true,
+                                             level: .error,
                                              atMostEvery: DNSProxyProvider.sayInterval,
                                              key: "readfailed")
                 }
@@ -568,6 +760,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
             if let answer = DNSParser.nameError(query) {
                 counters.countAnswer(name: name, addresses: [])
                 ProviderDiagnostics.note("DNS: \(name) is not a name, it is answered here",
+                                         level: .debug,
+                                         about: name,
                                          atMostEvery: DNSProxyProvider.sayInterval,
                                          key: "notaname:\(name)")
                 flow.writeDatagrams([answer], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
@@ -619,9 +813,13 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 for response in responses {
                     // What is done with an answer does not depend on where the
                     // answer came from.
-                    guard let out = self?.answer(response: response, to: server,
-                                                 excluded: excluded) else { continue }
-                    flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                    //
+                    // The answer is written back when it is there: the name may
+                    // have to go to the other side of the world first.
+                    self?.answer(response: response, to: server, excluded: excluded) { out in
+                        guard let out else { return }
+                        flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                    }
                 }
                 self?.writeStatus(running: true)
             }, maxDatagrams: 16)
@@ -635,12 +833,12 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // of the name is remembered, and the name is asked again from a resolver
     // that is reached through the proxy when this answer is not good enough.
     //
-    // The answer to write back is nil when the name could not be resolved and
-    // the question must not go to the resolver of the network. That is the
-    // case when the answer came over tls and the resolver that is reached
-    // through the proxy did not answer either.
+    // The answer is given back when it is there, and not before: the name may
+    // have to go to the other side of the world, and that takes a moment that
+    // the program cannot be asked to wait for.
     private func answer(response: Data, to server: NWHostEndpoint,
-                        excluded: Bool) -> Data? {
+                        excluded: Bool,
+                        completion: @escaping (Data?) -> Void) {
         // A resolver that cannot read the question at all answers "format error".
         //
         // For a reverse lookup that is the same answer as "no such name": the
@@ -663,7 +861,9 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
                 counters.countAnswer(name: parsed.domain, addresses: parsed.ips)
                 if DNSProxyProvider.noteAnswers <= 20 {
-                    ProviderDiagnostics.note("DNS answer: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))")
+                    ProviderDiagnostics.note("DNS answer: \(parsed.domain) -> \(parsed.ips.joined(separator: ", "))",
+                                             level: .debug,
+                                             about: parsed.domain)
                 }
             }
         }
@@ -702,27 +902,37 @@ class DNSProxyProvider: NEDNSProxyProvider {
             let reason = DNSPolicyStore.shared.policy.remoteFallbackReason(name: name, excluded: excluded)
             if let reason {
                 ProviderDiagnostics.note("DNS: \(name ?? "a name") is not asked again: \(reason)",
+                                         level: .warning,
+                                         about: name,
                                          atMostEvery: DNSProxyProvider.sayInterval,
                                          key: "skip:\(name ?? "-")")
             } else {
                 // The question goes out to the other side of the world
-                // and the answer is waited for with a limit: the
-                // program that asked must not wait for ever.
-                if let answered = answerRemotely(response: response, excluded: excluded) {
-                    return answered
+                // and the answer comes back when it is there: the program
+                // that asked must not wait for ever, and the thread that
+                // asked must not wait at all.
+                self.answerRemotely(response: response, excluded: excluded) { answered in
+                    if let answered {
+                        completion(answered)
+                        return
+                    }
+                    // There was no answer there either. The answer that is in hand
+                    // is still the answer of a resolver, and it is written back:
+                    // the resolver of the network is not asked for it, because a
+                    // name that goes out in plain text is a name the network
+                    // knows, and that is the one thing the remote mode is there
+                    // to prevent.
+                    ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by the answer that came over tls: there was no answer on the other side of the world",
+                                             level: .warning,
+                                             about: name,
+                                             atMostEvery: DNSProxyProvider.sayInterval,
+                                             key: "noanswer:\(name ?? "-")")
+                    completion(reply)
                 }
-                // There was no answer there either. The answer that is in hand
-                // is still the answer of a resolver, and it is written back:
-                // the resolver of the network is not asked for it, because a
-                // name that goes out in plain text is a name the network
-                // knows, and that is the one thing the remote mode is there
-                // to prevent.
-                ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by the answer that came over tls: there was no answer on the other side of the world",
-                                         atMostEvery: DNSProxyProvider.sayInterval,
-                                         key: "noanswer:\(name ?? "-")")
+                return
             }
         }
-        return reply
+        completion(reply)
     }
 
     // The question goes to a resolver that speaks tls, and the answer comes
@@ -749,64 +959,109 @@ class DNSProxyProvider: NEDNSProxyProvider {
         DNSProxyProvider.noteThePolicyIfItChanged(policy)
         let endpoints = DNSProxyProvider.tlsEndpoints(policy: policy)
         let key = DNSCache.key(for: query)
-        // The cache first: this is what makes a closed road cheap. The names
-        // that are known are answered at once, and only the names that are
-        // not known have to wait for the road to open.
+        // The order of the ways to answer is a decision of its own, so that it
+        // can be proved without compiling the provider.
         //
-        // The cache comes before the answer of the machine itself: a name
-        // that was answered a moment ago is answered without going out at
-        // all, and nothing leaves the machine because of it.
-        if let key,
-           let cached = DNSCache.answer(for: key),
-           let id = DNSParser.id(of: query),
-           let out = DNSParser.setID(cached, to: id),
-           DNSParser.responseCode(out) != 2 {
+        // The file of the provider was never in the list of the sources of
+        // the logic tests, so every change on this side had to be installed
+        // and measured on the machine to be believed (the account of the
+        // round 76: "the provider side could only be checked by really
+        // compiling it and really measuring a window").
+        let cached = key.flatMap { DNSCache.answer(for: $0) }
+        let sent = cached.flatMap { answer -> Data? in
+            guard let id = DNSParser.id(of: query) else { return nil }
+            return DNSParser.setID(answer, to: id)
+        }
+        // The cache holds a failure when the code of the answer says that the
+        // road was closed. A code that cannot be read is not a failure.
+        let isFailure = sent.flatMap { DNSParser.responseCode($0) } == 2
+        // The two roads are dark, and they have been dark long enough.
+        //
+        // The belief of a road is much longer than the road is really dark:
+        // the road of the resolvers that speak tls is believed to be closed
+        // for ten seconds after one failure, and the road of the other side
+        // of the world is remembered for ten seconds as well. A road that is
+        // only being re-handshaked is therefore believed to be closed, and
+        // the answer of the machine leaves the machine in plain text.
+        //
+        // So the machine is asked only when the roads have been dark without
+        // an answer in between for the grace: a road that comes back answers,
+        // it is forgotten, and the count starts again.
+        let bothRoadsAreDark = DNSOverTLS.roadIsClosed()
+            && DNSProxyProvider.remoteDarkness.isDark()
+        // The state of the roads is looked at when a question comes in as
+        // well: a belief that ended by itself is over at the next question,
+        // and the stretch of darkness is over there.
+        //
+        // The look is in the same order as the changes of the roads: a look
+        // that came in between two changes would be a look at a state that
+        // nothing was in.
+        DNSRoadClock.shared.serialize {
+            DNSProxyProvider.lookAtTheRoads()
+        }
+        let theRoadsHaveBeenDarkLongEnough = DNSProxyProvider.fallbackTiming.mayAskTheMachine()
+        let plan = DNSProviderAnswerPlan.firstStep(
+            cacheHasAnAnswer: sent != nil && !isFailure,
+            cacheHasAFailure: sent != nil && isFailure,
+            bothRoadsAreDark: bothRoadsAreDark,
+            theUserWantsTheMachine: policy.askTheNetworkWhenTheRoadIsDark,
+            theRoadsHaveBeenDarkLongEnough: theRoadsHaveBeenDarkLongEnough)
+
+        switch plan {
+        case .answerFromTheCache:
+            // The cache first: this is what makes a closed road cheap. The
+            // names that are known are answered at once, and only the names
+            // that are not known have to wait for the road to open.
+            //
+            // The cache comes before the answer of the machine itself: a name
+            // that was answered a moment ago is answered without going out at
+            // all, and nothing leaves the machine because of it.
+            guard let out = sent else { return }
             ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered from the cache",
+                                     level: .debug,
+                                     about: name,
                                      atMostEvery: DNSProxyProvider.sayInterval,
                                      key: "cache:\(name ?? "-")")
             flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
             writeStatus(running: true)
             return
-        }
-        // The answer of the machine itself, when both roads are known to be
-        // dark.
-        //
-        // The road of the resolvers that speak tls was found closed a moment
-        // ago, and the road of the other side of the world did not answer
-        // then either. The question does not wait for them to be found dark
-        // again - the machine answers first, and the roads are only asked
-        // when the machine does not answer.
-        //
-        // It is the fallback of the extension itself: the app is not asked,
-        // and the app does not have to be there for it.
-        if policy.askTheNetworkWhenTheRoadIsDark,
-           DNSOverTLS.roadIsClosed(),
-           DNSProxyProvider.remoteDarkness.isDark() {
-            self.answerFromTheMachine(query: query, name: name, to: server, on: flow) { [weak self] answered in
+        case .askTheMachineFirst:
+            // The answer of the machine itself, when both roads are known to
+            // be dark.
+            //
+            // The road of the resolvers that speak tls was found closed a
+            // moment ago, and the road of the other side of the world did not
+            // answer then either. The question does not wait for them to be
+            // found dark again - the machine answers first, and the roads are
+            // only asked when the machine does not answer.
+            //
+            // It is the fallback of the extension itself: the app is not
+            // asked, and the app does not have to be there for it.
+            self.answerFromTheMachine(query: query, name: name, to: server, on: flow,
+                                      entry: "grace-order") { [weak self] answered in
                 guard let self, !answered else { return }
                 self.answerOverTheRoads(query: query, name: name, policy: policy,
                                          endpoints: endpoints, key: key, to: server, on: flow,
                                          machineAlreadyTried: true)
             }
             return
-        }
-        // A failure that is in the cache is a failure of a road that was
-        // closed a moment ago: it is said as such, not as an answer.
-        if let key,
-           let cached = DNSCache.answer(for: key),
-           let id = DNSParser.id(of: query),
-           let out = DNSParser.setID(cached, to: id),
-           DNSParser.responseCode(out) == 2 {
+        case .answerTheFailureInTheCache:
+            // A failure that is in the cache is a failure of a road that was
+            // closed a moment ago: it is said as such, not as an answer.
+            guard let out = sent else { return }
             ProviderDiagnostics.note("DNS: \(name ?? "a name") is not answered: the road was closed a moment ago",
+                                     level: .warning,
+                                     about: name,
                                      atMostEvery: DNSProxyProvider.sayInterval,
                                      key: "cachefail:\(name ?? "-")")
             flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
             writeStatus(running: true)
             return
+        case .askTheRoads:
+            self.answerOverTheRoads(query: query, name: name, policy: policy,
+                                     endpoints: endpoints, key: key, to: server, on: flow,
+                                     machineAlreadyTried: false)
         }
-        self.answerOverTheRoads(query: query, name: name, policy: policy,
-                                 endpoints: endpoints, key: key, to: server, on: flow,
-                                 machineAlreadyTried: false)
     }
 
     // The roads of the other side of the world.
@@ -819,12 +1074,25 @@ class DNSProxyProvider: NEDNSProxyProvider {
                                      endpoints: [DNSOverTLS.Endpoint], key: String?,
                                      to server: NWHostEndpoint, on flow: NEAppProxyUDPFlow,
                                      machineAlreadyTried: Bool) {
+        // The run and the generation this question belongs to.
+        //
+        // They are taken here, before the question is handed to another lane,
+        // and they are not taken again: a question of a run that is over is a
+        // question of that run, whatever becomes of it later.
+        let session = DNSProxyProvider.session
+        let generation = DNSOverTLS.currentGeneration()
         guard !endpoints.isEmpty else {
             ProviderDiagnostics.note("DNS: \(name ?? "a name") is not asked: there is no resolver that speaks tls",
+                                     level: .warning,
+                                     about: name,
                                      atMostEvery: DNSProxyProvider.sayInterval,
                                      key: "notls:\(name ?? "-")")
             if policy.askTheNetworkWhenTheRoadIsDark, !machineAlreadyTried {
-                self.answerFromTheMachine(query: query, name: name, to: server, on: flow) { [weak self] answered in
+                // This entry does not wait for the grace: the window in which
+                // the machine is asked here is a window in which the three
+                // seconds were not waited for.
+                self.answerFromTheMachine(query: query, name: name, to: server, on: flow,
+                                          entry: "bypass-no-tls") { [weak self] answered in
                     guard let self, !answered else { return }
                     self.writeFailure(query: query, name: name, to: server, on: flow)
                 }
@@ -833,7 +1101,52 @@ class DNSProxyProvider: NEDNSProxyProvider {
             writeFailure(query: query, name: name, to: server, on: flow)
             return
         }
+        // The question goes into the queue of the provider, and the queue is
+        // counted: how many questions were in it, and how long this one waited
+        // there before a thread took it up.
+        //
+        // The queue has a width. A question that does not fit in it is not
+        // asked at all: the queue is full of questions that are waiting for a
+        // thread, and a question that waits there is a question whose answer
+        // nobody will get - the provider gives the program the answer of the
+        // resolver of the machine after three seconds. So the name goes to the
+        // resolver of the machine when the policy allows it, and the log says
+        // why the question was not asked.
+        guard let dispatchedAt = DNSQueueGate.provider.enter() else {
+            ProviderDiagnostics.note("DNS: the queue of the provider is full: \(name ?? "a name") is not asked",
+                                     level: .warning,
+                                     about: name,
+                                     atMostEvery: DNSProxyProvider.sayInterval,
+                                     key: "full:\(name ?? "-")")
+            if policy.askTheNetworkWhenTheRoadIsDark, !machineAlreadyTried {
+                // This entry does not wait for the grace either: the queue of
+                // the provider was full, and the machine was asked at once.
+                self.answerFromTheMachine(query: query, name: name, to: server, on: flow,
+                                          entry: "bypass-queue-full") { [weak self] answered in
+                    guard let self, !answered else { return }
+                    self.writeFailure(query: query, name: name, to: server, on: flow)
+                }
+                return
+            }
+            writeFailure(query: query, name: name, to: server, on: flow)
+            return
+        }
+        // The point where the questions of the road of the resolvers that
+        // speak tls are handed out is counted apart.
+        //
+        // The gate of the provider counts these questions together with the
+        // questions of the other side of the world, so its numbers alone do
+        // not say how many of them there were or how long they waited for a
+        // thread to take them up. This gate says that.
+        //
+        // It turns nobody away: the width of the provider is the door, and
+        // this gate does not open a second one.
+        let tlsAt = DNSQueueGate.tlsRoad.enterAndCount()
         DNSProxyProvider.remoteQueue.async { [weak self] in
+            DNSQueueGate.tlsRoad.start(at: tlsAt)
+            DNSQueueGate.provider.start(at: dispatchedAt)
+            defer { DNSQueueGate.tlsRoad.leave() }
+            defer { DNSQueueGate.provider.leave() }
             guard let self else { return }
             // The road of the resolvers that speak tls was found closed a
             // moment ago. It is not asked at all.
@@ -873,7 +1186,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
                 // later.
                 first = DNSOverTLS.askFirst(query: query, endpoints: endpoints,
                                             timeout: DNSProxyProvider.tlsWait,
-                                            untilAllGiveUp: true)
+                                            untilAllGiveUp: true,
+                                            generation: generation)
                 self.roads.addTLS(Date().timeIntervalSince(tlsStart) * 1000)
             }
             guard let first else {
@@ -881,78 +1195,135 @@ class DNSProxyProvider: NEDNSProxyProvider {
                     // the road was found closed a moment ago and it is still
                     // closed: the question is not asked of anybody else
                     ProviderDiagnostics.note("DNS: the road of the resolvers that speak tls is still closed",
+                                             level: .warning,
                                              atMostEvery: DNSProxyProvider.sayInterval,
                                              key: "tlsclosed")
                 } else {
                     for endpoint in endpoints {
                         ProviderDiagnostics.note("DNS: the resolver \(endpoint.label) did not answer in time",
+                                                 level: .warning,
                                                  atMostEvery: DNSProxyProvider.sayInterval,
                                                  key: "tlsno:\(endpoint.label)")
                     }
                 }
                 // The road is closed: it is remembered, so that the next
                 // question does not wait for it to be found closed again.
-                DNSOverTLS.noteRoadClosed()
+                DNSOverTLS.noteRoadClosed(session: session, generation: generation)
+                // The moment the roads are found dark is remembered too, and
+                // it is not pushed further by the failures that come after
+                // it: the fallback waits for it (see DNSFallbackTiming).
+                //
+                // The moment the clock of the grace starts is written down,
+                // and it is written down apart from the moment the two roads
+                // are dark together: the grace is counted from the first
+                // failure after the last answer, and that failure may be the
+                // failure of one road only.
+                if DNSProxyProvider.fallbackTiming.noteDark() {
+                    DNSRoadClock.shared.noteGraceStarted()
+                }
                 // The check goes on in the background: the next question must
                 // not pay two seconds to find out what this question already
                 // found out, and the question that follows finds the answer of
                 // the check waiting for it.
-                DNSOverTLS.startRoadProbe(query: query, endpoints: endpoints)
+                DNSOverTLS.startRoadProbe(query: query, endpoints: endpoints,
+                                         session: session, generation: generation)
                 // No resolver that speaks tls answered. The other side of the
                 // world is asked before the question is given up: that road is
                 // encrypted as well, and it is the road that knows the
                 // names that a resolver here does not know.
                 let remoteStart = Date()
-                let far = self.answerRemotely(query: query, excluded: false)
-                self.roads.addRemote(Date().timeIntervalSince(remoteStart) * 1000, answered: far != nil)
-                if let far {
-                    DNSProxyProvider.remoteDarkness.noteSuccess()
-                    if let key { DNSCache.remember(far, for: key) }
-                    flow.writeDatagrams([far], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
-                    self.writeStatus(running: true)
-                    return
-                }
-                DNSProxyProvider.remoteDarkness.noteFailure()
-                // The road of the other side of the world is dark.
-                //
-                // The answer of the machine itself is used when the user has
-                // asked for it: the question goes out in plain text to a
-                // resolver the policy names, and the answer comes back to the
-                // program. It is the fallback of the extension itself, and
-                // the app is not asked for it.
-                if policy.askTheNetworkWhenTheRoadIsDark, !machineAlreadyTried {
-                    self.answerFromTheMachine(query: query, name: name, to: server, on: flow) { [weak self] answered in
-                        guard let self, !answered else { return }
-                        // Neither road answered, and the machine did not answer
-                        // either. The resolver of the network is not asked: the
-                        // name would leave the machine in plain text, and that
-                        // is the one thing this way out exists to prevent.
-                        self.writeFailure(query: query, name: name, to: server, on: flow)
+                // The question goes out to the other side of the world, and the
+                // answer comes back when it is there: the thread that asked is
+                // not held until then.
+                self.answerRemotely(query: query, excluded: false) { [weak self] far in
+                    guard let self else { return }
+                    self.roads.addRemote(Date().timeIntervalSince(remoteStart) * 1000, answered: far != nil)
+                    if let far {
+                        // The state of the roads is looked at before the
+                        // change and after it, in one order: the look before
+                        // one change and the look after another one would put
+                        // the stretch of darkness at a moment in which nothing
+                        // happened.
+                        DNSRoadClock.shared.serialize {
+                            DNSProxyProvider.lookAtTheRoads()
+                            DNSProxyProvider.remoteDarkness.noteSuccess()
+                            DNSProxyProvider.lookAtTheRoads()
+                        }
+                        // A road answered: the roads are not dark any more, and the
+                        // moment of the darkness is forgotten.
+                        DNSProxyProvider.fallbackTiming.noteLight()
+                        if let key { DNSCache.remember(far, for: key) }
+                        flow.writeDatagrams([far], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                        self.writeStatus(running: true)
+                        return
                     }
-                    return
+                    DNSRoadClock.shared.serialize {
+                        DNSProxyProvider.lookAtTheRoads()
+                        DNSProxyProvider.remoteDarkness.noteFailure()
+                        DNSProxyProvider.lookAtTheRoads()
+                    }
+                    // The moment the roads are found dark is remembered, and it is
+                    // not pushed further by the failures that come after it.
+                    if DNSProxyProvider.fallbackTiming.noteDark() {
+                        DNSRoadClock.shared.noteGraceStarted()
+                    }
+                    // The road of the other side of the world is dark.
+                    //
+                    // The answer of the machine itself is used when the user has
+                    // asked for it: the question goes out in plain text to a
+                    // resolver the policy names, and the answer comes back to the
+                    // program. It is the fallback of the extension itself, and
+                    // the app is not asked for it.
+                    //
+                    // And it is used only when the roads have been dark without an
+                    // answer in between for the grace: a road that is coming back
+                    // answers, and the name of the machine must not leave in plain
+                    // text while it is on its way back.
+                    if policy.askTheNetworkWhenTheRoadIsDark, !machineAlreadyTried,
+                       DNSProxyProvider.fallbackTiming.mayAskTheMachine() {
+                        self.answerFromTheMachine(query: query, name: name, to: server, on: flow,
+                                                  entry: "grace-roads") { [weak self] answered in
+                            guard let self, !answered else { return }
+                            // Neither road answered, and the machine did not answer
+                            // either. The resolver of the network is not asked: the
+                            // name would leave the machine in plain text, and that
+                            // is the one thing this way out exists to prevent.
+                            self.writeFailure(query: query, name: name, to: server, on: flow)
+                        }
+                        return
+                    }
+                    // Neither road answered, and the machine did not answer either.
+                    // The resolver of the network is not asked: the name would
+                    // leave the machine in plain text, and that is the one thing
+                    // this way out exists to prevent.
+                    self.writeFailure(query: query, name: name, to: server, on: flow)
                 }
-                // Neither road answered, and the machine did not answer either.
-                // The resolver of the network is not asked: the name would
-                // leave the machine in plain text, and that is the one thing
-                // this way out exists to prevent.
-                self.writeFailure(query: query, name: name, to: server, on: flow)
                 return
             }
             // the road answered: it is open
-            DNSOverTLS.noteRoadOpen()
+            DNSOverTLS.noteRoadOpen(session: session, generation: generation)
+            // A road answered: the moment of the darkness is forgotten.
+            DNSProxyProvider.fallbackTiming.noteLight()
             ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by \(first.endpoint.label) over tls",
+                                     level: .debug,
+                                     about: name,
                                      atMostEvery: DNSProxyProvider.sayInterval,
                                      key: "tls:\(name ?? "-")")
-            guard let out = self.answer(response: first.answer, to: server,
-                                        excluded: false) else {
-                self.writeFailure(query: query, name: name, to: server, on: flow)
-                return
+            // The answer is written back when it is there: the name may have
+            // to go to the other side of the world first, and the program
+            // cannot be asked to wait for it.
+            self.answer(response: first.answer, to: server, excluded: false) { [weak self] out in
+                guard let self else { return }
+                guard let out else {
+                    self.writeFailure(query: query, name: name, to: server, on: flow)
+                    return
+                }
+                // the answer is kept: the next question for the same name is
+                // answered at once, and it does not have to leave the machine
+                if let key { DNSCache.remember(out, for: key) }
+                flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                self.writeStatus(running: true)
             }
-            // the answer is kept: the next question for the same name is
-            // answered at once, and it does not have to leave the machine
-            if let key { DNSCache.remember(out, for: key) }
-            flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
-            self.writeStatus(running: true)
         }
     }
 
@@ -965,6 +1336,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
                               on flow: NEAppProxyUDPFlow) {
         guard let failure = DNSParser.serverFailure(query) else { return }
         ProviderDiagnostics.note("DNS: \(name ?? "a name") is not answered: the question was not asked of anyone",
+                                 level: .warning,
+                                 about: name,
                                  atMostEvery: DNSProxyProvider.sayInterval,
                                  key: "failed:\(name ?? "-")")
         // the failure is kept for a moment: a program that asks again does not
@@ -996,12 +1369,23 @@ class DNSProxyProvider: NEDNSProxyProvider {
     private func answerFromTheMachine(query: Data, name: String?,
                                        to server: NWHostEndpoint,
                                        on flow: NEAppProxyUDPFlow,
+                                       entry: String,
                                        completion: @escaping (Bool) -> Void) {
         let policy = DNSPolicyStore.shared.policy
         guard policy.askTheNetworkWhenTheRoadIsDark else {
             completion(false)
             return
         }
+        // The machine is asked.
+        //
+        // The entry says where it was asked from: the two places that wait
+        // for the grace, and the two places that do not. It is written down
+        // before the question goes out, so that a window in which the machine
+        // was asked without the grace is a window that cannot be used to say
+        // how long the grace is.
+        DNSRoadClock.shared.noteMachineAsked(entry: entry,
+                                             qid: DNSParser.id(of: query),
+                                             key: DNSRoadClock.key(of: DNSParser.questionName(query)))
         let targets = DNSNetworkFallback.targets(resolvers: policy.machineResolvers)
         guard !targets.isEmpty else {
             completion(false)
@@ -1021,9 +1405,19 @@ class DNSProxyProvider: NEDNSProxyProvider {
            let cached = DNSNetworkFallback.Cache.shared.answer(for: key, fingerprint: mark),
            let out = DNSParser.setID(cached, to: clientID) {
             ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by the answer of the resolver of this machine",
+                                     level: .debug,
+                                     about: name,
                                      atMostEvery: DNSProxyProvider.sayInterval,
                                      key: "machinecache:\(name ?? "-")")
-            flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+            // The answer is written down before it is written, and the result
+            // of the write is said out loud with the same number: a write
+            // that failed is not an answer of the machine.
+            let written = DNSRoadClock.shared.noteMachineSubmitted(
+                entry: entry, cached: true, qid: clientID,
+                key: DNSRoadClock.key(of: DNSParser.questionName(query)))
+            flow.writeDatagrams([out], sentBy: [NWEndpoint](repeating: server, count: 1)) { error in
+                DNSRoadClock.shared.noteMachineResult(written, ok: error == nil)
+            }
             self.writeStatus(running: true)
             completion(true)
             return
@@ -1033,6 +1427,8 @@ class DNSProxyProvider: NEDNSProxyProvider {
         func ask(_ index: Int) {
             guard index < targets.count else {
                 ProviderDiagnostics.note("DNS: \(name ?? "a name") is not answered: the resolver of this machine did not answer either",
+                                         level: .warning,
+                                         about: name,
                                          atMostEvery: DNSProxyProvider.sayInterval,
                                          key: "machinefail:\(name ?? "-")")
                 completion(false)
@@ -1045,12 +1441,21 @@ class DNSProxyProvider: NEDNSProxyProvider {
                     return
                 }
                 ProviderDiagnostics.note("DNS: \(name ?? "a name") is answered by the resolver of this machine (\(target.host):\(target.port)), in plain text",
+                                         level: .debug,
+                                         about: name,
                                          atMostEvery: DNSProxyProvider.sayInterval,
                                          key: "machine:\(name ?? "-")")
                 if let key {
                     DNSNetworkFallback.Cache.shared.remember(answer, for: key, fingerprint: mark)
                 }
-                flow.writeDatagrams([answer], sentBy: [NWEndpoint](repeating: server, count: 1)) { _ in }
+                // The answer is written down before it is written, and the
+                // result of the write is said out loud with the same number.
+                let written = DNSRoadClock.shared.noteMachineSubmitted(
+                    entry: entry, cached: false, qid: clientID,
+                    key: DNSRoadClock.key(of: DNSParser.questionName(query)))
+                flow.writeDatagrams([answer], sentBy: [NWEndpoint](repeating: server, count: 1)) { error in
+                    DNSRoadClock.shared.noteMachineResult(written, ok: error == nil)
+                }
                 self.writeStatus(running: true)
                 completion(true)
             }
@@ -1164,6 +1569,12 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // and the question does not have to wait for it to be found dark again.
     private static let remoteDarkness = DNSNetworkFallback.Memory()
 
+    // When the machine may be answered with the answer of the machine itself.
+    //
+    // It is the moment of the darkness of the roads and the grace that has to
+    // be over before the name of the machine may leave in plain text.
+    private static let fallbackTiming = DNSFallbackTiming()
+
     // How long the answer of the machine itself is waited for.
     //
     // The program that asked is waiting: an answer that comes late is an
@@ -1178,6 +1589,17 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // queue of the roads, and the one who waits for its answer must not be
     // on the queue that brings the answer in.
     private static let machineQueue = DispatchQueue(label: "com.sdpong.proxiroute.dns.machine",
+                                                    qos: .utility)
+
+    // The queue the ends of the budgets are counted on.
+    //
+    // A question of the other side of the world is given three seconds, and
+    // the end of that time is counted here and not on the queue of the
+    // provider: that queue is the one that is full when the budget matters
+    // most, and a budget that is counted on a full queue ends when the queue
+    // has room again - which is exactly when the budget does not matter any
+    // more.
+    private static let answerTimer = DispatchQueue(label: "com.sdpong.proxiroute.dns.answer.timer",
                                                     qos: .utility)
 
     // An answer that is on its way. It is written by the thread that asked,
@@ -1232,29 +1654,69 @@ class DNSProxyProvider: NEDNSProxyProvider {
         }
     }
 
+    // The answer of a question that is not waited for.
+    //
+    // The answer and the end of the budget both try to give it back, and only
+    // the first one of them gets it: a question that is answered after the
+    // budget is over is an answer that nobody is waiting for any more.
+    private final class PendingAnswer {
+        private let lock = NSLock()
+        private var given = false
+
+        // The answer is given back to the one that is waiting for it.
+        //
+        // false when it was given already: the answer is late, and a late
+        // answer is dropped.
+        func give(_ answer: Data?) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if given { return false }
+            given = true
+            return true
+        }
+    }
+
     // Asks a name again, this time from a resolver that is reached through the
     // proxy. The answer of that resolver is what the app gets.
     //
     // It is the answer of the proxy's side of the world: the query travels
     // through the proxy, so the network of this machine never sees it, and the
     // resolver that answers is one that knows the name.
-    private func answerRemotely(response: Data, excluded: Bool) -> Data? {
+    private func answerRemotely(response: Data, excluded: Bool,
+                                 completion: @escaping (Data?) -> Void) {
         // the question of the answer is the question to ask again
-        guard let query = DNSParser.query(from: response) else { return nil }
-        return answerRemotely(query: query, excluded: excluded)
+        guard let query = DNSParser.query(from: response) else { completion(nil); return }
+        answerRemotely(query: query, excluded: excluded, completion: completion)
     }
 
     // The question is asked of a resolver that is reached through the proxy.
     //
     // The question itself is the parameter and not the answer, because the
     // way out that has no answer at all yet has to be able to use it too.
-    private func answerRemotely(query: Data, excluded: Bool) -> Data? {
-        guard !excluded else { return nil }
+    //
+    // The question is not waited for here: the thread that asks it goes on to
+    // the next question, and the answer comes back when it is there.
+    //
+    // That waiting was the disease. Every question held a thread for the whole
+    // round trip, and the pool of threads of a machine is not endless: the
+    // questions that came after waited in the queue of the provider for
+    // seconds, and the provider had given the program the answer of the
+    // resolver of the machine long before they went out. Measured on this
+    // machine with two hundred names at the same time: the queue held a
+    // thousand four hundred and twenty nine questions at the same time, and a
+    // question waited thirteen seconds for a thread to take it up.
+    //
+    // The budget is still the budget: the answer that comes after the three
+    // seconds of the provider is an answer that nobody is waiting for any
+    // more, and it is dropped.
+    private func answerRemotely(query: Data, excluded: Bool,
+                                 completion: @escaping (Data?) -> Void) {
+        guard !excluded else { completion(nil); return }
         let policy = DNSPolicyStore.shared.policy
-        guard policy.resolvesRemotely, let name = DNSParser.questionName(query) else { return nil }
+        guard policy.resolvesRemotely, let name = DNSParser.questionName(query) else { completion(nil); return }
         // the exclusion list is about names, not about the query that carried
         // them: the name of this answer is the one that decides
-        guard !policy.isExcluded(name) else { return nil }
+        guard !policy.isExcluded(name) else { completion(nil); return }
 
         // The line is not written every time: the names that no resolver
         // answers are asked again and again, and a line for every attempt
@@ -1264,75 +1726,140 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // "asking a name" are two different questions, and a log that cannot
         // tell them apart cannot say what was saved.
         ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] again from a resolver that is reached through the proxy",
+                                 level: .debug,
+                                 about: name,
                                  atMostEvery: DNSProxyProvider.sayInterval, key: "again:\(name)")
         let box = AnswerBox()
-        let group = DispatchGroup()
+        let pending = PendingAnswer()
+
         // The moment the question was handed out.
         //
         // The three seconds the provider waits are counted from here, and so
         // is the wait of the question: a question that has waited longer than
         // those three seconds is already too late to be of any use, and the
         // extension does not ask it. See DNSQueueBook.
-        let dispatchedAt = Date()
-        DNSProxyProvider.remoteQueue.async(group: group) { [weak self] in
-            box.set(RemoteDNS.answer(query: query, name: name, policy: policy,
-                                     dispatchedAt: dispatchedAt,
-                                     onTheRoad: { road in box.setRoad(road) }))
-            self?.writeStatus(running: true)
+        //
+        // The moment is also the moment the question went into the queue of
+        // the provider, so the wait of the question in that queue is counted
+        // from the same moment.
+        //
+        // Two widths are at work here. The queue of the provider has one: a
+        // machine that is asked hundreds of names at the same time cannot
+        // carry them, and the question that does not fit in is not asked at
+        // all. The questions of the other side of the world have a much
+        // tighter one, because they are the ones that hold a place in the
+        // queue for the whole round trip.
+        guard let dispatchedAt = DNSQueueGate.provider.enter() else {
+            ProviderDiagnostics.note("DNS remote: the queue of the provider is full: \(name) was not asked",
+                                     level: .warning,
+                                     about: name,
+                                     atMostEvery: DNSProxyProvider.sayInterval, key: "full:\(name)")
+            completion(nil)
+            return
         }
-        // the answer is waited for with a limit: the program that asked must
-        // not wait for ever
-        let waited = group.wait(timeout: .now() + DNSProxyProvider.remoteWait)
-        guard waited == .success else {
+        guard let remoteAt = DNSQueueGate.remoteRoad.enter() else {
+            // The place in the queue of the provider is given back: the
+            // question is not going anywhere. It never got a thread, so it
+            // was waiting for one until now.
+            DNSQueueGate.provider.leave(started: false)
+            ProviderDiagnostics.note("DNS remote: too many questions of the other side of the world are on their way: \(name) was not asked",
+                                     level: .warning,
+                                     about: name,
+                                     atMostEvery: DNSProxyProvider.sayInterval, key: "toomany:\(name)")
+            completion(nil)
+            return
+        }
+
+        // The end of the budget.
+        //
+        // The question is given three seconds, and after that the program is
+        // answered without it: a question that is still on its way after that
+        // is a question whose answer nobody will get.
+        //
+        // The end of the budget is counted on a queue of its own, because the
+        // queue of the provider is the one that is full when the budget
+        // matters most. And it is counted after the widths have been asked:
+        // a question that was not asked has no budget to run out of.
+        DNSProxyProvider.answerTimer.asyncAfter(deadline: .now() + DNSProxyProvider.remoteWait) {
+            guard pending.give(nil) else { return }
             ProviderDiagnostics.note("DNS remote: no answer for \(name) in time",
+                                     level: .warning,
+                                     about: name,
                                      atMostEvery: DNSProxyProvider.sayInterval, key: "slow:\(name)")
-            return nil
+            completion(nil)
         }
-        guard let answer = box.value else {
-            ProviderDiagnostics.note("DNS remote: no answer for \(name)",
-                                     atMostEvery: DNSProxyProvider.sayInterval, key: "none:\(name)")
-            return nil
+
+        DNSProxyProvider.remoteQueue.async { [weak self] in
+            DNSQueueGate.provider.start(at: dispatchedAt)
+            DNSQueueGate.remoteRoad.start(at: remoteAt)
+            defer { DNSQueueGate.provider.leave() }
+            defer { DNSQueueGate.remoteRoad.leave() }
+            let answer = RemoteDNS.answer(query: query, name: name, policy: policy,
+                                           dispatchedAt: dispatchedAt,
+                                           onTheRoad: { road in box.setRoad(road) })
+            box.set(answer)
+            // The answer is late: the budget is over, nobody is waiting for it
+            // any more, and it is dropped.
+            guard pending.give(answer) else { return }
+            guard let self else { completion(nil); return }
+            self.writeStatus(running: true)
+            guard let answer else {
+                ProviderDiagnostics.note("DNS remote: no answer for \(name)",
+                                         level: .warning,
+                                         about: name,
+                                         atMostEvery: DNSProxyProvider.sayInterval, key: "none:\(name)")
+                completion(nil)
+                return
+            }
+            completion(self.theAnswerOfTheOtherSideOfTheWorld(answer, box: box, name: name))
         }
-        // The answer is in hand and it goes back to the program that asked:
-        // this is the moment the name is counted for the road that answered
-        // it.
-        //
-        // The extension used to count it as soon as it had an answer in its own
-        // box. That answer could come after the three seconds of the provider
-        // were over - and then the program had already been given the answer
-        // of the resolver of this machine, which is the leak the remote mode
-        // is there to prevent, while the book said that the tcp road had
-        // saved the name.
-        //
-        // Measured on the twenty fourth of November 2026, over fifteen minutes
-        // of a busy machine: ninety names were counted that the program never
-        // received, twenty five of them over tcp. Here the name is counted
-        // only when it is really going back.
-        //
-        // A message that came back is an answer, even when it carries no
-        // address.
-        //
-        // A question about the ipv6 address of a name that has none is
-        // answered with "there is none", and a question about a record that
-        // is not an address is answered with the records the name has. Both
-        // are answers, and both are the answer of the far side of the world.
-        //
-        // The parser cannot tell them apart from no answer at all: it returns
-        // nothing when there is no address in the answer. So the message
-        // itself is what says whether the road answered.
-        //
-        // Before, the answer was thrown away when it carried no address, and
-        // the answer of the resolver of this Mac was written back over it -
-        // the leak that the remote mode is there to prevent. It happened
-        // ninety seven times in thirteen minutes of the machine on the
-        // twenty third of November 2026, and every one of them said in the
-        // log that the other side of the world had no answer, while it had
-        // answered in a hundred and fifty milliseconds.
-        //
-        // The counting is after this guard, and not one line before it: a
-        // message that is not a response at all never goes back to the
-        // program, and a name that is counted for it is a name the program
-        // never got.
+    }
+
+    // The answer of the other side of the world, and what is counted of it.
+    //
+    // The answer is in hand and it goes back to the program that asked:
+    // this is the moment the name is counted for the road that answered
+    // it.
+    //
+    // The extension used to count it as soon as it had an answer in its own
+    // box. That answer could come after the three seconds of the provider
+    // were over - and then the program had already been given the answer
+    // of the resolver of this machine, which is the leak the remote mode
+    // is there to prevent, while the book said that the tcp road had
+    // saved the name.
+    //
+    // Measured on the twenty fourth of November 2026, over fifteen minutes
+    // of a busy machine: ninety names were counted that the program never
+    // received, twenty five of them over tcp. Here the name is counted
+    // only when it is really going back.
+    //
+    // A message that came back is an answer, even when it carries no
+    // address.
+    //
+    // A question about the ipv6 address of a name that has none is
+    // answered with "there is none", and a question about a record that
+    // is not an address is answered with the records the name has. Both
+    // are answers, and both are the answer of the far side of the world.
+    //
+    // The parser cannot tell them apart from no answer at all: it returns
+    // nothing when there is no address in the answer. So the message
+    // itself is what says whether the road answered.
+    //
+    // Before, the answer was thrown away when it carried no address, and
+    // the answer of the resolver of this Mac was written back over it -
+    // the leak that the remote mode is there to prevent. It happened
+    // ninety seven times in thirteen minutes of the machine on the
+    // twenty third of November 2026, and every one of them said in the
+    // log that the other side of the world had no answer, while it had
+    // answered in a hundred and fifty milliseconds.
+    //
+    // The counting is after this guard, and not one line before it: a
+    // message that is not a response at all never goes back to the
+    // program, and a name that is counted for it is a name the program
+    // never got.
+    private func theAnswerOfTheOtherSideOfTheWorld(_ answer: Data?, box: AnswerBox,
+                                                   name: String) -> Data? {
+        guard let answer else { return nil }
         guard let remote = DNSParser.remoteAnswer(answer) else { return nil }
         // The name of the answer is the name that is in it, and the name that
         // was asked when the answer carries none: the line of the answer has
@@ -1355,18 +1882,37 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // over udp says nothing about, and there was no way to see how
         // many names it saved.
         let road = box.roadLabel ?? "over an unknown road"
-        // The line of the answer is written before the name is counted: the
-        // two are then never apart in the log, and a book that says more
-        // names than the log shows is a book that counts something that
-        // never happened.
+        // The line of the answer is written before the name is counted, so
+        // that the log and the book are about the same answers in the same
+        // order. What the level of the log does to the line is said below.
         if remote.addresses.isEmpty {
-            ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it (\(road))")
+            ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> no address in it (\(road))",
+                                     level: .debug,
+                                     about: domain)
         } else {
-            ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", ")) (\(road))")
+            ProviderDiagnostics.note("DNS answer from the proxy: \(domain) -> \(remote.addresses.joined(separator: ", ")) (\(road))",
+                                     level: .debug,
+                                     about: domain)
         }
         // The name is counted here: the answer is going back to the program
         // now, and this is the last moment at which that is true.
-        if let kind = box.roadKind {
+        //
+        // The counting looks at both names, and the line above looks at the
+        // name that is in the answer: the name that was asked is ours
+        // whatever the answer says, and the name that is in the answer is
+        // ours when the answer is the answer of a question of ours. A name
+        // of ours is never counted: the world did not give it back, and a
+        // book that counts names that never happened is a book that counts
+        // something that never happened.
+        //
+        // The count does not follow the level of the log. The line above is
+        // the transcript of one answer and the count is the tally of all of
+        // them: the level says how much of the log is written down, and not
+        // what the machine did. A count that stopped with the transcript
+        // would say that the program got no names when it got many, and the
+        // summary of the road would say the opposite of the truth.
+        if let kind = box.roadKind,
+           !OwnQuestions.isOurs(answered: domain, asked: name) {
             DNSTCPBook.shared.noteName(overTCP: kind == .tcp)
         }
         return answer

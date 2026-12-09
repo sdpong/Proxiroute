@@ -50,9 +50,10 @@ func decide(rules: [EngineRule],
              chains: [String: [String]] = [:],
              options: GatewayRouting.Options,
              address: String = "93.184.216.34",
+             name: String? = nil,
              port: Int = 443,
              transport: FlowProtocol = .tcp) -> GatewayRouting.Decision {
-    let target = FlowTarget(address: address, port: port, transport: transport)
+    let target = FlowTarget(name: name, address: address, port: port, transport: transport)
     return GatewayRouting.decide(rules: rules, proxies: proxies, chains: chains,
                                  options: options, target: target)
 }
@@ -85,6 +86,143 @@ let chainRule = EngineRule(action: "chain:126", hosts: [])
 check(decide(rules: [chainRule], proxies: [proxy, second],
              chains: ["126": ["117"]], options: options()).upstream == .chain([second]),
       "a rule that points at a chain walks through the chain")
+
+// ---------------------------------------------------------------- the order of the rules
+
+print("the order of the rules is the order of the answers:")
+
+// The order of the rules is the order they are read in, and the first rule
+// that is about the traffic decides. Two rules that say the same host are put
+// in both orders here, and the way out has to follow the order.
+//
+// The rules are made the way the preferences make them: the list of the
+// preferences is read by the production entry, and the engine reads what it
+// read. A rule that says "every program" is a rule about the traffic of the
+// network as well, and it has to be read as one.
+func rulesFromPreferences(_ dicts: [[String: Any]]) -> [EngineRule] {
+    return EngineRulesFromPreferences.rules(of: dicts)
+}
+
+let firstRule: [String: Any] = ["action": "108", "targetHosts": "example.com", "targetPorts": "443",
+                                "processNames": "*", "enabled": true, "protocol": "TCP"]
+let secondRule: [String: Any] = ["action": "DIRECT", "targetHosts": "example.com", "targetPorts": "443",
+                                 "processNames": "*", "enabled": true, "protocol": "TCP"]
+
+// The rule names a host, so the flow has to name it too: the gateway matches
+// a rule about a host against the name of the place the traffic goes to.
+let proxyFirst = rulesFromPreferences([firstRule, secondRule])
+check(decide(rules: proxyFirst, options: options(), name: "example.com").upstream == .proxy(proxy),
+      "the rule that comes first decides, and a rule that says every program is about the traffic of the network")
+
+let directFirst = rulesFromPreferences([secondRule, firstRule])
+check(decide(rules: directFirst, options: options(), name: "example.com").upstream == .direct,
+      "the same two rules in the other order send the traffic another way")
+
+// The port is part of the question, and the name is too.
+check(decide(rules: proxyFirst, options: options(), name: "example.com", port: 80).upstream == .direct,
+      "the same rule does not speak about another port")
+
+check(decide(rules: proxyFirst, options: options(), name: "other.example.org").upstream == .direct,
+      "the rule that names the host does not speak about another host")
+
+// A rule that names one program is not about the traffic of the network, and
+// the rule that comes after it answers for that traffic.
+let programRule: [String: Any] = ["action": "108", "targetHosts": "example.com", "targetPorts": "443",
+                                  "processNames": "Safari", "enabled": true, "protocol": "TCP"]
+let behindProgram = rulesFromPreferences([programRule, secondRule])
+check(decide(rules: behindProgram, options: options(), name: "example.com").upstream == .direct,
+      "a rule that names one program is skipped, and the rule behind it answers")
+
+// A name that is a pattern of another name is a different name.
+let patternRule: [String: Any] = ["action": "108", "targetHosts": "*.example.com", "targetPorts": "443",
+                                  "processNames": "*", "enabled": true, "protocol": "TCP"]
+check(decide(rules: rulesFromPreferences([patternRule]), options: options(),
+             name: "www.example.com").upstream == .proxy(proxy),
+      "a rule that names a tree of hosts speaks about the host in it")
+
+// ---------------------------------------------------------------- the lists that hold nothing
+
+print("a list that holds nothing is a condition that holds nothing:")
+
+// A list of hosts or of ports that was written down and holds nothing but
+// separators is a condition that holds nothing: the rule is not about every
+// host and not about every port, it is about no host and no port at all.
+//
+// The engine used to read it the other way round - the empty pieces were
+// skipped and the list came out empty, and an empty list means "no
+// condition" - so the rule was about every host on the gateway and about no
+// host on this machine. A rule that was written to hold nothing held
+// everything on the network.
+//
+// These rules are asked through the production entry and the traffic is
+// really routed by them: a rule that holds nothing does not take the
+// traffic, and the rule behind it answers.
+let hostsNothing: [String: Any] = ["action": "108", "targetHosts": ";", "targetPorts": "",
+                                    "processNames": "*", "enabled": true, "protocol": "TCP"]
+let portsNothing: [String: Any] = ["action": "108", "targetHosts": "", "targetPorts": ",",
+                                   "processNames": "*", "enabled": true, "protocol": "TCP"]
+let behindNothing = rulesFromPreferences([hostsNothing, secondRule])
+
+check(decide(rules: behindNothing, options: options(), name: "example.com").upstream == .direct,
+      "a rule whose host list holds nothing does not take the traffic, and the rule behind it answers")
+check(decide(rules: rulesFromPreferences([portsNothing, secondRule]), options: options(),
+             name: "example.com", port: 443).upstream == .direct,
+      "a rule whose port list holds nothing does not take the traffic, and the rule behind it answers")
+
+// And on its own, such a rule takes nothing at all: the traffic goes out
+// the way the traffic that no rule names goes.
+check(decide(rules: rulesFromPreferences([hostsNothing]), options: options(),
+             name: "example.com").upstream == .direct,
+      "a rule whose host list holds nothing takes no traffic on its own")
+check(decide(rules: rulesFromPreferences([portsNothing]), options: options(),
+             name: "example.com", port: 443).upstream == .direct,
+      "a rule whose port list holds nothing takes no traffic on its own")
+
+// A list of nothing but spaces is a list that was written down and holds
+// nothing: it is not the same thing as a list that was not written down at
+// all, and the traffic it decides is different.
+let hostsSpaces: [String: Any] = ["action": "108", "targetHosts": " ", "targetPorts": "",
+                                   "processNames": "*", "enabled": true, "protocol": "TCP"]
+let portsSpaces: [String: Any] = ["action": "108", "targetHosts": "", "targetPorts": " ",
+                                  "processNames": "*", "enabled": true, "protocol": "TCP"]
+
+check(decide(rules: rulesFromPreferences([hostsSpaces]), options: options(),
+             name: "example.com").upstream == .direct,
+      "a rule whose host list holds nothing but spaces takes no traffic on its own")
+check(decide(rules: rulesFromPreferences([portsSpaces]), options: options(),
+             name: "example.com", port: 443).upstream == .direct,
+      "a rule whose port list holds nothing but spaces takes no traffic on its own")
+check(decide(rules: rulesFromPreferences([hostsSpaces, secondRule]), options: options(),
+             name: "example.com").upstream == .direct,
+      "a rule whose host list holds nothing but spaces does not take the traffic, and the rule behind it answers")
+check(decide(rules: rulesFromPreferences([portsSpaces, secondRule]), options: options(),
+             name: "example.com", port: 443).upstream == .direct,
+      "a rule whose port list holds nothing but spaces does not take the traffic, and the rule behind it answers")
+
+// The list that was not written down at all is the other thing: it is no
+// condition at all, and the rule takes every host and every port.
+let hostsNothingAtAll: [String: Any] = ["action": "108", "targetHosts": "", "targetPorts": "",
+                                         "processNames": "*", "enabled": true, "protocol": "TCP"]
+let portsNothingAtAll: [String: Any] = ["action": "108", "targetHosts": "", "targetPorts": "",
+                                        "processNames": "*", "enabled": true, "protocol": "TCP"]
+
+check(decide(rules: rulesFromPreferences([hostsNothingAtAll]), options: options(),
+             name: "example.com").upstream == .proxy(proxy),
+      "a rule with an empty host list takes every host")
+check(decide(rules: rulesFromPreferences([portsNothingAtAll]), options: options(),
+             name: "example.com", port: 443).upstream == .proxy(proxy),
+      "a rule with an empty port list takes every port")
+
+// A list that holds one real entry is a condition about that entry, and the
+// traffic that is not about it is not taken.
+let oneHost: [String: Any] = ["action": "108", "targetHosts": "example.com", "targetPorts": "",
+                               "processNames": "*", "enabled": true, "protocol": "TCP"]
+check(decide(rules: rulesFromPreferences([oneHost]), options: options(),
+             name: "example.com").upstream == .proxy(proxy),
+      "a rule that names one host takes that host")
+check(decide(rules: rulesFromPreferences([oneHost]), options: options(),
+             name: "other.example.org").upstream == .direct,
+      "a rule that names one host does not take another host")
 
 // ---------------------------------------------------------------- the global mode
 

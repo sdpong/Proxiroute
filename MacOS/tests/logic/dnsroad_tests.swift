@@ -213,5 +213,314 @@ t("the source that is read is the old network",
 t("the source that is read is the view model of the app",
   viewModelSource.contains("class ProxiRouteViewModel"))
 
+// ------------------------------------------------- the generation of the road
+
+// A provider that is started again begins a new generation of the road: the
+// connections of the run that is over are thrown away, and the belief that
+// the road is there is forgotten with them.
+//
+// What is checked here:
+//
+//   - a new generation is a number after the one before, and the road of the
+//     program is dark after it
+//   - the work of a generation that is over does not open the road of the
+//     generation that is going on, and it does not close it either
+//   - the hook of the road is quiet for the work of a generation that is
+//     over
+//   - the pool of the road holds no connection of a generation that is over,
+//     and a connection that is given back late does not go into it
+//
+// What the pool does with a connection of an old generation when it is taken
+// out is checked here with a connection that was never opened: a connection
+// of the network cannot be made in a test, and that is said by the log on the
+// machine (the criteria R3 and R4 of the report 30.99.37.37).
+
+let first = DNSOverTLS.currentGeneration()
+t("the generation of the road does not change when it is read",
+  first == DNSOverTLS.currentGeneration())
+
+DNSOverTLS.noteRoadOpen(now: 7000)
+t("the road of the program is open after an answer", DNSOverTLS.theRoadIsOpen())
+
+let second = DNSOverTLS.beginAGeneration()
+t("a new generation is a number after the one before", second > first)
+t("the road of the program is dark after a new generation", !DNSOverTLS.theRoadIsOpen())
+
+// The work of a generation that is over does not open the road of the
+// generation that is going on.
+DNSOverTLS.noteRoadOpen(now: 7100, generation: first)
+t("the answer of a generation that is over does not open the road",
+  !DNSOverTLS.theRoadIsOpen())
+
+// The answer of the generation that is going on does open it.
+DNSOverTLS.noteRoadOpen(now: 7200, generation: second)
+t("the answer of the generation that is going on opens the road",
+  DNSOverTLS.theRoadIsOpen())
+
+// The failure of a generation that is over does not close the road of the
+// generation that is going on.
+DNSOverTLS.noteRoadClosed(now: 7300, generation: first)
+t("the failure of a generation that is over does not close the road",
+  DNSOverTLS.theRoadIsOpen())
+
+// The hook of the road is quiet for the work of a generation that is over.
+var theHookSaid = 0
+DNSOverTLS.setRoadStateHook { _ in theHookSaid += 1 }
+DNSOverTLS.noteRoadOpen(now: 7400, generation: first)
+t("the hook of the road is quiet for a generation that is over", theHookSaid == 0)
+DNSOverTLS.noteRoadClosed(now: 7500, generation: first)
+t("the hook of the road is quiet for a generation that is over, the second time",
+  theHookSaid == 0)
+DNSOverTLS.setRoadStateHook(nil)
+
+// The pool of the road holds no connection of a generation that is over.
+DNSOverTLS.putAConnectionIntoThePoolForTheTest(id: 41, generation: second)
+t("a connection of the generation that is going on is in the pool",
+  DNSOverTLS.thePoolForTheTest().contains { $0.id == 41 })
+
+let third = DNSOverTLS.beginAGeneration()
+t("a new generation is a number after the one before, the second time", third > second)
+t("a new generation throws the connections of the old one away",
+  DNSOverTLS.thePoolForTheTest().isEmpty)
+// The connections that are thrown away are of no use any more: they are not
+// somewhere else, they are dead.
+t("a connection of the old one is of no use any more when a new generation begins",
+  DNSOverTLS.isTheConnectionOfTheTestDeadForTheTest())
+
+// A connection that is given back late does not go into the pool, and it is
+// of no use any more: it is bound to a run of the provider that is over.
+let lateIsDead = DNSOverTLS.giveBackAConnectionForTheTest(id: 42, generation: second)
+t("a connection of a generation that is over does not go back into the pool",
+  DNSOverTLS.thePoolForTheTest().isEmpty)
+t("a connection of a generation that is over is of no use any more when it is given back",
+  lateIsDead)
+
+// A connection of a generation that is over is not taken out of the pool.
+//
+// The connection is put into the pool by the test, as if a task of the
+// generation that is over had left it there: the gate of the taking has to
+// turn it away.
+DNSOverTLS.putAConnectionIntoThePoolForTheTest(id: 43, generation: second)
+let takenOld = DNSOverTLS.takeAConnectionFromThePoolForTheTest(generation: third)
+t("a connection of a generation that is over is not taken out of the pool",
+  takenOld == nil)
+t("the pool is empty after a connection of a generation that is over was turned away",
+  DNSOverTLS.thePoolForTheTest().isEmpty)
+
+// A connection of the generation that is going on is taken out of the pool.
+DNSOverTLS.putAConnectionIntoThePoolForTheTest(id: 44, generation: third)
+let takenNew = DNSOverTLS.takeAConnectionFromThePoolForTheTest(generation: third)
+t("a connection of the generation that is going on is taken out of the pool",
+  takenNew?.id == 44)
+
+// The gates are in the program itself.
+t("the pool does not take a connection of a generation that is over",
+  dnsOverTLSSource.contains("candidate.generation != generation"))
+t("the pool does not take back a connection of a generation that is over",
+  dnsOverTLSSource.contains("kept.generation != generation"))
+
+// The provider gives its generation to the probe that it starts, and the
+// probe keeps it: the question of the probe is a question of the generation
+// of the question that started it.
+//
+// These are the shapes of the program, and they are here because the
+// behavior itself cannot be driven in a test: a connection of the network
+// cannot be made in a test, and that is said by the log on the machine (the
+// criteria R3 and R4 of the report 30.99.37.37).
+//
+// The source on one line, so that a shape can be looked for without caring
+// how far the line is in.
+func oneLine(_ text: String) -> String {
+    text.components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .joined(separator: " ")
+}
+
+// The text between two markers, so that the shape of one function can be
+// looked for without the shape of the one next to it.
+//
+// The helper that is already there cannot be used for this: the check of the
+// road takes the way of looking at the road as the value of one of its
+// arguments, and that value has braces in it, so the helper takes it for the
+// body of the function.
+func between(_ text: String, _ from: String, and to: String) -> String {
+    guard let a = text.range(of: from) else { return "" }
+    guard let b = text.range(of: to, range: a.upperBound..<text.endIndex) else { return "" }
+    return String(text[a.upperBound..<b.lowerBound])
+}
+
+// The lines of a source that are code, and not a comment.
+//
+// A shape that is looked for in the text of a file is found in the comments
+// just the same, and a check that says "the program does this" must not be
+// able to pass on a comment that says it. So the lines that are comments
+// are put aside first, and the shapes are looked for in what is left.
+//
+// The boundary of this: the provider has no comment that stands between
+// stars, and no string of its own with a comment mark in it, so a line that
+// is not a comment is a line of code. That is true of the file that is
+// read today; if that changes, this helper has to change with it.
+func codeLines(_ text: String) -> [String] {
+  text.components(separatedBy: .newlines)
+    .map { $0.trimmingCharacters(in: .whitespaces) }
+    .filter { !$0.isEmpty && !$0.hasPrefix("//") }
+}
+
+// The level of the log of the call that writes this line.
+//
+// The line is found by its message, and the level is taken from that one
+// call: the call ends at the parenthesis that closes it, and the level
+// that is looked for is the one that is written before that parenthesis.
+//
+// The bound matters. A search that goes on until it finds a level would
+// find the level of another call of the same file when the level of this
+// one is gone, and the check would say that the level is there when it is
+// not there any more.
+//
+// The end of the message is the quote that closes the words of it, and the
+// end of the call is the parenthesis after that quote. The two messages
+// this is used for have no quote of their own inside them.
+func levelOfTheCall(_ text: String, _ message: String) -> String {
+  guard let a = text.range(of: message) else { return "" }
+  let rest = text[a.upperBound...]
+  guard let quote = rest.firstIndex(of: "\"") else { return "" }
+  let after = rest[quote...]
+  guard let close = after.firstIndex(of: ")") else { return "" }
+  let call = after[after.startIndex..<close]
+  guard let b = call.range(of: "level: ") else { return "" }
+  var level = ""
+  for ch in call[b.upperBound...] {
+    if ch == " " || ch == "," || ch == ")" || ch == "\n" { break }
+    level.append(ch)
+  }
+  return level
+}
+
+let theProvider = oneLine(dnsProviderSource)
+
+// The same source, but as the lines of the code: the comments are put
+// aside, and the empty lines are dropped, so that the order of the code is
+// the order of what is left.
+let theProviderCode = codeLines(dnsProviderSource)
+let theQuestion = oneLine(between(dnsOverTLSSource,
+                                  "static func ask(query: Data, endpoint: Endpoint, timeout: TimeInterval,",
+                                  and: "private static func askOnNew("))
+let theProbe = oneLine(between(dnsOverTLSSource,
+                                "static func startRoadProbe(query: Data, endpoints: [Endpoint], session: UInt64? = nil,",
+                                and: "static func startRoadProbe(query: Data,"))
+let theChain = oneLine(between(dnsOverTLSSource,
+                               "static func startRoadProbe(askingTheRoad: @escaping () -> Bool,",
+                               and: "static func runTheProbeChain("))
+let theSecondProbe = oneLine(between(dnsOverTLSSource,
+                                     "asking: @escaping (Endpoint, TimeInterval) -> Data?,",
+                                     and: "static func startRoadProbe(askingTheRoad: @escaping () -> Bool,"))
+// The first form of the question: the one the app asks with, and the one the
+// extension asks with. It is a slice of its own, because it takes the
+// generation for itself, and that is a place of its own.
+let theFirstQuestion = oneLine(between(dnsOverTLSSource,
+                                       "untilAllGiveUp: Bool = false,",
+                                       and: "askOne: @escaping (Endpoint, TimeInterval) -> Data?)"))
+
+t("the question takes the generation it is given, or the one that is going on",
+  theQuestion.contains("let theGeneration = generation ?? currentGeneration()"))
+t("the question takes a connection of its own generation",
+  theQuestion.contains("takeKept(endpoint, generation: theGeneration)"))
+t("the probe takes the generation it is given, or the one that is going on",
+  theProbe.contains("let theGeneration = generation ?? currentGeneration()"))
+t("the question of the probe is a question of the generation of the probe",
+  theProbe.contains("isProbe: true, generation: theGeneration"))
+t("the probe gives its generation to the chain of the probe",
+  theProbe.contains("session: session, generation: theGeneration)"))
+t("the second form of the probe gives its generation to the chain of the probe",
+  theSecondProbe.contains("session: session, generation: generation)"))
+t("the chain of the probe says the generation of the probe",
+  theChain.contains("noteRoadOpen(session: session, generation: theGeneration)")
+  && theChain.contains("noteRoadClosed(session: session, generation: theGeneration)"))
+t("the provider gives its generation to the probe it starts",
+  theProvider.contains("DNSOverTLS.startRoadProbe(query: query, endpoints: endpoints, session: session, generation: generation)"))
+
+// The chain of the probe takes the generation for itself. Without this one,
+// the chain could take the generation that is going on and say the road of
+// the new generation for a probe of the old one.
+t("the chain of the probe takes the generation it is given, or the one that is going on",
+  theChain.contains("let theGeneration = generation ?? currentGeneration()"))
+
+// The first form of the question takes the generation for itself as well.
+t("the first form of the question takes the generation it is given, or the one that is going on",
+  theFirstQuestion.contains("let theGeneration = generation ?? currentGeneration()"))
+
+// The provider begins a new generation when it starts. That is the whole of
+// A9: the connections of the run that is over are thrown away, and the belief
+// that the road is there is forgotten with them.
+//
+// The shape is looked for in the code and not in the text of the file: a
+// comment that says the same thing does not do it. The line is compared
+// as a whole, so a mark at the end of a line of code is not the line
+// either: a changed writing of that line makes this red even when the
+// program does the same thing.
+t("the provider begins a new generation when it starts",
+  theProviderCode.contains("let generation = DNSOverTLS.beginAGeneration()"))
+
+// The provider says to the road which generation it is talking about, when
+// it says that the road did not answer and when it says that it did.
+t("the provider says the road is closed in its own generation",
+  theProvider.contains("DNSOverTLS.noteRoadClosed(session: session, generation: generation)"))
+t("the provider says the road is open in its own generation",
+  theProvider.contains("DNSOverTLS.noteRoadOpen(session: session, generation: generation)"))
+
+// The provider does two things when it starts: it begins a new generation,
+// and it begins a new session. The order of the two is a part of what A9 is.
+// The code is the only thing the tests can look at here, and what that order
+// means for the work of the old generation is not settled by this: that
+// window is not walked through yet.
+//
+// The two are looked for in the lines of the code and not in the text of the
+// file: the order of the code is compared, and a comment that says one of
+// them is not one of them. The lines are compared as wholes, so a mark at
+// the end of a line of code does not stand in for the line.
+let providerBeginsGeneration = theProviderCode.firstIndex(of: "let generation = DNSOverTLS.beginAGeneration()")
+let providerBeginsSession = theProviderCode.firstIndex(of: "DNSRoadClock.shared.beginSession()")
+t("the provider begins a new generation before it begins the session",
+  providerBeginsGeneration != nil && providerBeginsSession != nil
+  && providerBeginsGeneration! < providerBeginsSession!)
+
+// The two lines the provider says when a connection comes into being and
+// when an answer is verified. They are the material the criteria R3 and R4
+// are read from: without them the next round of the reading has nothing to
+// read.
+t("the provider says which connection was made, and which answer was verified",
+  dnsProviderSource.contains("DNS connection: made conn=\\(id) gen=\\(generation) endpoint=\\(endpoint)")
+  && dnsProviderSource.contains("DNS answer: verified over tls gen=\\(arrival.generation) conn=\\(arrival.connection) probe=\\(arrival.probe ? 1 : 0)"))
+
+// The two lines the provider says are written at the debug level.
+//
+// The level decides whether the line is written at all: a level that is
+// higher fills the log of the machine with them, and a level that is lower
+// keeps them out of it. The level that is looked for is the one of that
+// call and not the level of another call of the same file.
+//
+// The line is found by its message, so a change of the words of the message
+// makes these two red even when the level did not change: they are about
+// the call that writes that line, and a line that says something else is
+// not that line any more.
+//
+// The level that is looked for is the one of that one call: a level of
+// another call of the same file does not stand in for it, and a call whose
+// level is gone has no level.
+t("the provider writes the line of the connection at the debug level",
+  levelOfTheCall(dnsProviderSource, "DNS connection: made conn=") == ".debug")
+t("the provider writes the line of the answer at the debug level",
+  levelOfTheCall(dnsProviderSource, "DNS answer: verified over tls") == ".debug")
+
+// The answer is said only when the answer was verified.
+//
+// An answer that was not checked against its question is not the answer of
+// that question, and a line that says it was verified when it was not
+// would make the material of the reading wrong. So the line that writes the
+// answer has to be right inside the condition that says the answer was
+// verified.
+t("the provider says the answer only when the answer was verified",
+  theProviderCode.joined(separator: " ").contains("if arrival.verified { ProviderDiagnostics.note(\"DNS answer: verified over tls"))
+
 print(fails == 0 ? "  all the checks of the road passed" : "  \(fails) check(s) failed")
 if fails > 0 { exit(1) }
