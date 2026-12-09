@@ -60,7 +60,7 @@ gateway_dataplane_tests.swift 44 9ec9c2a3f1ad8176
 gateway_dns_flow_tests.swift 12 5c8b7bcae7fbf13d
 gateway_dns_tests.swift 22 c57086a097adc7f5
 gateway_dnschannel_tests.swift 25 95729ca7f610c878
-gateway_dnsresolver_tests.swift 34 34772e4d05317f7f
+gateway_dnsresolver_tests.swift 34 85e7318c077b2e81
 gateway_doorbook_tests.swift 36 249508634c5d0aae
 gateway_enableplan_tests.swift 22 0186e292c75ceb76
 gateway_fakedns_tests.swift 32 5b0608e2c82f3baa

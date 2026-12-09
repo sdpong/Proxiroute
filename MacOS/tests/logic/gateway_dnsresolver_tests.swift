@@ -23,21 +23,72 @@ setvbuf(stdout, nil, _IONBF, 0)
 
 print("gateway dns resolver tests:")
 
-// ---------------------------------------------------------------- the addresses of the file
+// ---------------------------------------------------------------- the file of this test
+//
+// The file of the machine is not read by this test.
+//
+// It used to be read: the app was asked where it gets its resolvers, and the
+// answer was compared with the file of the machine. That made the answer of
+// this test a property of the machine the test ran on:
+//   - a machine whose file was empty, or unreadable, or written in a way the
+//     app does not understand, said something else - or nothing at all;
+//   - the file of the machine changes while the machine is at work (a lease
+//     that is given again writes it), so two reads of it in one test could be
+//     two different files;
+//   - a file given from the outside (PROXIRoute_RESOLV_CONF) was read by the
+//     test as well, so the environment of the run could change what the test
+//     says.
+//
+// So the test writes a file of its own and gives the path to the app before
+// the first question is asked. From here on the app reads the file of the test
+// and nothing else: what this test says is said about the program, and it is
+// said the same way on every machine.
+//
+// The name of the file has the number of the process in it: two runs of this
+// test at the same time must not write into the same file.
+let theFileOfTheTest = NSTemporaryDirectory()
+    + "proxiroute-resolv-conf-of-the-test-\(ProcessInfo.processInfo.processIdentifier)"
 
-// the file of the system on this machine: the link local address of the
-// router comes first, and the address of the router comes second
-let resolvConf = """
+// The file of the test: the shape of the file of the system - the addresses
+// of the resolvers of a machine, one of them with a scope.
+//
+// Two of them can be asked and one cannot, so the list of the app has two and
+// the resolver of the app is the first of them: the check of the first one is
+// a check and not a tautology.
+let theTextOfTheFile = """
 #
 # macOS Notice
 #
-nameserver fe80::1%en0
 nameserver 192.168.1.1
+nameserver 192.168.2.2
+nameserver fe80::1%en0
 """
 
+// The path is given to the app before anything is asked of it: every read of
+// the file from here on is of the file of this test.
+// The answer of setenv is looked at. If the path could not be given, the app
+// would go on reading the file of the machine, and this test would be a
+// property of the machine again - the very thing it is here to not be.
+// So the test says so and gives up. This is not a check of the app: it is the
+// test refusing to run on a machine whose file it cannot take away.
+guard setenv("PROXIRoute_RESOLV_CONF", theFileOfTheTest, 1) == 0 else {
+    print("  FAIL the path of the file of the test could not be given to the app")
+    exit(1)
+}
+// The file of the test is written before the first question is asked, and it
+// is written into the path that was given. If it cannot be written, the test
+// says so and gives up: it must not fall back to the file of the machine,
+// because then the answer of the test would be the answer of the machine.
+guard (try? theTextOfTheFile.write(toFile: theFileOfTheTest, atomically: true, encoding: .utf8)) != nil else {
+    print("  FAIL the file of the test could not be written")
+    exit(1)
+}
+
+// ---------------------------------------------------------------- the addresses of the file
+
 print("the addresses of the file:")
-let named = GatewayDNS.resolverAddresses(in: resolvConf)
-check(named == ["fe80::1%en0", "192.168.1.1"], "every resolver of the file is named")
+let named = GatewayDNS.resolverAddresses(in: theTextOfTheFile)
+check(named == ["192.168.1.1", "192.168.2.2", "fe80::1%en0"], "every resolver of the file is named")
 check(GatewayDNS.resolverAddresses(in: "# nothing here\n").isEmpty,
       "a file with no resolver names none")
 check(GatewayDNS.resolverAddresses(in: "nameserver\n").isEmpty,
@@ -54,28 +105,23 @@ check(!GatewayDNS.resolverIsUsable("fe80::1%en0"),
 check(!GatewayDNS.resolverIsUsable(""), "an empty address cannot be asked")
 check(!GatewayDNS.resolverIsUsable("   "), "an address of spaces cannot be asked")
 
-// the list the app uses: the scoped address is left out, and the one that is
-// left is the one that answered every question on this machine
+// the list the app uses: the scoped address is left out, and the ones that
+// are left can be asked
 print("the list the app uses:")
-let usable = GatewayDNS.resolvers(in: resolvConf)
-check(usable == ["192.168.1.1"],
-      "the resolver with a scope is left out and the other one is kept")
+let usable = GatewayDNS.resolvers(in: theTextOfTheFile)
+check(usable == ["192.168.1.1", "192.168.2.2"],
+      "the resolver with a scope is left out and the ones that can be asked are kept")
 check(GatewayDNS.resolvers(in: "# nothing here\n").isEmpty,
       "a file with no resolver has none that can be asked")
 check(GatewayDNS.resolvers(in: "nameserver 192.168.1.1\nnameserver 192.168.1.1\n") == ["192.168.1.1"],
       "the same resolver twice is one resolver")
 
-// the resolver of the machine: it must be one the app can ask
+// ---------------------------------------------------------------- the resolver the app uses
 //
-// The words here used to change with the machine: a machine with no resolver
-// was said in one line and a machine with a resolver in three, so the words a
-// test says were different on different machines, and the book of the tests
-// (which compares the words) could not tell a change of the code from a
-// change of the machine.
-//
-// So the same words are said in every shape, and the shape of the file is
-// checked further down with files of this test.
-print("the resolver of the machine:")
+// The list the app uses comes from the file it reads. The file is the file of
+// this test (see above), so what is said here is said the same way on every
+// machine.
+print("the resolver the app uses:")
 let systemResolvers = GatewayDNS.resolvers()
 let theResolverOfTheApp = GatewayDNS.systemResolver()
 check(theResolverOfTheApp == nil || GatewayDNS.resolverIsUsable(theResolverOfTheApp ?? ""),
@@ -85,28 +131,22 @@ check(systemResolvers.allSatisfy { GatewayDNS.resolverIsUsable($0) },
 check(systemResolvers.first == theResolverOfTheApp,
       "the resolver of the app is the first one of the list")
 
-// the file of this machine, really read
+// ---------------------------------------------------------------- the file the app reads, really read
 //
-// The test above asks the file of the system through the app, and it was said
-// in the round 64 that this test does not read the file of the machine. That
-// was half of the truth: the file was read, but nothing that was in it was
-// ever said - a machine whose file is empty, or unreadable, or written in a
-// way the app does not understand, would still pass every check above.
+// The app is asked where it gets its resolvers, and the file it reads is
+// really read here: what the app asks is what the file says.
 //
-// So the file of the machine is read here as well, and the list that the app
-// uses is tied to it: what the app asks is what the file of the machine says.
-// The file of this machine is a symlink to the file that the system writes,
-// and on the twenty fifth of November 2026 it named two resolvers: the
-// address of the router of the network, and the address of the same router
-// in the other family of addresses.
-print("the file of the machine, really read:")
-let machineText = (try? String(contentsOfFile: GatewayDNS.resolvConfPath, encoding: .utf8)) ?? ""
-check(GatewayDNS.resolvers(in: machineText) == systemResolvers,
-      "the list of the app is the list of the file of the machine")
-check(systemResolvers.count <= GatewayDNS.resolverAddresses(in: machineText).count,
-      "the list of the app is not longer than the list of the file of the machine")
-check(systemResolvers.allSatisfy { GatewayDNS.resolverIsUsable($0) },
-      "every nameserver of the machine is one the app can ask")
+// It used to be the file of the machine, and that is what made this test a
+// property of the machine it ran on. The words here are the same on every
+// machine now, and they are said about the file the app really read.
+print("the file the app reads, really read:")
+let theTextThatWasRead = (try? String(contentsOfFile: GatewayDNS.resolvConfPath, encoding: .utf8)) ?? ""
+check(GatewayDNS.resolvers(in: theTextThatWasRead) == systemResolvers,
+      "the list of the app is the list of the file the app reads")
+check(systemResolvers.count <= GatewayDNS.resolverAddresses(in: theTextThatWasRead).count,
+      "the list of the app is not longer than the list of the file the app reads")
+check(systemResolvers == ["192.168.1.1", "192.168.2.2"],
+      "the list of the app is the two resolvers of the file that the app can ask")
 
 // ---------------------------------------------------------------- the shapes of the file
 //
@@ -123,14 +163,14 @@ check(systemResolvers.allSatisfy { GatewayDNS.resolverIsUsable($0) },
 // file is what changes - a test whose words change with the machine says
 // nothing about the code.
 print("the shapes of the file:")
-let theFixtureOfTheTest = "/tmp/proxiroute-resolv-conf-of-the-test"
 
 func withAFileOfTheTest(_ text: String, _ what: () -> Bool) -> Bool {
-    let written = (try? text.write(toFile: theFixtureOfTheTest, atomically: true, encoding: .utf8)) != nil
-    setenv("PROXIRoute_RESOLV_CONF", theFixtureOfTheTest, 1)
+    // The file of the test is written again with the shape that is wanted,
+    // and the app is asked about it. The path is the one the app was given
+    // at the start of this test, so the app reads the file of the test and
+    // never the file of the machine - not even between the shapes.
+    let written = (try? text.write(toFile: theFileOfTheTest, atomically: true, encoding: .utf8)) != nil
     let answer = what()
-    unsetenv("PROXIRoute_RESOLV_CONF")
-    try? FileManager.default.removeItem(atPath: theFixtureOfTheTest)
     return written && answer
 }
 
@@ -161,8 +201,8 @@ check(withAFileOfTheTest("nameserver 192.168.1.1\nnameserver 192.168.2.2\n") {
 // another is worse than no line. And it has to be said once: the file of the
 // system is read for every question of a terminal.
 //
-// The addresses here are made up on purpose: the ones of the machine have
-// been said already by the test above, which asks the file of the system.
+// The addresses here are made up on purpose: the ones of the file of the test
+// have been said already by the test above, which asks the file the app read.
 print("the note about a resolver:")
 var noted: [String] = []
 let oldHandler = GatewayDNS.logHandler
@@ -198,5 +238,8 @@ check(GatewayDNSChannel.waitForServer(budgetLeft: -1) == 0,
       "a server is given nothing when the budget is gone")
 check(GatewayDNSChannel.openBudget + 4 * GatewayDNSChannel.resolverWait < terminalPatience,
       "the way out and the resolvers are together inside the time a terminal waits")
+
+// The file of the test is not left behind.
+try? FileManager.default.removeItem(atPath: theFileOfTheTest)
 
 print("gateway dns resolver tests: ok")
