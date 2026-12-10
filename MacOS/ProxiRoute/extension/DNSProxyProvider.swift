@@ -631,6 +631,9 @@ class DNSProxyProvider: NEDNSProxyProvider {
         // what the three parts of a question over tls cost: the opening of the
         // connection, the waiting for the answer, and the closing of it
         ProviderDiagnostics.note("DNS tls costs: \(DNSCosts.shared.summary())", level: .info)
+        // what the places of the openings cost: the wait for a place and the
+        // opening of the connection on its own are told apart
+        ProviderDiagnostics.note("DNS tls places: \(DNSCosts.shared.placesSummary())", level: .info)
         // how many resolvers the road of the resolvers that speak tls holds.
         //
         // It is the number of connections that a question of the machine opens

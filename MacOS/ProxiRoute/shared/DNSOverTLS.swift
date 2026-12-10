@@ -244,6 +244,69 @@ enum DNSOverTLS {
     // how long a connection is kept when nobody asks anything on it
     private static let poolIdle: TimeInterval = 300
 
+    // The places where the connections may be opened.
+    //
+    // Why there is a number of places at all:
+    //
+    // Every new connection makes the network framework walk the path of the
+    // network again, and the walk goes over every connection the process has
+    // open. The state that says "the connection is open" comes on that same
+    // lane, so it waits for the walk to be done. When many questions come at
+    // the same time they open their connections at the same time as well, the
+    // walks are behind one another, and the connections say that they are
+    // open a long time after they are.
+    //
+    // A question that wants a new connection waits for a place, and the place
+    // is given back when the question is done with the connection. The wait is
+    // part of the opening of the question: the question began at mark0 and the
+    // connection is open at the end of it, so the wait is in the opening and it
+    // hides nowhere.
+    private static let places = OpeningPlaces()
+
+    // The places of the openings.
+    //
+    // A place is a permission to open one connection. It is taken before the
+    // connection is made and given back when the question that made it is done
+    // with the connection.
+    private final class OpeningPlaces {
+        private let condition = NSCondition()
+        // how many questions hold a place right now
+        private var holders = 0
+
+        // takes a place, waiting until the deadline
+        //
+        // false when no place came free in time: the question has nowhere to
+        // open its connection, and it is not asked of anybody.
+        func take(until deadline: Date) -> Bool {
+            condition.lock()
+            while true {
+                let limit = DNSOverTLSPlaces.limitNow()
+                if holders < limit {
+                    holders += 1
+                    condition.unlock()
+                    return true
+                }
+                let now = Date()
+                if now >= deadline {
+                    condition.unlock()
+                    return false
+                }
+                // the wait is in slices, so that a limit that is written down
+                // while the question is waiting is seen by it
+                let slice = min(deadline, now.addingTimeInterval(0.05))
+                condition.wait(until: slice)
+            }
+        }
+
+        // the place is given back
+        func giveBack() {
+            condition.lock()
+            if holders > 0 { holders -= 1 }
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
     // The generation of the road.
     //
     // Every set of connections that the road of the resolvers that speak tls
@@ -574,6 +637,29 @@ enum DNSOverTLS {
                                   isProbe: Bool = false,
                                   session: UInt64 = 0,
                                   generation: UInt64 = 0) -> Data? {
+        // The place of the opening.
+        //
+        // The question waits for one before the connection is made, and the
+        // wait is part of the opening: the question began at mark0 and the
+        // connection is open at the end of it.
+        //
+        // A check of the road does not wait for a place: it is one question in
+        // the background, and a check that does not get a place would say that
+        // the road is closed, which is another thing altogether.
+        let markPlace = Date()
+        if !isProbe {
+            guard places.take(until: Date().addingTimeInterval(timeout)) else {
+                // No place came free in the time the question had: the
+                // question is not asked of anybody, and the resolver is told
+                // that it did not answer.
+                DNSCosts.shared.noteNowhereToOpen()
+                return nil
+            }
+            DNSCosts.shared.notePlaceWait(Date().timeIntervalSince(markPlace))
+        }
+        defer { if !isProbe { places.giveBack() } }
+        // what is left of the time of the question after the wait for a place
+        let left = isProbe ? timeout : max(0.05, timeout - Date().timeIntervalSince(markPlace))
         let tls = NWProtocolTLS.Options()
         // The name the resolver is asked under. The certificate is checked
         // against it, and a resolver that is asked under another name refuses
@@ -599,7 +685,8 @@ enum DNSOverTLS {
         hook?(id, generation, "\(endpoint.name):\(endpoint.port)")
 
         switch run(connection, alreadyOpen: false, query: query,
-                   timeout: timeout, shouldStop: shouldStop, mark0: mark0,
+                   timeout: left, limit: timeout, shouldStop: shouldStop,
+                   mark0: mark0,
                    isProbe: isProbe, session: session,
                    connectionId: id, generation: generation) {
         case .answered(let data):
@@ -716,7 +803,8 @@ enum DNSOverTLS {
             case .ready:
                 // the connection is open: the question goes out now, if it is
                 // still wanted
-                opened.mark(Date().timeIntervalSince(mark0))
+                let now = Date()
+                opened.mark(now.timeIntervalSince(mark0), on: now)
                 send()
             case .failed, .cancelled:
                 finished.signal()
@@ -751,6 +839,13 @@ enum DNSOverTLS {
 
         let waited = finished.wait(timeout: .now() + timeout)
         let mark2 = Date()
+        // The opening of the connection on its own: from the moment the
+        // connection was started to the moment it said that it was open.
+        //
+        // It is told apart from the wait for a place on purpose: the wait is
+        // before the connection is made, the walk of the path of the network
+        // is after it, and only the second one is what the places are for.
+        let handshake = opened.readyDate.map { $0.timeIntervalSince(mark1) } ?? -1
         // what the three parts of this question cost, in milliseconds
         //
         // A connection that never said that it was open is not in the list of
@@ -759,7 +854,8 @@ enum DNSOverTLS {
         DNSCosts.shared.note(opening: alreadyOpen ? 0 : (opened.never ? -1 : opened.value),
                              waiting: mark2.timeIntervalSince(mark1),
                              closing: 0,
-                             limit: limit ?? timeout, kept: alreadyOpen)
+                             limit: limit ?? timeout, kept: alreadyOpen,
+                             handshake: alreadyOpen ? -1 : handshake)
         if !alreadyOpen && opened.never {
             // The connection never said that it was open.
             //
@@ -1490,13 +1586,27 @@ enum DNSOverTLS {
     private final class Opened {
         private let lock = NSLock()
         private var at: TimeInterval = -1
+        // the moment the connection was open, as a moment of the clock.
+        //
+        // It is kept beside the time since the question began, so that the
+        // opening of the connection on its own can be told apart from the wait
+        // for a place: the wait is before the connection is made, the opening
+        // on its own is after it.
+        private var date: Date?
 
         // the moment the connection was open, in seconds since the question
         // began. -1 when it never was.
-        func mark(_ moment: TimeInterval) {
+        func mark(_ moment: TimeInterval, on when: Date) {
             lock.lock()
-            if at < 0 { at = moment }
+            if at < 0 { at = moment; date = when }
             lock.unlock()
+        }
+
+        // the moment the connection was open, as a moment of the clock
+        var readyDate: Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return date
         }
 
         var value: TimeInterval {
@@ -1607,6 +1717,55 @@ enum DNSOverTLS {
 // that speak tls closed waited a quarter of a second and then spent about a
 // hundred and forty milliseconds more on the opening and the closing of a
 // connection that was never going to answer.
+// The places where the connections may be opened.
+//
+// Why the number of places is a rule of its own:
+//
+// Every new connection makes the network framework walk the path of the
+// network again, and the walk goes over every connection the process has
+// open. The state that says "the connection is open" comes on that same lane,
+// so it waits for the walk to be done. When many questions come at the same
+// time they open their connections at the same time as well, the walks are
+// behind one another, and the connections say that they are open a long time
+// after they are.
+//
+// So the openings are given a number of places: a question that wants a new
+// connection waits for a place, and the place is given back when the question
+// is done with the connection. The wait is part of the opening of the
+// question: the question began at mark0 and the connection is open at the end
+// of it, so the wait is in the opening and it hides nowhere.
+//
+// It is a type of its own, so that the rule can be proved on its own, the way
+// the other rules of the road are.
+enum DNSOverTLSPlaces {
+    // the number of places that means "no limit"
+    static let noLimit = 100000
+
+    // The file that says how many places there are.
+    //
+    // It is read every time a place is taken, so that one program can be
+    // measured with many places and with few, without being built twice.
+    static let path = "/private/tmp/proxiroute-dot-places"
+
+    // The number of places that a text says.
+    //
+    // A text that is not there, or a text that says something that is not a
+    // number, or a number that is not a number of places, means that there is
+    // no limit.
+    static func limit(in text: String?) -> Int {
+        guard let text else { return noLimit }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let number = Int(trimmed), number >= 0 else { return noLimit }
+        return number
+    }
+
+    // The number of places that the file says right now.
+    static func limitNow() -> Int {
+        let text = try? String(contentsOfFile: path, encoding: .utf8)
+        return limit(in: text)
+    }
+}
+
 final class DNSCosts {
     static let shared = DNSCosts()
 
@@ -1627,13 +1786,21 @@ final class DNSCosts {
     // how many questions were never put on the connection, because the
     // connection never said that it was open
     private var neverOpened = 0
+    // how long the questions waited for a place to open a connection, and how
+    // many of them found no place at all
+    private var placeWaits: [Double] = []
+    private var noPlace = 0
+    // how long the opening of a connection took on its own: from the moment
+    // the connection was started to the moment it said that it was open
+    private var handshakes: [Double] = []
     // how many of the last questions are kept
     private let limit = 200
 
     private init() {}
 
     func note(opening: TimeInterval, waiting: TimeInterval, closing: TimeInterval,
-              limit given: TimeInterval, kept onKeptConnection: Bool) {
+              limit given: TimeInterval, kept onKeptConnection: Bool,
+              handshake: TimeInterval = -1) {
         lock.lock()
         // an opening of less than zero is an opening that never was: it is
         // counted apart, and it does not go into the list of the openings
@@ -1641,6 +1808,15 @@ final class DNSCosts {
             openings.append(opening * 1000)
             if openings.count > limit {
                 openings.removeFirst()
+            }
+        }
+        // the opening of the connection on its own is told apart from the
+        // opening of the question: the first one is the walk of the path of
+        // the network, the second one is that walk and the wait for a place
+        if handshake >= 0 {
+            handshakes.append(handshake * 1000)
+            if handshakes.count > limit {
+                handshakes.removeFirst()
             }
         }
         waitings.append(waiting * 1000)
@@ -1663,6 +1839,23 @@ final class DNSCosts {
     func noteBrokeKept() {
         lock.lock()
         brokeKept += 1
+        lock.unlock()
+    }
+
+    // How long a question waited for a place to open a connection.
+    func notePlaceWait(_ seconds: TimeInterval) {
+        lock.lock()
+        placeWaits.append(seconds * 1000)
+        if placeWaits.count > limit {
+            placeWaits.removeFirst()
+        }
+        lock.unlock()
+    }
+
+    // A question that found no place at all: it was not asked of anybody.
+    func noteNowhereToOpen() {
+        lock.lock()
+        noPlace += 1
         lock.unlock()
     }
 
@@ -1695,6 +1888,22 @@ final class DNSCosts {
             + String(fresh) + " opened one"
             + ", " + String(brokeKept) + " found a connection that had been closed"
             + ", " + String(neverOpened) + " never saw the connection open"
+    }
+
+    // What the places of the openings cost, said the way the provider says the
+    // rest.
+    //
+    // The wait for a place and the opening of the connection on its own are
+    // told apart: the wait is before the connection is made, the opening is
+    // after it, and only the second one is what the walk of the path of the
+    // network costs.
+    func placesSummary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(placeWaits.count) + " question(s) waited for a place"
+            + ", the wait for a place: " + DNSCosts.describe(placeWaits)
+            + ", " + String(noPlace) + " found no place at all"
+            + ", the opening of the connection on its own: " + DNSCosts.describe(handshakes)
     }
 
     // How many of the waits went past the limit that was given for them.

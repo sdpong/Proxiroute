@@ -307,6 +307,7 @@ run_test dnsroadprobe_tests.swift "$APP/ExtensionRoadState.swift"
 run_test dnsroad_tests.swift
 run_test dnsroad_tls_tests.swift
 run_test dnsovertlskept_tests.swift
+run_test dnsplaces_tests.swift
 # The answer to the question of the entry of the dns proxy: whether it has to
 # be written on or written off. The answer used to be worked out before the
 # entry was read, and the write that followed it landed with an answer that
