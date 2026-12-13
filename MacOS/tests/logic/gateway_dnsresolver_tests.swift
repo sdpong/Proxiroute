@@ -46,8 +46,33 @@ print("gateway dns resolver tests:")
 //
 // The name of the file has the number of the process in it: two runs of this
 // test at the same time must not write into the same file.
-let theFileOfTheTest = NSTemporaryDirectory()
-    + "proxiroute-resolv-conf-of-the-test-\(ProcessInfo.processInfo.processIdentifier)"
+//
+// The path of the file of this test is given by the runner when the test runs
+// with it. The runner gives the path to the app before the app starts, so the
+// app reads the file of the test without the test having to change anything
+// while it runs - a variable that is given while the program runs is not seen
+// by every version of the library that reads the environment, and a test that
+// leans on that leans on the machine.
+//
+// When the test runs on its own, the file is made here and the path is given
+// to the app while it runs.
+let theFileOfTheTest: String
+if let given = ProcessInfo.processInfo.environment["PROXIRoute_RESOLV_FILE_OF_THE_TEST"], !given.isEmpty {
+    theFileOfTheTest = given
+} else {
+    theFileOfTheTest = NSTemporaryDirectory()
+        + "proxiroute-resolv-conf-of-the-test-\(ProcessInfo.processInfo.processIdentifier)"
+    // The path is given to the app before anything is asked of it. The answer
+    // of setenv is looked at. If the path could not be given, the app would go
+    // on reading the file of the machine, and this test would be a property of
+    // the machine again - the very thing it is here to not be.
+    // So the test says so and gives up. This is not a check of the app: it is
+    // the test refusing to run on a machine whose file it cannot take away.
+    guard setenv("PROXIRoute_RESOLV_CONF", theFileOfTheTest, 1) == 0 else {
+        print("  FAIL the path of the file of the test could not be given to the app")
+        exit(1)
+    }
+}
 
 // The file of the test: the shape of the file of the system - the addresses
 // of the resolvers of a machine, one of them with a scope.
@@ -64,23 +89,31 @@ nameserver 192.168.2.2
 nameserver fe80::1%en0
 """
 
-// The path is given to the app before anything is asked of it: every read of
-// the file from here on is of the file of this test.
-// The answer of setenv is looked at. If the path could not be given, the app
-// would go on reading the file of the machine, and this test would be a
-// property of the machine again - the very thing it is here to not be.
-// So the test says so and gives up. This is not a check of the app: it is the
-// test refusing to run on a machine whose file it cannot take away.
-guard setenv("PROXIRoute_RESOLV_CONF", theFileOfTheTest, 1) == 0 else {
-    print("  FAIL the path of the file of the test could not be given to the app")
-    exit(1)
-}
 // The file of the test is written before the first question is asked, and it
 // is written into the path that was given. If it cannot be written, the test
 // says so and gives up: it must not fall back to the file of the machine,
 // because then the answer of the test would be the answer of the machine.
 guard (try? theTextOfTheFile.write(toFile: theFileOfTheTest, atomically: true, encoding: .utf8)) != nil else {
     print("  FAIL the file of the test could not be written")
+    exit(1)
+}
+
+// The app must read this file and nothing else.
+//
+// It used to be taken for granted: the test gave the path and then went on to
+// ask the app what it does with it, and every answer was taken to be the
+// answer of the app. But nothing said that the app had taken the path: if the
+// environment was not seen (some versions of the library keep the environment
+// of the start), the app went on reading the file of the machine, and
+// everything this test said after that was said about the machine - silently,
+// and with the test still green.
+//
+// So the path the app uses is asked for, and compared with the path of the
+// test. If they are not the same, the test says so and gives up. This is not
+// a check of the app: it is the test refusing to run on a machine whose file
+// it cannot take away.
+guard GatewayDNS.resolvConfPath == theFileOfTheTest else {
+    print("  FAIL the app does not read the file of this test")
     exit(1)
 }
 

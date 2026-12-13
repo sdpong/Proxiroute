@@ -130,6 +130,26 @@ run_test() {   # <test file> <extension sources...>
     # the test: the test of the map of the names failed because the machine
     # was busy.
     export PROXIRoute_DNSMAP_FILE="$TMP/dnsmap-$test"
+    # The file of the resolvers of the system: the app is asked where it gets
+    # its resolvers, and the answer of that has to be the answer of the
+    # program and not the answer of the machine the test runs on.
+    #
+    # The path is given before the program starts, not while it runs: a
+    # variable that is given while the program runs is not seen by every
+    # version of the library that reads the environment (some of them keep the
+    # environment of the start), and a test that leans on that leans on the
+    # machine.
+    #
+    # The two variables say the same thing to two readers: the first one is
+    # the one the app reads, the second one is the one the test reads to find
+    # out which file is its own. The test never takes its path from the first
+    # one: a file that the environment points at is not the file of the test,
+    # and the test does not write into it.
+    export PROXIRoute_RESOLV_CONF="$TMP/resolvconf-$test"
+    export PROXIRoute_RESOLV_FILE_OF_THE_TEST="$TMP/resolvconf-$test"
+    # The file is made here, so that the tests that read it have something to
+    # read and the file that is read belongs to this run.
+    printf 'nameserver 192.168.1.1\nnameserver 192.168.2.2\n' > "$TMP/resolvconf-$test"
     if ! swiftc -o "$TMP/test" "${unique[@]}" "$TMP/main.swift" -framework NetworkExtension -framework Network 2>"$TMP/build.log"; then
         echo "BUILD FAILED for $test"
         grep -E "error:" "$TMP/build.log" | head -5 | sed 's/^/    /'

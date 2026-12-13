@@ -154,6 +154,48 @@ check(!GatewayDNS.isDNS(port: 443), "the port of a web page is not the port of d
 
 // ---------------------------------------------------------------- the resolvers
 
+// The file of the resolvers of the system is the file of this test, not the
+// file of the machine.
+//
+// It used to be the file of the machine: the app was asked where it gets its
+// resolvers, and the answer was taken to be the answer of the app. That made
+// this test a property of the machine it ran on - a machine whose file was
+// empty, or broken, or written in a way the app does not understand, said
+// something else, or nothing at all.
+//
+// So the test writes a file of its own and gives the path to the app before
+// the app is asked anything. The path is given by the runner when the test
+// runs with it, and made here when the test runs on its own.
+let theFileOfTheTest: String
+if let given = ProcessInfo.processInfo.environment["PROXIRoute_RESOLV_FILE_OF_THE_TEST"], !given.isEmpty {
+    theFileOfTheTest = given
+} else {
+    theFileOfTheTest = NSTemporaryDirectory()
+        + "proxiroute-resolv-conf-of-gateway-dns-tests-\(ProcessInfo.processInfo.processIdentifier)"
+    guard setenv("PROXIRoute_RESOLV_CONF", theFileOfTheTest, 1) == 0 else {
+        print("  FAIL the path of the file of the test could not be given to the app")
+        exit(1)
+    }
+}
+let theTextOfTheFile = """
+# macOS Notice
+#
+nameserver 192.168.1.1
+nameserver 192.168.2.2
+"""
+guard (try? theTextOfTheFile.write(toFile: theFileOfTheTest, atomically: true, encoding: .utf8)) != nil else {
+    print("  FAIL the file of the test could not be written")
+    exit(1)
+}
+// The app must read this file and nothing else: if it does not, the app is
+// reading the file of the machine, and what this test says after this is said
+// about the machine. So the path the app uses is asked for and compared with
+// the path of the test, and the test gives up if they are not the same.
+guard GatewayDNS.resolvConfPath == theFileOfTheTest else {
+    print("  FAIL the app does not read the file of this test")
+    exit(1)
+}
+
 print("the resolvers of the system:")
 
 let resolvConf = """
@@ -170,5 +212,8 @@ check(resolvers == ["202.101.172.35", "223.5.5.5"], "the file of the system name
 check(GatewayDNS.resolvers(in: "# nothing here\n").isEmpty, "a file with no resolver has none")
 check(GatewayDNS.systemResolver() != nil || GatewayDNS.resolvers().isEmpty,
       "the resolver of the system is read")
+
+// The file of the test is not left behind.
+try? FileManager.default.removeItem(atPath: theFileOfTheTest)
 
 print("gateway dns tests: ALL PASS")
