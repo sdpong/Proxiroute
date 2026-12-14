@@ -466,7 +466,7 @@ run_test menu_tests.swift "$APP/WindowMenuNoise.swift"
 # The command in the menu bar that restarts the tunnel: the decision is
 # checked on its own, and the places that carry it out are looked at in the
 # sources of the app.
-run_test menubarrestart_tests.swift "$APP/TunnelRestartByHand.swift" "$APP/L10n.swift" "$APP/ProviderChannelSilence.swift"
+run_test menubarrestart_tests.swift "$APP/TunnelRestartByHand.swift" "$APP/TheTunnelThatIsComingUp.swift" "$APP/L10n.swift" "$APP/ProviderChannelSilence.swift"
 run_test signature_tests.swift "$APP/WindowMenuNoise.swift"
 run_test windowdrawing_tests.swift "$APP/WindowMenuNoise.swift"
 run_test toolrunner_tests.swift "$APP/ToolRunner.swift"

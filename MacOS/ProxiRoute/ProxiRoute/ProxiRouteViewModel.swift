@@ -49,6 +49,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private var extensionReady = false
     // the tunnel start is watched: macOS can stop it again at once without saying why (#282)
     private var tunnelStartPending = false
+    // The marks of a tunnel of the app that is coming up.
+    //
+    // A person who asks for the tunnel to be restarted twice must not get two
+    // tunnels: the second asking is answered with nothing to do while the
+    // tunnel is coming up.  The mark of a start is set before the app asks
+    // the system for the tunnel, because the asking is in more than one step
+    // - the preferences are loaded first - and in the window between the
+    // asking of it and the moment the attempt is begun, nothing else says
+    // that a start is on its way.
+    private let theTunnelThatIsComingUp = TheTunnelThatIsComingUp()
     private var tunnelWatchdog: DispatchWorkItem?
     private var tunnelFailureObserver: NSObjectProtocol?
     // The status of the tunnel is watched as long as the app watches the
@@ -2228,6 +2238,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
             if let error = error {
                 self.addLog("ERROR", L10n.f("Failed to load managers: %@", error.localizedDescription))
+                // The start did not go out: the tunnel is not coming up any
+                // more, and the person may ask for it again.
+                DispatchQueue.main.async { self.theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore() }
                 return
             }
 
@@ -2406,6 +2419,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     ///   it while the restart was on its way, and the tunnel is not started
     ///   again behind their back.
     func startProxy(isARestart: Bool = false) {
+        // The tunnel of the app is coming up: the app is asking the system for
+        // it, and it has not come up yet.
+        //
+        // The mark is set here, before the asking: the asking is in more than
+        // one step - the preferences are loaded first, and the attempt is
+        // begun in the answer of that - and in the window between the asking
+        // of the start and the moment the attempt is begun, a second asking
+        // of the person would ask for a second start of the tunnel.
+        theTunnelThatIsComingUp.aStartIsOnItsWayNow(
+            until: Date().addingTimeInterval(TheTunnelThatIsComingUp.theLimitOfTheStart))
         // The tunnel is wanted again, so the keeper must not fight the start
         // that is done here.
         tunnelStopRequested = false
@@ -4369,6 +4392,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func theTunnelIsUp(session: NETunnelProviderSession) {
         // The tunnel is up: the counter of the repairs goes back to
         // zero, and a repair that is on its way is not needed any more.
+        //
+        // The tunnel is not coming up any more: it is up.  The marks of a
+        // tunnel that is coming up are taken away, so that the person can ask
+        // for a restart again.
+        theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore()
         tunnelRepairAttempts = 0
         tunnelRepairInFlight = false
         // The order of the start is written down here, so that it can
@@ -4477,10 +4505,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
             if let loadError = loadError {
                 self.addLog("ERROR", L10n.f("Failed to reload preferences: %@", loadError.localizedDescription))
+                // The start did not go out: the tunnel is not coming up any
+                // more, and the person may ask for it again.
+                DispatchQueue.main.async { self.theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore() }
                 return
             }
 
-            guard let session = manager.connection as? NETunnelProviderSession else { return }
+            guard let session = manager.connection as? NETunnelProviderSession else {
+                // There is no session to ask: the start did not go out, and the
+                // tunnel is not coming up any more.
+                DispatchQueue.main.async { self.theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore() }
+                return
+            }
 
             // The person stopped the tunnel in the meantime - the app is going
             // away, or the switch was pressed. It is not started again behind
@@ -4627,13 +4663,22 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                             self.theListThatGoesInWithTheStart.theStartDidNotGoThrough()
                         }
                     }
-                    DispatchQueue.main.async { self.tunnelStartPending = false }
+                    DispatchQueue.main.async {
+                        self.tunnelStartPending = false
+                        // The start did not go through: the tunnel is not
+                        // coming up any more, and the person may ask for it
+                        // again.
+                        self.theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore()
+                    }
                     AppLog.write("rule sync restart: the tunnel did not start: \(error.localizedDescription)")
                     self.addLog("ERROR", L10n.f("Failed to start tunnel: %@", error.localizedDescription))
                 }
             }
             if !theTunnelWasStarted {
                 AppLog.write("rule sync restart: the tunnel was not started: the person stopped it")
+                // The person stopped the tunnel in the meantime: it is not
+                // coming up any more.
+                DispatchQueue.main.async { self.theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore() }
             }
         }
     }
@@ -4661,6 +4706,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     private func watchTunnelStart(session: NETunnelProviderSession, token: Int) {
         tunnelStartPending = true
+        // The attempt is begun: the start has thirty seconds to go through,
+        // the same limit the watch of the attempt gives it up on.  The mark of
+        // a tunnel that is coming up is given that limit again, so that it
+        // does not go away while the attempt is still on its way.
+        theTunnelThatIsComingUp.aStartIsOnItsWayNow(
+            until: Date().addingTimeInterval(TheTunnelThatIsComingUp.theLimitOfTheStart))
         tunnelWatchdog?.cancel()
         if let old = tunnelFailureObserver { NotificationCenter.default.removeObserver(old) }
         var sawConnecting = false
@@ -4709,6 +4760,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         guard tunnelStartPending else { return }
         tunnelStartPending = false
         tunnelWatchdog?.cancel()
+        // The start was given up on: the tunnel is not coming up any more, and
+        // the person may ask for it again.
+        theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore()
         // The start of the tunnel was given up on: no tunnel of it ever came
         // up, so nothing went in with it. A tunnel that the system brings up
         // later carries no list of the app, and the list is sent to it.
@@ -4905,6 +4959,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     func stopProxy(completion: (() -> Void)? = nil) {
         manualStop.stoppedByHand()
+        // The person stopped the tunnel: it is not coming up any more, and the
+        // person may ask for it to be started again.
+        theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore()
         stopTheTunnel(completion: { _, _ in completion?() })
     }
 
@@ -7078,11 +7135,25 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         addLog("INFO", L10n.t("The tunnel is restarted from the menu bar."))
         AppLog.write("the tunnel is restarted by the person, from the menu bar")
         manualStop.wantedAgain(isARestart: false)
+        // The tunnel of the app is coming up, and the question is asked about
+        // that: a start of it is on its way, or a restart of it that the
+        // person asked for is on its way.  The mark of the start of the
+        // attempt is asked as well, because it is set after the attempt is
+        // begun - the mark of the app is set before the start is asked of the
+        // system, and the mark of the attempt is set in the answer of the
+        // loading of the preferences.
         switch TunnelRestartByHand.decide(tunnelIsUp: tunnelSession != nil,
-                                          aStartIsOnItsWay: tunnelStartPending) {
+                                          theTunnelIsComingUp: theTunnelThatIsComingUp.isComingUp(at: Date())
+                                                           || tunnelStartPending) {
         case .startTheTunnel:
             startProxy()
         case .stopTheTunnelAndStartItAgain:
+            // The tunnel is coming up: it goes down and comes up again.  The
+            // mark of the restart is set here, so that a second click in the
+            // time of the stop and of the wait for the tunnel to be down is
+            // answered with nothing to do.
+            theTunnelThatIsComingUp.aRestartIsOnItsWayNow(
+                until: Date().addingTimeInterval(TheTunnelThatIsComingUp.theLimitOfTheStart))
             stopTheTunnelAndStartItAgain()
         case .nothingToDo:
             addLog("INFO", L10n.t("The tunnel is being started already."))
@@ -7111,8 +7182,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // start came after the stop and that start is the one that
                 // brings the tunnel up.  The tunnel is started again only
                 // when it is down and nobody is starting it.
-                if TunnelRestartByHand.decide(tunnelIsUp: self.tunnelSession != nil,
-                                              aStartIsOnItsWay: self.tunnelStartPending) == .startTheTunnel {
+                //
+                // The restart of the person is over - the stop did not go out
+                // - so its mark is taken away: the question below is about the
+                // tunnel and not about this restart.  The mark of a start is
+                // not touched: another start may be on its way.
+                self.theTunnelThatIsComingUp.theRestartIsOver()
+                if TunnelRestartByHand.theTunnelIsToBeStarted(tunnelIsUp: self.tunnelSession != nil,
+                                                             aStartIsOnItsWay: self.theTunnelThatIsComingUp.isAStartOnItsWay(at: Date())) {
                     // The start of a restart: it does not take away the mark
                     // of a stop by hand that came after the asking.
                     self.startProxy(isARestart: true)
@@ -7242,6 +7319,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             case .giveUp:
                 // The person stopped the tunnel: it is not started again behind
                 // their back, and there is nothing to say about it.
+                //
+                // The tunnel is not coming up any more: the restart gave up.
+                self.theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore()
                 guard !self.manualStop.isStopped else { return }
                 // The stop did not take and the tunnel is up: the traffic of
                 // the machine is proxied as it was. The app watches the tunnel

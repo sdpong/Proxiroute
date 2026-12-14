@@ -31,14 +31,27 @@ enum TunnelRestartByHand {
     ///     there - whether or not it takes the traffic over.  A tunnel that
     ///     is up and does not take the traffic over is the case this is
     ///     here for: a start alone would leave it as it is.
-    ///   - aStartIsOnItsWay: a start of the tunnel has been asked for, and
-    ///     the tunnel of it did not come up yet.
-    static func decide(tunnelIsUp: Bool, aStartIsOnItsWay: Bool) -> Decision {
-        // A start that is on its way is not overtaken: the tunnel of that
+    ///   - theTunnelIsComingUp: the tunnel of the app is not up, and it is
+    ///     coming up: a start of it is on its way, or a restart of it that the
+    ///     person asked for is on its way.  The person is asking for something
+    ///     that is already on its way, so nothing is done: a second start
+    ///     would be a second tunnel.
+    static func decide(tunnelIsUp: Bool, theTunnelIsComingUp: Bool) -> Decision {
+        // A tunnel that is coming up is not overtaken: the tunnel of that
         // start is the tunnel that is coming up, and a second start would
         // be a second tunnel.
-        if aStartIsOnItsWay { return .nothingToDo }
+        if theTunnelIsComingUp { return .nothingToDo }
         if tunnelIsUp { return .stopTheTunnelAndStartItAgain }
         return .startTheTunnel
+    }
+
+    /// Whether the tunnel is to be started: it is down, and no start of it has
+    /// been asked of the system.
+    ///
+    /// This is the question of a restart and not the question of the person:
+    /// the restart of the person is on its way, and its mark says nothing
+    /// about whether a start has been asked of the system.
+    static func theTunnelIsToBeStarted(tunnelIsUp: Bool, aStartIsOnItsWay: Bool) -> Bool {
+        return !tunnelIsUp && !aStartIsOnItsWay
     }
 }
