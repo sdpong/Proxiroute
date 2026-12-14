@@ -105,6 +105,13 @@ final class FakeSocks5TCPServer {
     // asked at the same time as it when the two roads run together, so a
     // slow answer over udp is beaten by the answer over tcp and thrown away.
     private let slowUDP: Bool
+    // how long the road over udp is slow, in seconds
+    //
+    // The default is the delay of the old test: seven hundred milliseconds,
+    // which is more than the six hundred milliseconds the road waits for a
+    // pair. A test that wants the road over udp to answer has to say how long
+    // it is slow, and not lean on that margin.
+    private let udpDelay: Double
     // whether the udp road answers at all
     private var answersUDP = false
 
@@ -113,6 +120,13 @@ final class FakeSocks5TCPServer {
     private var associates = 0
     private var authSeen = false
     private var askedOverTCP: [String] = []
+    // the places the questions over udp were sent to
+    //
+    // The header of a datagram of socks5 carries the place it is for: four
+    // bytes of address and two of port, when the address is a number. The
+    // tunnel says where it was opened to; this says where every datagram of
+    // the road over udp was sent.
+    private var askedOverUDP: [String] = []
     // how many questions came in over udp
     //
     // This is how a test knows that a question was not asked: an answer that
@@ -121,12 +135,13 @@ final class FakeSocks5TCPServer {
     private var udpQuestions = 0
 
     init(refuseTunnel: Bool = false, wrongId: Bool = false, needsAuth: Bool = false,
-         silentTunnel: Bool = false, slowUDP: Bool = false) {
+         silentTunnel: Bool = false, slowUDP: Bool = false, udpDelay: Double = 0.7) {
         self.refuseTunnel = refuseTunnel
         self.wrongId = wrongId
         self.needsAuth = needsAuth
         self.silentTunnel = silentTunnel
         self.slowUDP = slowUDP
+        self.udpDelay = udpDelay
     }
 
     // the port the server listens on
@@ -142,6 +157,8 @@ final class FakeSocks5TCPServer {
     var sawAuth: Bool { lock.lock(); defer { lock.unlock() }; return authSeen }
     // the places the tunnels were opened to
     var tunnelDestinations: [String] { lock.lock(); defer { lock.unlock() }; return askedOverTCP }
+    // the places the questions over udp were sent to, as "address:port"
+    var udpDestinations: [String] { lock.lock(); defer { lock.unlock() }; return askedOverUDP }
 
     // whether the udp road answers
     func setAnswersUDP(_ value: Bool) {
@@ -357,6 +374,11 @@ final class FakeSocks5TCPServer {
                 lock.lock()
                 let silent = !answersUDP
                 udpQuestions += 1
+                // the place the datagram is for is in its header: four bytes
+                // of address and two of port, when the address is a number
+                if buffer[3] == 0x01 {
+                    askedOverUDP.append("\(buffer[4]).\(buffer[5]).\(buffer[6]).\(buffer[7]):\((Int(buffer[8]) << 8) | Int(buffer[9]))")
+                }
                 lock.unlock()
                 // the question is swallowed: this is the road that loses
                 // packets, and the test wants it to stay quiet
@@ -375,8 +397,13 @@ final class FakeSocks5TCPServer {
                         // The wait is on a thread of its own, so that the
                         // loop of the datagrams goes on while the answer is on
                         // its way.
+                        //
+                        // The delay is taken out here, before the thread is
+                        // made: the thread holds the server weakly, and the
+                        // delay is a number of the server.
+                        let delay = udpDelay
                         Thread.detachNewThread { [weak self] in
-                            Thread.sleep(forTimeInterval: 0.7)
+                            Thread.sleep(forTimeInterval: delay)
                             guard let self, self.isRunning else { return }
                             var target = source
                             withUnsafePointer(to: &target) { pointer in
@@ -1056,6 +1083,472 @@ if lateServer.start() {
 } else {
     t("the server of the test starts", false)
 }
+
+// MARK: - the resolvers that are not asked over tcp through the relay
+
+// The resolvers that can be reached from this machine are asked from here,
+// over tls, and they are not asked over tcp through the relay as well: the
+// list of the road over tcp is made by RemoteDNS.resolversOverTCP.
+//
+// The road over udp is not on that list: it asks every resolver of the
+// policy. On the eleventh of December 2026, through the relay of
+// 127.0.0.1:9991, over udp, one destination at a time, fifteen times each,
+// 223.5.5.5 answered every time: 12.5 and 14.3 milliseconds by the middle
+// (10.8 to 30.5) for a name the resolver has in front of it, and it was the
+// fastest of the group (8.8.8.8 43.5 and 47.0, 1.1.1.1 42.7 and 44.8).
+//
+// The name of that question matters, and it was measured the same day: for a
+// name the resolver has to look up, 223.5.5.5 answered every time as well, in
+// 174.7 milliseconds by the middle (156.2 to 238.6), and it was the slowest of
+// them by the middle (8.8.8.8 54.2, 1.1.1.1 52.7). The road over udp asks
+// two pairs at a time and takes the first answer, so a slow pair does not
+// make a name slow.
+//
+// Two things could go wrong with that list. A pair that answers could be
+// crossed out - the rule would be too wide - and a pair that is crossed out
+// could still be asked - the rule would not be used at all. Both are looked
+// at here: the list itself, and the two roads that really ask.
+
+// the list
+let listOfFour: [(host: String, port: UInt16)] = [("223.5.5.5", 53), ("8.8.8.8", 53),
+                                                   ("1.1.1.1", 53), ("9.9.9.9", 53)]
+let ofFour = RemoteDNS.resolversOverTCP(listOfFour)
+t("the resolver that is asked from here is not asked over tcp through the relay",
+  !ofFour.asked.contains { $0.host == "223.5.5.5" })
+t("the resolvers that can only be reached through the proxy are asked, in their order",
+  ofFour.asked.map { $0.host } == ["8.8.8.8", "1.1.1.1", "9.9.9.9"])
+t("the resolver that was left out is said",
+  ofFour.leftOut == ["223.5.5.5"])
+
+// a list that would be emptied is not emptied
+let listOfDirect: [(host: String, port: UInt16)] = [("223.5.5.5", 53), ("223.6.6.6", 53),
+                                                     ("1.12.12.12", 53)]
+let ofDirect = RemoteDNS.resolversOverTCP(listOfDirect)
+t("a list of nothing but resolvers of this kind keeps the road over tcp",
+  ofDirect.asked.map { $0.host } == ["223.5.5.5", "223.6.6.6", "1.12.12.12"])
+t("nothing is said to be left out when the road is kept",
+  ofDirect.leftOut.isEmpty)
+
+// another port: nothing was measured about it, and a pair that may answer is
+// not crossed out
+let listOfOtherPort: [(host: String, port: UInt16)] = [("223.5.5.5", 5353), ("8.8.8.8", 53)]
+let ofOtherPort = RemoteDNS.resolversOverTCP(listOfOtherPort)
+t("a resolver of this kind on another port is asked",
+  ofOtherPort.asked.map { $0.host } == ["223.5.5.5", "8.8.8.8"])
+t("the port of the one that is asked is kept",
+  ofOtherPort.asked.first?.port == 5353)
+t("nothing is left out when the port is not 53",
+  ofOtherPort.leftOut.isEmpty)
+
+// the rule is about the ones that can be reached from here, and not about
+// everything that speaks tls
+let listOfKnown: [(host: String, port: UInt16)] = [("1.12.12.13", 53), ("119.29.29.29", 53)]
+let ofKnown = RemoteDNS.resolversOverTCP(listOfKnown)
+t("a resolver that speaks tls and is not of this kind is asked",
+  ofKnown.asked.count == 2 && ofKnown.leftOut.isEmpty)
+
+// one of each kind
+let listOfBoth: [(host: String, port: UInt16)] = [("223.6.6.6", 53), ("9.9.9.9", 53)]
+let ofBoth = RemoteDNS.resolversOverTCP(listOfBoth)
+t("with one resolver of each kind, the one of this kind is left out",
+  ofBoth.asked.map { $0.host } == ["9.9.9.9"] && ofBoth.leftOut == ["223.6.6.6"])
+
+// the roads themselves: the pairs that are really asked
+let crossed = FakeSocks5TCPServer()
+if crossed.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["223.5.5.5", "127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(crossed.listenPort),
+                                "username": "",
+                                "password": ""]])
+    DNSPairBook.reset()
+    crossed.setAnswersUDP(false)
+    let answerOfCrossed = RemoteDNS.answer(query: question(0x4741), name: "crossed.example.com", policy: policy)
+    t("the name is answered by the resolver that is asked", answerOfCrossed != nil)
+    // the road over udp asks every resolver of the policy: it is the road
+    // that was measured answering
+    t("the road over udp asked the resolver that is crossed out on the road over tcp",
+      crossed.udpDestinations.contains { $0.hasPrefix("223.5.5.5:") })
+    t("the road over udp asked the resolver that is left",
+      crossed.udpDestinations.contains { $0.hasPrefix("127.0.0.1:") })
+    // and the road over tcp does not ask the one that is crossed out
+    t("the road over tcp opened a tunnel to the resolver that is left only",
+      crossed.tunnelDestinations == ["127.0.0.1"])
+    DNSPairBook.reset()
+    crossed.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// the road over udp answers: the resolver that is crossed out on the road
+// over tcp is asked, and the name is answered without the road over tcp
+let udpOne = FakeSocks5TCPServer()
+if udpOne.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["223.5.5.5"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(udpOne.listenPort),
+                                "username": "",
+                                "password": ""]])
+    DNSPairBook.reset()
+    udpOne.setAnswersUDP(true)
+    let answerOfUDP = RemoteDNS.answer(query: question(0x5544), name: "udp.example.com", policy: policy)
+    t("the name is answered over udp", answerOfUDP != nil)
+    t("the road over udp asked the resolver that is crossed out over tcp, and the name was answered",
+      udpOne.udpDestinations.contains { $0.hasPrefix("223.5.5.5:") })
+    t("the road over tcp was not asked at all", udpOne.tunnelDestinations.isEmpty)
+    DNSPairBook.reset()
+    udpOne.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// a policy that names nothing but the resolvers of this kind keeps the road
+// over tcp: the list of the road over tcp is not emptied
+let onlyOne = FakeSocks5TCPServer()
+if onlyOne.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["223.5.5.5"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(onlyOne.listenPort),
+                                "username": "",
+                                "password": ""]])
+    DNSPairBook.reset()
+    onlyOne.setAnswersUDP(false)
+    _ = RemoteDNS.answer(query: question(0x6655), name: "onlyone.example.com", policy: policy)
+    t("the road over tcp kept the resolver that would have been left out",
+      onlyOne.tunnelDestinations == ["223.5.5.5"])
+    DNSPairBook.reset()
+    onlyOne.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// MARK: - the times of the answers
+
+// The product says how long a name waited for its answer, and how long each
+// pair was in the air.
+//
+// Before, it said how many questions went out and how many were answered,
+// and nothing about how long they took: every measurement of "how much did
+// the name wait" had to be made from outside, with a ruler of its own. The
+// book of the times is what the product can say about itself.
+//
+// The wording of the line is in one place, so that it is said the same way
+// every time and so that it can be read here.
+t("the line of a pair that answered says how long it was in the air",
+  RemoteDNS.pairOutcome(milliseconds: 30, answered: true) == "answered in 30 ms")
+t("the line of a pair that did not answer is not the line of a slow pair",
+  RemoteDNS.pairOutcome(milliseconds: 1200, answered: false) == "did not answer in 1200 ms")
+
+// The wait of the name is written down by the thread that asked, after it has
+// woken the thread that waits for the answer. The test waits for it instead
+// of guessing how long that takes.
+//
+// A pair of an earlier block of this file can still be in the air when this
+// block runs, and it can write its own time into the book when it gives up.
+// The book is therefore emptied here, and the times are looked for and not
+// counted.
+func nameWaitAtLeast(_ wanted: Int, within seconds: TimeInterval) -> Bool {
+    let until = Date().addingTimeInterval(seconds)
+    while Date() < until {
+        if DNSAnswerTimes.shared.nameWaits().contains(where: { $0 >= wanted }) { return true }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return false
+}
+
+// The times of the pairs are written down by the threads that asked, one
+// after the other. The test waits for them instead of guessing how long that
+// takes.
+func pairTimesAtLeast(_ wanted: Int, within seconds: TimeInterval)
+    -> [(pair: String, milliseconds: Int, answered: Bool)] {
+    let until = Date().addingTimeInterval(seconds)
+    while Date() < until {
+        let times = DNSAnswerTimes.shared.pairTimes()
+        if times.count >= wanted { return times }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return DNSAnswerTimes.shared.pairTimes()
+}
+
+// A pair that answers late: the name waits for it, and both numbers say so.
+//
+// The road over udp of this server waits a quarter of a second before it
+// answers, so the name and the pair have to be at least that long. A number
+// that was taken at the wrong moment would be short, and this is what says
+// that it was not.
+//
+// The delay is a quarter of a second and not the seven hundred milliseconds of
+// the old test on purpose: the road over udp waits six hundred milliseconds
+// for a pair, so a delay of seven hundred leaves a hundred milliseconds of
+// margin, and a machine that is busy for once takes it away.
+DNSAnswerTimes.shared.reset()
+DNSPairBook.reset()
+let timed = FakeSocks5TCPServer(slowUDP: true, udpDelay: 0.25)
+if timed.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    // four resolvers on purpose: the pairs of a name are asked two at a time,
+    // and the road over udp waits six hundred milliseconds for a pair before
+    // it asks the next one. A server that answers after seven hundred
+    // milliseconds is therefore answered in the second round, and the name is
+    // answered over udp. With one round only, the road over udp would give up
+    // and the road over tcp would answer the name.
+    policy.remoteResolvers = ["127.0.0.1:53", "1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(timed.listenPort),
+                                "username": "",
+                                "password": ""]])
+    timed.setAnswersUDP(true)
+    var timedRoad = ""
+    let answerOfTimed = RemoteDNS.answer(query: question(0x7469), name: "timed.example.com", policy: policy, onTheRoad: { timedRoad = $0.label })
+    t("the name that waited is answered", answerOfTimed != nil)
+    t("the name came over the road over udp", timedRoad == "over udp")
+    t("the time the name waited was written down", nameWaitAtLeast(250, within: 3))
+    let timesOfThePairs = pairTimesAtLeast(2, within: 3)
+    t("the times of the pairs were written down", timesOfThePairs.count >= 2)
+    t("the pair that answered was in the air for a long time",
+      timesOfThePairs.contains { $0.answered && $0.milliseconds >= 250 })
+    DNSAnswerTimes.shared.reset()
+    DNSPairBook.reset()
+    timed.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// MARK: - the times of the answers on the road over tcp
+
+// The road over tcp is the fallback of the road over udp: it is asked only for
+// the names that the road over udp gave up on. Its times are written down as
+// well - and that is how one can tell from the product whether the relay can
+// answer over tcp or not.
+//
+// The two roads are told apart by the label of the pair: the pair of the road
+// over tcp has "over tcp" behind it.
+//
+// The server of these tests is quiet over udp, so that the name goes to the
+// road over tcp; and it either answers over tcp or it does not.
+
+let tcpQuiet = FakeSocks5TCPServer(silentTunnel: true)
+if tcpQuiet.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    // two resolvers: the one that is asked from here is left out of the road
+    // over tcp, the other one is only reached through the proxy
+    policy.remoteResolvers = ["223.5.5.5", "127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(tcpQuiet.listenPort),
+                                "username": "",
+                                "password": ""]])
+    DNSPairBook.reset()
+    DNSAnswerTimes.shared.reset()
+    // the road over udp says nothing: the name goes to the road over tcp
+    tcpQuiet.setAnswersUDP(false)
+    let answerOfQuiet = RemoteDNS.answer(query: question(0x7463), name: "tcpquiet.example.com", policy: policy)
+    t("the name is not answered when the relay does not answer over tcp",
+      answerOfQuiet == nil)
+    t("the road over tcp asked the resolver that is not crossed out",
+      tcpQuiet.tunnelDestinations == ["127.0.0.1"])
+    let timesOfQuiet = DNSAnswerTimes.shared.pairTimes()
+    t("the pair of the road over tcp did not answer",
+      timesOfQuiet.contains { $0.pair.contains("over tcp") && !$0.answered })
+    t("the time of the pair of the road over tcp was written down",
+      timesOfQuiet.contains { $0.pair.contains("over tcp") && $0.milliseconds > 0 })
+    t("the name did not wait for an answer that did not come",
+      DNSAnswerTimes.shared.nameWaits().isEmpty)
+    DNSAnswerTimes.shared.reset()
+    DNSPairBook.reset()
+    tcpQuiet.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+let tcpAnswers = FakeSocks5TCPServer()
+if tcpAnswers.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    policy.remoteResolvers = ["223.5.5.5", "127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(tcpAnswers.listenPort),
+                                "username": "",
+                                "password": ""]])
+    DNSPairBook.reset()
+    DNSAnswerTimes.shared.reset()
+    tcpAnswers.setAnswersUDP(false)
+    var roadOfTCP = ""
+    let answerOfTCP = RemoteDNS.answer(query: question(0x7464), name: "tcpanswers.example.com", policy: policy, onTheRoad: { roadOfTCP = $0.label })
+    t("the name is answered over tcp", answerOfTCP != nil)
+    t("the road that answered is the road over tcp", roadOfTCP == "over tcp")
+    t("the road over tcp asked the resolver that is not crossed out",
+      tcpAnswers.tunnelDestinations == ["127.0.0.1"])
+    let timesOfTCP = DNSAnswerTimes.shared.pairTimes()
+    t("the pair of the road over tcp answered",
+      timesOfTCP.contains { $0.pair.contains("over tcp") && $0.answered })
+    // The name waited for the road over udp first: that road is given one
+    // slice of six hundred milliseconds per batch of pairs, and the road over
+    // tcp is asked when that slice is over. There is one batch here, so the
+    // name waited six hundred milliseconds before the road over tcp was asked.
+    let waitsOfTCP = DNSAnswerTimes.shared.nameWaits()
+    t("the name waited for the road over tcp",
+      waitsOfTCP.contains { $0 >= 500 })
+    DNSAnswerTimes.shared.reset()
+    DNSPairBook.reset()
+    tcpAnswers.stop()
+} else {
+    t("the server of the test starts", false)
+}
+
+// MARK: - the budget of the name and the second server
+
+// The road over tcp asks the servers one after the other, and the ask of the
+// first one takes what is left of the budget of the name.
+//
+// When the resolver says nothing, that ask takes the whole of what is left -
+// and the second server is never asked.
+//
+// How much is left depends on the number of the pairs of the road over udp:
+// the pairs are asked two at a time, and the road over udp waits six hundred
+// milliseconds for a batch. A policy with one resolver and two servers has two
+// pairs, so the road over udp is done after one batch, and the road over tcp
+// has more than the budget of one ask left - and the second server is asked.
+//
+// A policy with two resolvers and two servers has four pairs, so the road over
+// udp uses its whole window of one second and two tenths, and the road over
+// tcp has exactly the budget of one ask left - which the first server takes.
+//
+// This is what was measured on the eleventh of December 2026 (round 127): with
+// two resolvers that do not answer, the second server was asked over tcp in
+// none of the nine questions that could be told apart; with one resolver it
+// was asked in two of the four.
+//
+// The two servers are asked in the order of their labels, so the one of
+// 127.0.0.1 is asked first.
+
+// The times of the pairs of the road over tcp are written down by the thread
+// that asked, and the name can be given up before that thread is done: the
+// road over tcp stops at the budget of the name and does not wait for the
+// thread that is still in the air.
+//
+// The test waits for the times instead of guessing how long that takes.
+func overTCPPairTimes(within seconds: TimeInterval)
+    -> [(pair: String, milliseconds: Int, answered: Bool)] {
+    let until = Date().addingTimeInterval(seconds)
+    while Date() < until {
+        let times = DNSAnswerTimes.shared.pairTimes().filter { $0.pair.contains("over tcp") }
+        if !times.isEmpty { return times }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return DNSAnswerTimes.shared.pairTimes().filter { $0.pair.contains("over tcp") }
+}
+
+let budgetOne = FakeSocks5TCPServer(silentTunnel: true)
+let budgetOneSecond = FakeSocks5TCPServer(silentTunnel: true)
+if budgetOne.start(), budgetOneSecond.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    // one resolver: two pairs, and the road over udp is done after one batch
+    policy.remoteResolvers = ["127.0.0.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(budgetOne.listenPort),
+                                "username": "",
+                                "password": ""],
+                               ["host": "localhost",
+                                "port": Int(budgetOneSecond.listenPort),
+                                "username": "",
+                                "password": ""]])
+    budgetOne.setAnswersUDP(false)
+    budgetOneSecond.setAnswersUDP(false)
+    DNSPairBook.reset()
+    DNSAnswerTimes.shared.reset()
+    let answerOfBudgetOne = RemoteDNS.answer(query: question(0x7465), name: "budgetone.example.com", policy: policy)
+    t("the name with one resolver is not answered when no server answers over tcp",
+      answerOfBudgetOne == nil)
+    let timesOfBudgetOne = overTCPPairTimes(within: 2)
+    t("the ask of the first server took the whole of the budget of one ask",
+      timesOfBudgetOne.contains { $0.milliseconds >= 1200 })
+    // A moment of waiting: a tunnel that is opened late is a tunnel that is
+    // opened, and the test has to see it.
+    Thread.sleep(forTimeInterval: 0.3)
+    t("the first server was asked over tcp", budgetOne.tunnelCount >= 1)
+    t("the second server was asked over tcp: the budget of the name was left",
+      budgetOneSecond.tunnelCount >= 1)
+    DNSAnswerTimes.shared.reset()
+    DNSPairBook.reset()
+    budgetOne.stop()
+    budgetOneSecond.stop()
+} else {
+    t("the servers of the test start", false)
+}
+
+let budgetTwo = FakeSocks5TCPServer(silentTunnel: true)
+let budgetTwoSecond = FakeSocks5TCPServer(silentTunnel: true)
+if budgetTwo.start(), budgetTwoSecond.start() {
+    var policy = DNSPolicy()
+    policy.mode = .remote
+    // two resolvers: four pairs, and the road over udp uses its whole window
+    policy.remoteResolvers = ["127.0.0.1:53", "1.1.1.1:53"]
+    DNSRelayStore.shared.set([["host": "127.0.0.1",
+                                "port": Int(budgetTwo.listenPort),
+                                "username": "",
+                                "password": ""],
+                               ["host": "localhost",
+                                "port": Int(budgetTwoSecond.listenPort),
+                                "username": "",
+                                "password": ""]])
+    budgetTwo.setAnswersUDP(false)
+    budgetTwoSecond.setAnswersUDP(false)
+    DNSPairBook.reset()
+    DNSAnswerTimes.shared.reset()
+    let answerOfBudgetTwo = RemoteDNS.answer(query: question(0x7466), name: "budgettwo.example.com", policy: policy)
+    t("the name with two resolvers is not answered when no server answers over tcp",
+      answerOfBudgetTwo == nil)
+    let timesOfBudgetTwo = overTCPPairTimes(within: 2)
+    t("the ask of the first server took all that was left of the budget of the name",
+      timesOfBudgetTwo.contains { $0.milliseconds >= 1200 })
+    // A moment of waiting: a tunnel that is opened late is a tunnel that is
+    // opened, and the test has to see it.
+    Thread.sleep(forTimeInterval: 0.3)
+    t("the first server was asked over tcp when the policy has two resolvers",
+      budgetTwo.tunnelCount >= 1)
+    t("the second server was not asked over tcp: the budget of the name was over",
+      budgetTwoSecond.tunnelCount == 0)
+    DNSAnswerTimes.shared.reset()
+    DNSPairBook.reset()
+    budgetTwo.stop()
+    budgetTwoSecond.stop()
+} else {
+    t("the servers of the test start", false)
+}
+
+// The three parts of the mechanism, as they are written in the source.
+//
+// The road over tcp is the only place where the road over tcp is asked, and it
+// asks the servers one after the other. The ask of a server takes what is
+// left of the budget of the name, and not more than the budget of one ask.
+// And when the budget of the name is over, the road stops - before it looks at
+// the next server.
+
+let theRoadOverTCP = remoteSource.range(of: "private static func askOverTCP")
+var theTextOfTheRoad = ""
+if let at = theRoadOverTCP {
+    theTextOfTheRoad = String(remoteSource[at.lowerBound...])
+}
+t("the road over tcp asks the servers one after the other",
+  theTextOfTheRoad.contains("for server in known + unknown"))
+t("the ask of a server over tcp takes what is left of the budget of the name",
+  theTextOfTheRoad.contains("timeout: min(RemoteDNS.tcpBudget, leftForThisServer)"))
+let theLoopOfTheServers = theTextOfTheRoad.range(of: "for server in known + unknown")
+let theStopOfTheRoad = theTextOfTheRoad.range(of: "if Date() >= deadline { return }")
+let theLeftAlone = theTextOfTheRoad.range(of: "if RemoteDNS.isPaused(server) { continue }")
+t("the road over tcp stops at the budget of the name before it looks at the next server",
+  theLoopOfTheServers != nil && theStopOfTheRoad != nil && theLeftAlone != nil
+    && theLoopOfTheServers!.lowerBound < theStopOfTheRoad!.lowerBound
+    && theStopOfTheRoad!.lowerBound < theLeftAlone!.lowerBound)
 
 if fails > 0 {
     print("socks5 dns tests: \(fails) FAILED")

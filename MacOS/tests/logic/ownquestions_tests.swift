@@ -138,8 +138,15 @@ let remoteCallsAboutAName = remoteCalls.filter(writesAboutAName)
 // relay has a width now, and it has two places where a question goes in, and
 // a question that does not fit in is not asked at all - the line that says so
 // is about the name of the question.
+//
+// And two more since then: the road says how long a pair was in the air, and
+// how long the name waited for its answer. Both of them are about the name of
+// the question, and both of them give the name to the gate.
+//
+// And two more again: the road over tcp says the same two things about the
+// pairs it asks, and about the name that one of them answered.
 t("the calls that write about a name were found",
-  providerCallsAboutAName.count >= 15 && remoteCallsAboutAName.count == 7)
+  providerCallsAboutAName.count >= 15 && remoteCallsAboutAName.count == 11)
 
 let providerCallsWithoutTheGate = providerCallsAboutAName.filter { !$0.contains("about:") }
 let remoteCallsWithoutTheGate = remoteCallsAboutAName.filter { !$0.contains("about:") }

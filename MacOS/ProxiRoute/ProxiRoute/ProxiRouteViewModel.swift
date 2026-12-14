@@ -7061,6 +7061,69 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
     }
 
+    // The tunnel is restarted by the person, from the menu bar.
+    //
+    // The window says that the traffic of this machine is not proxied, and
+    // the tunnel of the app is not always the tunnel that takes the traffic
+    // over: it may be up while the extension does not answer it.  A start
+    // alone would not change that, because the tunnel that is up is the one
+    // that does not work.  So the tunnel goes down first, and it comes up
+    // again when it says that it is down.
+    //
+    // The mark of a stop by hand is taken away: the person is asking for the
+    // tunnel to be up, and this asking is later than a stop that the person
+    // made before.  The restart of the rule sync does not do that: there
+    // the person has not asked for anything.
+    func restartTheTunnelByHand() {
+        addLog("INFO", L10n.t("The tunnel is restarted from the menu bar."))
+        AppLog.write("the tunnel is restarted by the person, from the menu bar")
+        manualStop.wantedAgain(isARestart: false)
+        switch TunnelRestartByHand.decide(tunnelIsUp: tunnelSession != nil,
+                                          aStartIsOnItsWay: tunnelStartPending) {
+        case .startTheTunnel:
+            startProxy()
+        case .stopTheTunnelAndStartItAgain:
+            stopTheTunnelAndStartItAgain()
+        case .nothingToDo:
+            addLog("INFO", L10n.t("The tunnel is being started already."))
+        }
+    }
+
+    // The tunnel goes down, and it comes up again when it says that it is
+    // down.
+    //
+    // The rules are not cleared here: the tunnel comes up again with the
+    // list of the rules of right now, and the table of the extension is
+    // replaced in one step when it comes up.  A clear in between empties
+    // the table of the extension while the tunnel is still up, and the
+    // traffic that arrives in that time matches nothing and goes straight
+    // out.
+    //
+    // The start waits for the tunnel to say that it is down: a tunnel that
+    // is started while the old one is still going down is a tunnel that
+    // stays down.
+    private func stopTheTunnelAndStartItAgain() {
+        let session = tunnelSession
+        stopTheTunnel(clearsTheRules: false) { [weak self] theStopWasIssued, theStopThatWasAskedFor in
+            guard let self = self else { return }
+            guard theStopWasIssued, let theStopThatWasAskedFor else {
+                // The stop did not go out: the tunnel was down already, or a
+                // start came after the stop and that start is the one that
+                // brings the tunnel up.  The tunnel is started again only
+                // when it is down and nobody is starting it.
+                if TunnelRestartByHand.decide(tunnelIsUp: self.tunnelSession != nil,
+                                              aStartIsOnItsWay: self.tunnelStartPending) == .startTheTunnel {
+                    // The start of a restart: it does not take away the mark
+                    // of a stop by hand that came after the asking.
+                    self.startProxy(isARestart: true)
+                }
+                return
+            }
+            AppLog.write("menu restart: the tunnel was asked to stop, the wait for it to be down begins")
+            self.startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)
+        }
+    }
+
     private func restartTunnelNow() {
         // The tunnel was stopped by hand in the meantime - the app is going
         // away, or the person stopped it. It is not started again behind the

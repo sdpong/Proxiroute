@@ -866,6 +866,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // the line is found again when the menu is built again
         state.representedObject = "state"
         menu.addItem(state)
+        // The tunnel is restarted from here.  The window may say that the
+        // traffic of this machine is not proxied - the tunnel of the app can
+        // be up while the extension does not answer it - and the way to give
+        // the proxy back is a restart of the tunnel.  It is in the menu bar
+        // because that is where the app is when the window is closed.
+        let restart = NSMenuItem(title: L10n.t("Restart the Tunnel"),
+                                 action: #selector(restartTheTunnel),
+                                 keyEquivalent: "")
+        restart.target = self
+        menu.addItem(restart)
         menu.addItem(.separator())
         // the same setting as in the settings of the window, so that it can be
         // reached when the window is closed and the app only lives in the
@@ -917,6 +927,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     @objc private func toggleKeepProxyRunning() {
         UserDefaults.standard.set(!keepProxyRunningInBackground, forKey: "keepProxyRunningInBackground")
+    }
+
+    // The tunnel is restarted by the person.
+    //
+    // The view model is empty only when the app could not start at all, and
+    // then there is no tunnel to restart.
+    @objc private func restartTheTunnel() {
+        AppDelegate.viewModel?.restartTheTunnelByHand()
     }
 
     // The window comes back, and it shows the tab with the settings. The

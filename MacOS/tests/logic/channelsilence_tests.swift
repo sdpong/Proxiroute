@@ -1784,8 +1784,19 @@ if let theOvertaken = theWaitForTheTunnelToBeDown.range(of: "if theWaitWasOverta
 }
 check(theWaitForTheTunnelToBeDown.contains("self.channelSilence.theSessionThatSaidItIsUp == ObjectIdentifier(session)"),
       "the watch is put back only on the tunnel of the session the wait was about, and not on a tunnel of another start that took over")
-check(times("startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)", in: viewModel) == 2,
-      "both callers hand the wait the one value that was captured when the stop was asked for")
+// There are three callers of the wait now: the one of the new level of the
+// log, the one of the rule sync, and the one of the restart that the person
+// asks for in the menu bar.  Every one of them hands the wait the one value
+// that was captured when the stop was asked for.
+//
+// The number of all the callers is counted as well: a caller that handed
+// the wait something else would not be counted by the text above, so the
+// count of the callers alone would not say that it is the only other one.
+check(times("startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)", in: viewModel) == 3,
+      "all three callers hand the wait the one value that was captured when the stop was asked for")
+check(times("self.startTheTunnelWhenItIsDown(", in: viewModel) == 3
+      && times("private func startTheTunnelWhenItIsDown(", in: viewModel) == 1,
+      "the wait has three callers and one definition, and no other call of it")
 
 // The rule sync of the start of the tunnel is asked where the tunnel is said
 // to be up: the row and the list before the message, and the line of the
@@ -1922,8 +1933,8 @@ check(!theRowBranch.contains("ruleSyncAnswerDeadline") && !theTunnelIsUp.contain
 // The way the rules go in when the channel is silent is the restart of the
 // tunnel, and it is still wired the way it was.
 let theRestart = between(viewModel, "private func restartTunnelNow()", "private func startTheTunnelWhenItIsDown(")
-check(times("self.startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)", in: viewModel) == 2,
-      "the restart still starts the tunnel again when the old one is down, bound to the stop that was asked for")
+check(times("self.startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)", in: viewModel) == 3,
+      "the restarts still start the tunnel again when the old one is down, bound to the stop that was asked for")
 check(viewModel.contains("stopTheTunnel(clearsTheRules: false)"),
       "the restart still does not clear the table of the extension on its way")
 

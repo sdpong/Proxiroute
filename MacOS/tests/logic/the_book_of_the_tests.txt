@@ -15,7 +15,7 @@ applog_tests.swift 1 23bbc8ed4415a90b
 chain_tests.swift 26 03050919b1891f35
 chainhealth_tests.swift 15 840f9815374e3328
 chainstorage_tests.swift 16 7e8da7980629e295
-channelsilence_tests.swift 377 b12f11e692cbdf01
+channelsilence_tests.swift 378 8b0fa9f0acaeab2a
 cli_tests.swift 127 0f27e4cf382fec04
 configurationremoved_tests.swift 12 c22789949d2d0ddb
 darknesswitness_tests.swift 40 dcca9fe85b752fc1
@@ -96,7 +96,7 @@ helperquestions_tests.swift 49 f4e9aeee9e077a27
 installedextension_tests.swift 39 a636a0a1b01a279a
 interfacelist_tests.swift 11 f2f9fcf063589d19
 ipv6_tests.swift 25 28a2ce91092d971f
-l10n_tests.swift 15 47838a5372d44c5c
+l10n_tests.swift 15 5fcfc8e633372ecc
 liveflow_tests.swift 30 2d6895590768b3bd
 liveflowrows_tests.swift 20 84f7b7283d36fa0a
 localaddress_tests.swift 46 83fa4e64165587ff
@@ -106,6 +106,7 @@ loginstart_tests.swift 38 6eaec727c9076e4a
 loglevel_tests.swift 56 74bcf81b45452e3f
 matcher_tests.swift 70 c3c51870a8f254d0
 menu_tests.swift 34 13889dd779441ce9
+menubarrestart_tests.swift 49 3bf232fbe73c19b2
 ownquestions_tests.swift 43 7e4aba760477c168
 ppx_tests.swift 57 e8f1030f4238df18
 probeoff_tests.swift 62 ea246bfcf7dac53b
@@ -134,7 +135,7 @@ runtimemode_tests.swift 9 755d54349c227f6e
 signature_tests.swift 22 a6ba5101d6d4064e
 sockettimeout_tests.swift 46 79dacb0224e01c4a
 socks4_tests.swift 28 591b66adf2eae538
-socks5dns_tests.swift 115 72e1aae5ecf81edf
+socks5dns_tests.swift 169 07c7498ffdf49adf
 socks5relay_tests.swift 58 6b880cb6fb95e7e1
 toolrunner_tests.swift 14 11aa9de236723ddd
 trafficmerge_tests.swift 44 5dae56b5630355af

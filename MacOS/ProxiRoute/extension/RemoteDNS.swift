@@ -246,6 +246,78 @@ final class DNSQueueBook {
     }
 }
 
+// The times of the answers.
+//
+// Two numbers are kept apart, because they are two different things:
+// the time a name waited for its answer (the time the program really waited)
+// and the time a pair was in the air (one relay and one resolver, asked on
+// its own).
+//
+// They are written down one by one, and not only as a middle: the middle of a
+// hundred questions says less than the hundred themselves. Before this book
+// existed, the product said how many questions went out and how many were
+// answered, and nothing about how long they took - so every measurement of
+// "how much did the name wait" had to be made from outside, with a ruler of
+// its own. The book is what the product can say about itself.
+//
+// The last times are kept: a hundred of them is enough to read, and the book
+// does not grow without end.
+final class DNSAnswerTimes {
+    static let shared = DNSAnswerTimes()
+
+    private let lock = NSLock()
+    // how long the names waited for their answer
+    private var waits: [Int] = []
+    // how long each pair was in the air, and whether it answered
+    private var pairs: [(pair: String, milliseconds: Int, answered: Bool)] = []
+    // how many of the last ones are kept
+    private let limit = 200
+
+    private init() {}
+
+    // A pair was asked: how long it was in the air, and whether it answered.
+    //
+    // It is written down before the answer is put in the box: the thread that
+    // waits for the answer is woken by that, and it may read the book before
+    // the thread that asked has written anything else.
+    func notePair(pair: String, milliseconds: Int, answered: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        pairs.append((pair: pair, milliseconds: milliseconds, answered: answered))
+        if pairs.count > limit { pairs.removeFirst() }
+    }
+
+    // A name was answered: how long the program waited for it.
+    func noteNameWait(milliseconds: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        waits.append(milliseconds)
+        if waits.count > limit { waits.removeFirst() }
+    }
+
+    // The book is emptied. The tests need a book that is empty.
+    func reset() {
+        lock.lock()
+        waits.removeAll()
+        pairs.removeAll()
+        lock.unlock()
+    }
+
+    // The waits of the names, in the order they came.
+    func nameWaits() -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return waits
+    }
+
+    // The times of the pairs, in the order they came.
+    func pairTimes() -> [(pair: String, milliseconds: Int, answered: Bool)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return pairs
+    }
+}
+
 // A name that the resolver of this Mac cannot answer is asked again, this time
 // from a resolver that is reached through the proxy.
 //
@@ -371,7 +443,11 @@ enum RemoteDNS {
         // the question was already too late to be of any use
         private var tooLate = false
 
-        func setFirst(_ data: Data, from endpoint: Socks5RelayEndpoint, road: DNSRoad) {
+        // It says whether this answer was the first one: the name is answered
+        // by the first answer, and the time the name waited is the time of
+        // that one.
+        @discardableResult
+        func setFirst(_ data: Data, from endpoint: Socks5RelayEndpoint, road: DNSRoad) -> Bool {
             lock.lock()
             let first = stored == nil
             if first {
@@ -383,6 +459,7 @@ enum RemoteDNS {
             lock.unlock()
             // the thread that waits for the answer is woken by it
             if first { signal.signal() }
+            return first
         }
 
         // The wait of the question, said once.
@@ -463,6 +540,15 @@ enum RemoteDNS {
         }
     }
 
+    // How a pair is said to have done.
+    //
+    // The wording is in one place, so that the line is said the same way every
+    // time and so that the tests can read it. A pair that answered and a pair
+    // that did not are said apart: "did not answer" is not "answered slowly".
+    static func pairOutcome(milliseconds: Int, answered: Bool) -> String {
+        return answered ? "answered in \(milliseconds) ms" : "did not answer in \(milliseconds) ms"
+    }
+
     // Asks the name again and returns the answer of the resolver that was
     // reached through the proxy. nil when there is no way to ask.
     //
@@ -480,8 +566,8 @@ enum RemoteDNS {
     static func answer(query: Data, name: String, policy: DNSPolicy,
                        dispatchedAt: Date? = nil,
                        onTheRoad: ((DNSRoad) -> Void)? = nil) -> Data? {
-        let resolvers = policy.remoteResolverAddresses
-        guard !resolvers.isEmpty else {
+        let configured = policy.remoteResolverAddresses
+        guard !configured.isEmpty else {
             // A name that cannot be asked is not the same as a name that was
             // asked and got no answer. Before, this was silent.
             ProviderDiagnostics.note("DNS remote: no resolver is configured to ask \(name)",
@@ -490,6 +576,28 @@ enum RemoteDNS {
                                      atMostEvery: RemoteDNS.sayInterval, key: "noresolver:\(name)")
             return nil
         }
+        // The road over udp asks every resolver of the policy.
+        //
+        // The ones that can be reached from this machine are not left out of
+        // that road. What that is worth depends on the name, and the two were
+        // measured on this machine on the eleventh of December 2026, through
+        // the relay of 127.0.0.1:9991, over udp, one destination at a time,
+        // fifteen times each:
+        //   - a name the resolver has in front of it (example.com and ten
+        //     real ones): 223.5.5.5 answered every time, 12.5 and 14.3
+        //     milliseconds by the middle (10.8 to 30.5) - the fastest of the
+        //     group (8.8.8.8 43.5 and 47.0, 1.1.1.1 42.7 and 44.8);
+        //   - a name the resolver has to look up (one that does not exist):
+        //     223.5.5.5 answered every time as well, 174.7 milliseconds by
+        //     the middle (156.2 to 238.6) - the slowest of them by the middle
+        //     (8.8.8.8 54.2, 1.1.1.1 52.7).
+        // The road asks two pairs at a time and takes the first answer, so a
+        // slow pair does not make a name slow - it is asked in the air beside
+        // the others (measured: 2 to 5 milliseconds more for the name that is
+        // looked up, and 13 to 15 milliseconds less for the name that is in
+        // the resolver's cache).
+        // They are left out of the road over tcp only. See resolversOverTCP.
+        let resolvers = configured
         let endpoints = DNSRelayStore.shared.endpoints
         guard !endpoints.isEmpty else {
             ProviderDiagnostics.note("DNS remote: no server can carry the question", level: .warning)
@@ -623,17 +731,65 @@ enum RemoteDNS {
                         }
                         if box.isTooLate { return }
                     }
+                    // The time this pair was in the air.
+                    //
+                    // The pair is one relay and one resolver, and the time it
+                    // was in the air is its own time - it is not the time of
+                    // the name: the pairs of a name are asked two at a time
+                    // and the first answer is the answer, so a slow pair does
+                    // not make a name slow.
+                    let askedAt = Date()
                     let result = RemoteDNS.ask(query: query,
                                                 through: pair.server,
                                                 resolver: (pair.host, pair.port),
                                                 deadline: udpDeadline)
+                    let pairSeconds = Date().timeIntervalSince(askedAt)
+                    let pairMs = pairSeconds * 1000
+                    let pairMilliseconds = Int(pairMs.rounded())
+                    let pairAnswered = result.answer != nil
+                    // The time of the pair is written down before the answer is
+                    // put in the box: the thread that waits for the answer is
+                    // woken by that, and it may read the book before this
+                    // thread has written the rest of it.
+                    DNSAnswerTimes.shared.notePair(pair: pair.label,
+                                                   milliseconds: pairMilliseconds,
+                                                   answered: pairAnswered)
                     // The book learns who answers: the pair that answered is
                     // asked first the next time, and the pair that did not is
                     // asked last.
                     DNSPairBook.note(pair, answered: result.answer != nil)
                     if result.serverIsGone { outcomes[pair.server]?.markGone() }
+                    // The time the name waited for its answer.
+                    //
+                    // It is counted from the moment the budget of the name
+                    // began, and it ends when the answer lands: that is the
+                    // time the program really waited, and it is the number
+                    // that says how much a name was made to wait. Only the
+                    // pair that answered the name has one: the name was
+                    // answered by the first answer, and the other pairs were
+                    // asked beside it.
+                    var nameMilliseconds = 0
+                    var won = false
                     if let answer = result.answer {
-                        box.setFirst(answer, from: pair.server, road: .udp)
+                        won = box.setFirst(answer, from: pair.server, road: .udp)
+                        if won {
+                            let nameSeconds = Date().timeIntervalSince(started)
+                            let nameMs = nameSeconds * 1000
+                            nameMilliseconds = Int(nameMs.rounded())
+                            DNSAnswerTimes.shared.noteNameWait(milliseconds: nameMilliseconds)
+                        }
+                    }
+                    // The line of the pair: how long it was in the air, and
+                    // whether it answered.
+                    ProviderDiagnostics.note("DNS remote: \(name) through \(pair.label) \(RemoteDNS.pairOutcome(milliseconds: pairMilliseconds, answered: pairAnswered))",
+                                             level: .debug,
+                                             about: name)
+                    if won {
+                        // The line of the name: how long the program waited for
+                        // it, and which pair answered it.
+                        ProviderDiagnostics.note("DNS remote: \(name) was answered in \(nameMilliseconds) ms through \(pair.label)",
+                                                 level: .debug,
+                                                 about: name)
                     }
                 }
             }
@@ -704,11 +860,48 @@ enum RemoteDNS {
             // machine, and that is the leak the remote mode is there to
             // prevent - so the name is not given up while there
             // is a road left that works.
+            // The road over tcp leaves the resolvers that are answered from
+            // here out.
+            //
+            // The ones that can be reached from this machine are on the road
+            // from here, over tls, whatever the policy names, and the road
+            // from here asks them with the ones of the policy. Asking them
+            // through the relay over tcp as well is a second road to the same
+            // resolvers, and that road does not answer.
+            //
+            // Measured on this machine on the tenth of December 2026:
+            // through the relay of 127.0.0.1:9991, asked over tcp,
+            // 223.5.5.5, 223.6.6.6 and 1.12.12.12 answered none of four
+            // questions each - while the same three answered three questions
+            // out of three from here over tls, in 48 to 168 milliseconds. The
+            // counts of the program said the same on the eleventh of
+            // December 2026: seventeen hours of the old build, 241 questions
+            // of 223.5.5.5 over tcp through 9991, and not one answer.
+            //
+            // ⚠ The road over udp is not touched by that. Through the same
+            // relay, over udp, 223.5.5.5 answers, and it answers fast for a
+            // name the resolver has and slow for a name it has to look up
+            // (12.5 and 14.3 milliseconds by the middle against 174.7,
+            // measured on the eleventh of December 2026). That road is the one
+            // that is asked first, and it is the one that keeps them.
+            //
+            // ⚠ And it was one relay that was measured: through the other
+            // relay of this machine, 127.0.0.1:7991, 223.5.5.5 over udp
+            // answered one question out of two - the first one waited the
+            // whole of three seconds and the second one answered in 227
+            // milliseconds.
+            let (tcpResolvers, leftOut) = RemoteDNS.resolversOverTCP(configured)
+            if !leftOut.isEmpty {
+                ProviderDiagnostics.note("DNS remote: \(leftOut.joined(separator: ", ")) is not asked over tcp through the relay",
+                                         level: .debug,
+                                         atMostEvery: RemoteDNS.sayInterval, key: "leftout")
+            }
             RemoteDNS.askOverTCP(query: query,
                                  name: name,
-                                 resolvers: resolvers,
+                                 resolvers: tcpResolvers,
                                  endpoints: endpoints,
                                  box: box,
+                                 started: started,
                                  deadline: deadline)
             // The tcp road may have answered in the meantime, and then the
             // answer is an answer of the tcp road and is said so.
@@ -828,6 +1021,87 @@ enum RemoteDNS {
         return name == "127.0.0.1" || name == "localhost" || name == "::1" || name == "0.0.0.0"
     }
 
+    // The resolvers of the policy that the road over tcp asks through the relay.
+    //
+    // The ones that can be reached from this machine are on the road from
+    // here, over tls, whatever the policy names: they are the ones of
+    // DNSOverTLS.direct, and the road from here asks them with the ones of the
+    // policy. Asking them through the relay over tcp as well is a second road
+    // to the same resolvers, and it is a road that does not answer.
+    //
+    // Measured on this machine on the 10th of December 2026: through the relay
+    // of 127.0.0.1:9991, asked over tcp, 223.5.5.5, 223.6.6.6 and 1.12.12.12
+    // answered none of four questions each: three of them waited the whole of
+    // the budget of three seconds, and the fourth had ten seconds and was
+    // closed at five or six seconds - while the same three answered three
+    // questions out of three from here over tls, in 48 to 168 milliseconds.
+    //
+    // ⚠ The road over udp is the other way round, and it was measured on the
+    // eleventh of December 2026, through the relay of 127.0.0.1:9991, over
+    // udp, one destination at a time, fifteen times each:
+    //   - a name the resolver has in front of it (example.com and ten real
+    //     ones): 223.5.5.5 answered every time, 12.5 and 14.3 milliseconds by
+    //     the middle (10.8 to 30.5), the fastest of the group (8.8.8.8 43.5
+    //     and 47.0, 1.1.1.1 42.7 and 44.8);
+    //   - a name the resolver has to look up (one that does not exist):
+    //     223.5.5.5 answered every time as well, 174.7 milliseconds by the
+    //     middle (156.2 to 238.6), the slowest of them by the middle (8.8.8.8
+    //     54.2, 1.1.1.1 52.7).
+    // The note this file carried before said 15 to 46 milliseconds and did not
+    // say which name that was: it was the first kind, the one the resolver had
+    // in front of it.
+    //
+    // The road over udp asks two pairs at a time and takes the first answer,
+    // so a slow pair does not make a name slow - it is asked in the air beside
+    // the others (measured: 2 to 5 milliseconds more for the name that is
+    // looked up, and 13 to 15 milliseconds less for the name that is in the
+    // resolver's cache).
+    //
+    // So the ones of this kind are left out of the road over tcp, and they are
+    // asked on the road over udp, which is the road that is asked first.
+    //
+    // ⚠ And it was one relay that was measured: through the other relay of
+    // this machine, 127.0.0.1:7991, 223.5.5.5 over udp answered one question
+    // out of two - the first one waited the whole of three seconds and the
+    // second one answered in 227 milliseconds. "It does not answer" is a
+    // thing that was measured on one relay and not on all of them.
+    //
+    // It is the other half of roadFromHere: that one leaves the resolvers
+    // that can only be reached through the proxy out of the road from here,
+    // and this one leaves the resolvers that can be reached from here out of
+    // the road over tcp through the relay.
+    //
+    // The relay is asked over tcp only when the road over udp was asked or
+    // was found closed, and it is not asked at all when the policy does not
+    // resolve names remotely (see answerRemotely). So the resolvers that are
+    // left out here were asked from here a moment ago, or cannot be.
+    //
+    // Only the port 53 is left out: nothing was measured about another port,
+    // and a pair that may answer is not crossed out.
+    //
+    // A list that would be emptied is not emptied: a policy that names nothing
+    // but resolvers of this kind keeps the road over tcp, because a road that
+    // may answer is better than no road at all.
+    //
+    // What is not known: a relay whose server is on a network that can reach
+    // these three would have answered over tcp as well. That was not
+    // measured, and the pairs are left out there as well - this is a rule of
+    // the list, and not a judgment of the moment.
+    static func resolversOverTCP(_ configured: [(host: String, port: UInt16)])
+        -> (asked: [(host: String, port: UInt16)], leftOut: [String]) {
+        var asked: [(host: String, port: UInt16)] = []
+        var leftOut: [String] = []
+        for resolver in configured {
+            if resolver.port == 53, DNSOverTLS.direct.contains(resolver.host) {
+                leftOut.append(resolver.host)
+            } else {
+                asked.append(resolver)
+            }
+        }
+        if asked.isEmpty { return (configured, []) }
+        return (asked, leftOut)
+    }
+
     // The pairs of the servers and the resolvers.
     //
     // The order of the servers is the order they came in: the server that
@@ -898,11 +1172,19 @@ enum RemoteDNS {
     // that the road which answers first is the one that wins - whichever of
     // the two it is. The window of the udp road is over by now, so there is
     // nothing of the udp road in the air to beat it.
+    //
+    // The times of this road are written down as well: how long each pair was
+    // in the air and whether it answered, and how long the name waited for
+    // the answer that came here. Before, the road over udp said those things
+    // and this one said nothing - so the names that the udp road gave up on
+    // were the ones with no time written down at all, and there was no way to
+    // tell from the product whether this road answers or not.
     private static func askOverTCP(query: Data,
                                    name: String,
                                    resolvers: [(host: String, port: UInt16)],
                                    endpoints: [Socks5RelayEndpoint],
                                    box: AnswerBox,
+                                   started: Date,
                                    deadline: Date) {
         let left = deadline.timeIntervalSinceNow
         // there has to be time for a tunnel to be opened and for an answer to
@@ -949,11 +1231,62 @@ enum RemoteDNS {
                     DNSQueueGate.relay.start(at: queuedAt)
                     defer { DNSQueueGate.relay.leave() }
                     defer { group.leave() }
-                    guard let answer = client.ask(query: query,
-                                                  destination: resolver.host,
-                                                  port: resolver.port,
-                                                  timeout: min(RemoteDNS.tcpBudget, leftForThisServer)) else { return }
-                    box.setFirst(answer, from: server, road: .tcp)
+                    // The pair of this road: one relay and one resolver, the
+                    // same kind of pair as the road over udp has.
+                    //
+                    // The label says which road it is, because the same pair
+                    // is on both roads: the road over udp asks every resolver
+                    // of the policy, and the road over tcp asks the ones that
+                    // are not answered from here.
+                    let pair = DNSPair(server: server, host: resolver.host, port: resolver.port)
+                    let label = "\(pair.label) over tcp"
+                    // The time this pair was in the air.
+                    //
+                    // It is the time of the whole road of this pair: the
+                    // tunnel is opened here, and the question goes through it.
+                    // The road over udp has its tunnel open already, so its
+                    // numbers are shorter - **the two roads are not the same
+                    // thing and their numbers must not be read as one**.
+                    let askedAt = Date()
+                    let answer = client.ask(query: query,
+                                            destination: resolver.host,
+                                            port: resolver.port,
+                                            timeout: min(RemoteDNS.tcpBudget, leftForThisServer))
+                    let pairSeconds = Date().timeIntervalSince(askedAt)
+                    let pairMs = pairSeconds * 1000
+                    let pairMilliseconds = Int(pairMs.rounded())
+                    let pairAnswered = answer != nil
+                    // The time of the pair is written down before the answer is
+                    // put in the box: the thread that waits for the answer is
+                    // woken by that, and it may read the book before this
+                    // thread has written the rest of it.
+                    DNSAnswerTimes.shared.notePair(pair: label,
+                                                   milliseconds: pairMilliseconds,
+                                                   answered: pairAnswered)
+                    // The line of the pair: how long it was in the air, and
+                    // whether it answered.
+                    ProviderDiagnostics.note("DNS remote: \(name) through \(label) \(RemoteDNS.pairOutcome(milliseconds: pairMilliseconds, answered: pairAnswered))",
+                                             level: .debug,
+                                             about: name)
+                    guard let answer else { return }
+                    let won = box.setFirst(answer, from: server, road: .tcp)
+                    if won {
+                        // The line of the name: how long the program waited
+                        // for it, and which pair answered it.
+                        //
+                        // The wait is counted from the moment the budget of the
+                        // name began, so it holds the road over udp as well:
+                        // the name waited for that road before this one was
+                        // asked. It is the same number the road over udp would
+                        // have written, had that road answered.
+                        let nameSeconds = Date().timeIntervalSince(started)
+                        let nameMs = nameSeconds * 1000
+                        let nameMilliseconds = Int(nameMs.rounded())
+                        DNSAnswerTimes.shared.noteNameWait(milliseconds: nameMilliseconds)
+                        ProviderDiagnostics.note("DNS remote: \(name) was answered in \(nameMilliseconds) ms through \(label)",
+                                                 level: .debug,
+                                                 about: name)
+                    }
                 }
             }
             // The answer is waited for, but the wait ends as soon as there is one:

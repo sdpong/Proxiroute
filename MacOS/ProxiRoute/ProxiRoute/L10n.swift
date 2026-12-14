@@ -120,6 +120,7 @@ enum L10n {
         "Proxy: Waiting for the upstream": "代理：等待上游",
         "Proxy Server: On": "代理服务器：开",
         "Proxy Server: Off": "代理服务器：关",
+        "Restart the Tunnel": "重起隧道",
 
         // the settings of the window, in the tab that carries them
         "Running Mode": "运行模式",
@@ -385,6 +386,8 @@ enum L10n {
         "The extension does not answer over the provider channel. The tunnel is up, so the extension on the other end is not this build. Take the older extension out and approve this one.": "扩展在 provider 通道上没有回应。隧道已经起来了，因此另一端的扩展不是这个版本。请移除旧的扩展并授权这一个。",
         "The extension does not answer over the provider channel: this build is not signed by a developer, and macOS does not let it talk to its own system extension. The traffic is proxied all the same, and the connections and their traffic are read from the system log. What is lost: the switches the extension reads while it runs, and closing a connection by hand.": "扩展在 provider 通道上没有回应：这个版本没有开发者签名，macOS 不让它与自己的系统扩展通信。流量照样被代理，连接和它们的流量是从系统日志里读出来的。失去的是：扩展运行时读取的那些开关，以及手动关闭连接。",
         "The extension did not answer, so the tunnel is restarted to pick up the change.": "扩展没有回应，因此隧道被重启，以便应用这次改动。",
+        "The tunnel is restarted from the menu bar.": "隧道从菜单栏被重起了。",
+        "The tunnel is being started already.": "隧道已经在起来了。",
         "Failed to encode proxy configs": "无法编码代理配置",
         "Proxy configs sent: %@ config(s)": "已送出代理配置：%@ 项",
         "Rules sent to the extension: %@ rule(s)": "已向扩展送出规则：%@ 条",

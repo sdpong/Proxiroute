@@ -463,6 +463,10 @@ run_test gateway_flowrows_tests.swift "$APP/GatewayDataPlane.swift" "$APP/Gatewa
 run_test gatewaytable_tests.swift "$APP/GatewayDataPlane.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayTableReading.swift" "$APP/EngineRulesFromPreferences.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayProtocol.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" 
 run_test gateway_installer_tests.swift "$APP/GatewayInstaller.swift" "$APP/ToolRunner.swift" "$APP/GatewayHelperClient.swift" "$APP/GatewayProtocol.swift"
 run_test menu_tests.swift "$APP/WindowMenuNoise.swift"
+# The command in the menu bar that restarts the tunnel: the decision is
+# checked on its own, and the places that carry it out are looked at in the
+# sources of the app.
+run_test menubarrestart_tests.swift "$APP/TunnelRestartByHand.swift" "$APP/L10n.swift" "$APP/ProviderChannelSilence.swift"
 run_test signature_tests.swift "$APP/WindowMenuNoise.swift"
 run_test windowdrawing_tests.swift "$APP/WindowMenuNoise.swift"
 run_test toolrunner_tests.swift "$APP/ToolRunner.swift"
