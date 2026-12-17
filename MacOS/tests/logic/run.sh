@@ -440,6 +440,12 @@ run_test chainhealthkey_tests.swift
 # turns the id back into the name when it answers, because those messages are
 # shown in the window and in the terminal.
 run_test channelproxyname_tests.swift
+# The lines of the extension that name a proxy: they say which proxy it is by
+# its id, and the address of a proxy is not written down any more.
+run_test proxyidlabel_tests.swift
+# The lines of the gateway that say which way out a connection went: they say
+# the id of the proxy, and the window of the app puts the name back.
+run_test gatewayproxyname_tests.swift
 run_test l10n_tests.swift "$APP/L10n.swift"
 run_test route_tests.swift "$EXT/RouteOptions.swift"
 run_shared_test localaddress_tests.swift

@@ -47,4 +47,50 @@ enum ProxyLabelText {
         guard label.contains(prefix) else { return label }
         return resolved(label, labels: names())
     }
+
+    // The name of a proxy in a sentence.
+    //
+    // A line of the log is not a label but a sentence, and the sentence says
+    // which proxy it is about the same way: "the proxy 125".  Every such
+    // place in the text is replaced by the name of that proxy, and a place
+    // that names a proxy that is not in the list is left as it is.
+    //
+    //   "The way out of the gateway is not open: the proxy 125"
+    //   -> "The way out of the gateway is not open: SOCKS5 10.0.0.1:1080"
+    //
+    // The id is the word that follows the name of the proxy, so that the id
+    // 12 is not found inside the id 125.  A colon or a comma that ends the
+    // word is not a part of the id, and it stays where it was.
+    static func resolvedIn(_ text: String, labels: [String: String]) -> String {
+        guard text.contains(prefix) else { return text }
+        var out = ""
+        var rest = Substring(text)
+        while let at = rest.range(of: prefix) {
+            out += rest[rest.startIndex..<at.lowerBound]
+            let after = rest[at.upperBound...]
+            let word = after.prefix(while: { !$0.isWhitespace })
+            if word.isEmpty {
+                out += prefix
+                rest = after
+                continue
+            }
+            // the id is the word without the punctuation that ends it
+            var id = String(word)
+            var tail = ""
+            var name = labels[id]
+            while name == nil, let last = id.last, ".,;:!?)]}".contains(last) {
+                id.removeLast()
+                tail = String(last) + tail
+                name = labels[id]
+            }
+            if let found = name {
+                out += found + tail
+            } else {
+                out += prefix + String(word)
+            }
+            rest = after.dropFirst(word.count)
+        }
+        out += rest
+        return out
+    }
 }

@@ -2308,7 +2308,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     let walk = usableChainHops(hops)
                     if walk.count != hops.count {
                         let skipped = hops.filter { hop in !walk.contains { $0.id == hop.id } }
-                            .map { "the proxy \($0.id)" }
+                            .map { proxyIdLabel($0.id) }
                             .joined(separator: ", ")
                         diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: .warning)
                     }
@@ -2324,7 +2324,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct", rule: decidingRuleId)
                     return false
                 }
-                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: proxyLabel(config), rule: decidingRuleId)
+                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: proxyIdLabel(action), rule: decidingRuleId)
                 proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: [ChainHop(id: action, config: config, sendAppId: config.sendAppId)], appIdentity: appIdentity, matchedName: matchedName)
                 return true
             }
@@ -2351,6 +2351,15 @@ class AppProxyProvider: NETransparentProxyProvider {
             .replacingOccurrences(of: ";", with: "_")
     }
 
+    // The label that names a proxy by its id, e.g. "the proxy 125".
+    //
+    // The log of the machine must not hold the address of a remote proxy, so
+    // every line that says which proxy a connection went through names it by
+    // its id.  The window and the terminal put the name back.
+    private func proxyIdLabel(_ id: String) -> String {
+        return "the proxy \(id)"
+    }
+
     // the label of a chain: every proxy it walks through, in order
     //
     // The id of the proxy is written down and not its address: the log of the
@@ -2358,7 +2367,7 @@ class AppProxyProvider: NETransparentProxyProvider {
     // proxy is not theirs to read.  The app puts the address back when it
     // shows the line on the screen.
     private func chainLabel(_ hops: [ChainHop]) -> String {
-        return hops.map { "the proxy \($0.id)" }.joined(separator: " -> ")
+        return hops.map { proxyIdLabel($0.id) }.joined(separator: " -> ")
     }
 
     // The name of a proxy, as the window and the terminal show it.
@@ -2505,11 +2514,11 @@ class AppProxyProvider: NETransparentProxyProvider {
                     // the connection is counted before the line is written: the
                     // traffic log can be rate limited, and the table in the app
                     // has to show the real number either way
-                    self.countConnection(proxy: self.proxyLabel(socks5Config))
+                    self.countConnection(proxy: self.proxyIdLabel(action))
                     // pass the resolved display name (curl), not the raw signing id (curl-<hash>)
                     self.proxyUDPFlowViaSOCKS5(flow, displayName: displayName, programKey: processPath,
                                                socksHost: socks5Config.host, socksPort: socks5Config.port,
-                                               proxyLabel: self.proxyLabel(socks5Config),
+                                               proxyLabel: self.proxyIdLabel(action),
                                                username: socks5Config.username, password: socks5Config.password,
                                                directIfLocal: directIfLocal,
                                                ruleId: decidingRuleId, ruleIsFallback: udpRuleIsFallback,

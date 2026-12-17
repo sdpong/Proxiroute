@@ -524,7 +524,7 @@ final class GatewayUDPSession {
                 // not do this
                 let failure = opened.failure ?? .notThere
                 GatewayDNSChannel.sayAlways("The way out of the gateway is not open: "
-                                            + "\(endpoint.label): \(failure.words)")
+                                            + "the proxy \(endpoint.id): \(failure.words)")
                 if failure.isTheServerGone {
                     // the server is not there: it is not asked again for a
                     // while, so that it does not cost every datagram

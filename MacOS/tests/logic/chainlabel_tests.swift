@@ -32,13 +32,13 @@ t("the source was found", !provider.isEmpty)
 let chainLabelBody = section(of: provider, from: "private func chainLabel(", to: "\n    }\n")
 t("the label of a chain was found", !chainLabelBody.isEmpty)
 t("the label of a chain names every proxy by its id",
-  chainLabelBody.contains("\"the proxy \\($0.id)\""))
+  chainLabelBody.contains("proxyIdLabel($0.id)"))
 t("the label of a chain does not name a proxy by its address",
   !chainLabelBody.contains("proxyLabel($0.config)"))
 
 // the hop that a chain is walked without
 t("the hop that is left out is named by its id",
-  provider.contains(".map { \"the proxy \\($0.id)\" }"))
+  provider.contains(".map { proxyIdLabel($0.id) }"))
 t("the hop that is left out is not named by its address",
   !provider.contains("$0.config.host + \":\" + String($0.config.port)"))
 

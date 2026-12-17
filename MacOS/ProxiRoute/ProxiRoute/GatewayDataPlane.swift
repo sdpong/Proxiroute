@@ -1935,9 +1935,12 @@ final class GatewayDataPlane {
         case .blocked:
             return "nowhere, a rule blocks it"
         case .proxy(let endpoint):
-            return "through \(endpoint.label)"
+            // The id of the proxy and not its address: the log of the machine
+            // is read by other people sometimes.  The window puts the name
+            // back.
+            return "through the proxy \(endpoint.id)"
         case .chain(let hops):
-            let names = hops.map { $0.label }.joined(separator: " and then ")
+            let names = hops.map { "the proxy \($0.id)" }.joined(separator: " and then ")
             return "through \(names)"
         }
     }

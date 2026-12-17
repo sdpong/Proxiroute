@@ -91,6 +91,7 @@ gateway_socketguard_tests.swift 15 6ac4cc2972e964a6
 gateway_tests.swift 73 8d2c0ccadf1e223b
 gateway_traffic_tests.swift 31 94bb4fc4b645bf44
 gatewayfilter_tests.swift 22 800038c831e8f2d7
+gatewayproxyname_tests.swift 15 77ecb676d5b28d5d
 gatewaytable_tests.swift 60 6296352b28b092b4
 halfrefused_tests.swift 33 085abf7ad82cbcb1
 handshake_tests.swift 9 8d979e3056699b7c
@@ -118,7 +119,8 @@ profilesafety_tests.swift 11 b364eae02d2fa16d
 programshape_tests.swift 13 77c9b4014055654e
 providerchance_tests.swift 38 6dc237d8869936ff
 proxyhandshake_tests.swift 13 70a0d1c05a5300c8
-proxylabeltext_tests.swift 9 d2898a416297e55f
+proxyidlabel_tests.swift 17 2d341e84fb900f57
+proxylabeltext_tests.swift 18 74ed2bb063dd90cf
 proxytargetname_tests.swift 23 2cd124c345508504
 refusalwitness_tests.swift 29 da69a35755340bc0
 relayselection_tests.swift 17 47269b1ea4d62ed1

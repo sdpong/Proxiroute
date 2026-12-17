@@ -1153,7 +1153,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // The unified log already has the line: the gateway writes it
             // there at once, so that it is there even when the window is
             // busy. Here it only goes to the window.
-            self?.addLog(level, message)
+            //
+            // The line names the proxy by its id, and the window shows the
+            // name: the id is what the log of the machine carries.
+            guard let self = self else { return }
+            self.addLog(level, ProxyLabelText.resolvedIn(message, labels: self.proxyLabelsById))
         }
         // the rules and the proxies of the app are what the traffic of the
         // network goes by

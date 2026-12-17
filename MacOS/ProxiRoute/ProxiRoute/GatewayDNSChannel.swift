@@ -304,7 +304,7 @@ enum GatewayDNSChannel {
                 // not there, a server whose handshake does not go through is
                 // there and broken, and a server that gives no relay is there
                 // and does not do this
-                GatewayDNSChannel.sayAlways("The dns of this app cannot answer: \(endpoint.label): \(failure.words)")
+                GatewayDNSChannel.sayAlways("The dns of this app cannot answer: the proxy \(endpoint.id): \(failure.words)")
                 if failure.isTheServerGone {
                     // the server is not there: it is not asked again for a
                     // while, so that it does not cost every question
@@ -315,7 +315,7 @@ enum GatewayDNSChannel {
             let headers = resolvers.map { LocalProxyDialer.udpHeader(host: $0.host, port: $0.port) }
             UpstreamHealth.shared.noteReached(name)
             if !quiet {
-                GatewayDNSChannel.say("The dns of this app answers through \(endpoint.label): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
+                GatewayDNSChannel.say("The dns of this app answers through the proxy \(endpoint.id): the question goes to \(resolvers.map { $0.host }.joined(separator: ", "))")
             }
             return Way(association: association, headers: headers, server: endpoint)
         }
