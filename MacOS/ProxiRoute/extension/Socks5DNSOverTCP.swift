@@ -381,7 +381,7 @@ final class Socks5DNSOverTCP {
     func ask(query: Data, destination: String, port: UInt16, timeout: TimeInterval) -> Data? {
         // The run of the provider this question is asked in.
         let session = DNSRoadClock.shared.sessionToken()
-        let pair = "\(endpoint.label) -> \(destination):\(port)"
+        let pair = "\(endpoint.safeLabel) -> \(destination):\(port)"
         let started = Date()
         // The pair is left alone for a moment: it failed a moment ago, and
         // asking it again now would cost the whole timeout again and learn
@@ -402,9 +402,9 @@ final class Socks5DNSOverTCP {
             // The line is not written every time: a server that is not there
             // is asked again by every name until it is left alone, and a line
             // for every one of them fills the log with the same sentence.
-            ProviderDiagnostics.note("Socks5 tcp dns: cannot open a connection to \(endpoint.label)",
+            ProviderDiagnostics.note("Socks5 tcp dns: cannot open a connection to \(endpoint.safeLabel)",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcpgone:\(endpoint.label)")
+                                     atMostEvery: 30, key: "tcpgone:\(endpoint.safeLabel)")
             // the server is not there: the caller has to know it
             onTheServerIsNotThere?()
             return fail(pair, "the connection could not be opened", theServerIsNotThere: true)
@@ -421,17 +421,17 @@ final class Socks5DNSOverTCP {
         }
         guard let methodReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
               methodReply.count == 2, methodReply[0] == 0x05 else {
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the greeting",
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.safeLabel) did not answer the greeting",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcpgreet:\(endpoint.label)")
+                                     atMostEvery: 30, key: "tcpgreet:\(endpoint.safeLabel)")
             return fail(pair, "the greeting was not answered", theServerIsNotThere: true)
         }
         let method = methodReply[1]
         if method == 0xFF {
             // the server does not accept any method this client knows
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) accepts no method this client knows",
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.safeLabel) accepts no method this client knows",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcpmethod:\(endpoint.label)")
+                                     atMostEvery: 30, key: "tcpmethod:\(endpoint.safeLabel)")
             return fail(pair, "the server accepts no method this client knows", theServerIsNotThere: true)
         }
         if method == 0x02 {
@@ -446,9 +446,9 @@ final class Socks5DNSOverTCP {
             }
             guard let authReply = Socks5UDPRelay.readExactly(socket, count: 2, deadline: deadline),
                   authReply.count == 2, authReply[1] == 0x00 else {
-                ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the name and the password",
+                ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.safeLabel) refused the name and the password",
                                          level: .warning,
-                                         atMostEvery: 30, key: "tcppass:\(endpoint.label)")
+                                         atMostEvery: 30, key: "tcppass:\(endpoint.safeLabel)")
                 return fail(pair, "the name and the password were refused", theServerIsNotThere: true)
             }
         }
@@ -457,7 +457,7 @@ final class Socks5DNSOverTCP {
         guard var request = Socks5DNSOverTCP.connectRequest(destination: destination, port: port) else {
             ProviderDiagnostics.note("Socks5 tcp dns: cannot ask \(destination):\(port)",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcpask:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "tcpask:\(endpoint.safeLabel):\(destination)")
             return fail(pair, "the question could not be asked")
         }
         guard Socks5UDPRelay.writeAll(socket, bytes: &request) else {
@@ -465,9 +465,9 @@ final class Socks5DNSOverTCP {
         }
         guard let head = Socks5UDPRelay.readExactly(socket, count: 4, deadline: deadline),
               head.count == 4, head[0] == 0x05 else {
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) did not answer the request for a tunnel",
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.safeLabel) did not answer the request for a tunnel",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcpreq:\(endpoint.label)")
+                                     atMostEvery: 30, key: "tcpreq:\(endpoint.safeLabel)")
             return fail(pair, "the request for the tunnel was not answered", theServerIsNotThere: true)
         }
         guard head[1] == 0x00 else {
@@ -477,9 +477,9 @@ final class Socks5DNSOverTCP {
             // is not rare: the port 53 is one of the ports a proxy is asked to
             // keep shut. The udp road is still there, and the question is
             // asked there.
-            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.label) refused the tunnel to \(destination):\(port) with \(head[1])",
+            ProviderDiagnostics.note("Socks5 tcp dns: \(endpoint.safeLabel) refused the tunnel to \(destination):\(port) with \(head[1])",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcprefuse:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "tcprefuse:\(endpoint.safeLabel):\(destination)")
             return fail(pair, "the server refused the tunnel")
         }
         // the address that comes with the answer is of no use here, but it has
@@ -544,7 +544,7 @@ final class Socks5DNSOverTCP {
                                            why: "another-question", token: session)
             ProviderDiagnostics.note("Socks5 tcp dns: the answer of \(destination):\(port) is about another question",
                                      level: .warning,
-                                     atMostEvery: 30, key: "tcpwrong:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "tcpwrong:\(endpoint.safeLabel):\(destination)")
             return fail(pair, "the answer was about another question")
         }
         DNSRoadClock.shared.noteAnswer(road: .remote, verified: verified,

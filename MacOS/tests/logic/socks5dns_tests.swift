@@ -649,10 +649,16 @@ if voiced.start() {
     // program is the one that counts it.
     t("the extension does not count the names: only the one that hands the answer over knows that the program got it",
       book.contains("0 by the udp road, 0 by the tcp road"))
+    // The relay is named by its id, and the id of the test is not there:
+    // the list of the relays of the test has no id in it, so the relay is
+    // named by a digest of its address.
+    let relayOfTheTest = Socks5RelayEndpoint(host: "127.0.0.1",
+                                              port: voiced.listenPort,
+                                              username: "", password: "")
     t("the book says the pair of the tunnel and the resolver that went over tcp",
-      book.contains("127.0.0.1:\(voiced.listenPort) -> 127.0.0.1:53"))
+      book.contains("\(relayOfTheTest.safeLabel) -> 127.0.0.1:53"))
     t("the book says that the pair was asked once and answered once",
-      book.contains("127.0.0.1:\(voiced.listenPort) -> 127.0.0.1:53 1 asked, 1 answered"))
+      book.contains("\(relayOfTheTest.safeLabel) -> 127.0.0.1:53 1 asked, 1 answered"))
 
     voiced.stop()
 } else {

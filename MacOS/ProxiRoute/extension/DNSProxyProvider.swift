@@ -461,7 +461,7 @@ class DNSProxyProvider: NEDNSProxyProvider {
     // The policy of this provider, in one line, for the log.
     private static func policySummary(of policy: DNSPolicy) -> String {
         let resolvers = policy.remoteResolverAddresses.map { $0.host }.joined(separator: ", ")
-        let servers = DNSRelayStore.shared.endpoints.map { $0.label }.joined(separator: ", ")
+        let servers = DNSRelayStore.shared.endpoints.map { $0.safeLabel }.joined(separator: ", ")
         let mine = policy.machineResolvers.joined(separator: ", ")
         // The fallback of the provider is said here as well: it is the one
         // setting that lets a name leave this machine in plain text, and a

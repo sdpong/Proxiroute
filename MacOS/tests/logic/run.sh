@@ -302,6 +302,7 @@ run_test dnsstaleness_tests.swift "$APP/DNSTheAnswerOfTheMachine.swift" "$APP/DN
 # proxy was asked over tcp seven hundred and twelve times in sixty one
 # milliseconds.
 run_test dnstcpbook_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/DNSRelayStore.swift"
+run_test dnsrelaylabel_tests.swift "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/RemoteDNS.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/DNSRelayStore.swift"
 # The verdict of the book of the provider: the two branches of it have to ask
 # for the same number, and the head of the book says two.
 run_test dnsproviderverdict_tests.swift "$APP/DNSProviderBook.swift" "$APP/NetworkConfigOwner.swift"

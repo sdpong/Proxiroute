@@ -24,9 +24,25 @@ struct Socks5RelayEndpoint: Hashable {
     var port: UInt16
     var username: String
     var password: String
+    // The id of the proxy in the profile of the app.
+    //
+    // It is empty when the endpoint did not come from the app: the list of
+    // the relays of the dns proxy is built by the app and by the extension,
+    // and the id is in it when the app built it.
+    var id: String = ""
 
-    // what the log says about it
-    var label: String { "\(host):\(port)" }
+    // The address of the server.
+    //
+    // It is not for the log: the log of the machine must not hold the
+    // address of a remote proxy.  It is the address the socket is opened
+    // to, and it is the order the servers are asked in.
+    var address: String { "\(host):\(port)" }
+
+    // What the log says about it.
+    //
+    // The id of the proxy when the app gave one, and a short digest of the
+    // address when it did not.
+    var safeLabel: String { RelayIdentity.label(id: id, address: address) }
 }
 
 // The client of such a server.
@@ -167,7 +183,7 @@ final class Socks5UDPRelay {
         guard let control = Socks5UDPRelay.openTCP(host: endpoint.host,
                                                    port: endpoint.port,
                                                    timeout: timeout) else {
-            ProviderDiagnostics.note("Socks5 relay: cannot open a connection to \(endpoint.label)", level: .warning)
+            ProviderDiagnostics.note("Socks5 relay: cannot open a connection to \(endpoint.safeLabel)", level: .warning)
             return false
         }
         controlSocket = control.socket
@@ -181,7 +197,7 @@ final class Socks5UDPRelay {
             return false
         }
         guard let methodReply = Socks5UDPRelay.readExactly(controlSocket, count: 2, deadline: Socks5UDPRelay.deadline(in: timeout)) else {
-            ProviderDiagnostics.note("Socks5 relay: \(endpoint.label) did not answer the greeting", level: .warning)
+            ProviderDiagnostics.note("Socks5 relay: \(endpoint.safeLabel) did not answer the greeting", level: .warning)
             closeLocked()
             return false
         }
@@ -218,13 +234,13 @@ final class Socks5UDPRelay {
         }
         guard let head = Socks5UDPRelay.readExactly(controlSocket, count: 4, deadline: Socks5UDPRelay.deadline(in: timeout)),
               head.count == 4, head[0] == 0x05 else {
-            ProviderDiagnostics.note("Socks5 relay: \(endpoint.label) did not answer the request for a udp relay", level: .warning)
+            ProviderDiagnostics.note("Socks5 relay: \(endpoint.safeLabel) did not answer the request for a udp relay", level: .warning)
             closeLocked()
             return false
         }
         guard head[1] == 0x00 else {
             // the server refused to give a udp relay
-            ProviderDiagnostics.note("Socks5 relay: \(endpoint.label) refused the udp relay with \(head[1])", level: .warning)
+            ProviderDiagnostics.note("Socks5 relay: \(endpoint.safeLabel) refused the udp relay with \(head[1])", level: .warning)
             closeLocked()
             return false
         }
@@ -266,11 +282,11 @@ final class Socks5UDPRelay {
 
         guard let target = Socks5UDPRelay.resolve(host: boundHost, port: boundPort),
               let udp = Socks5UDPRelay.openUDP(address: target.address, length: target.length) else {
-            ProviderDiagnostics.note("Socks5 relay: cannot open the socket of the relay at \(boundHost):\(boundPort)", level: .warning)
+            ProviderDiagnostics.note("Socks5 relay: cannot open the socket of the relay of \(endpoint.safeLabel) on the port \(boundPort)", level: .warning)
             closeLocked()
             return false
         }
-        ProviderDiagnostics.note("Socks5 relay: \(endpoint.label) gave the relay at \(boundHost):\(boundPort)", level: .notice)
+        ProviderDiagnostics.note("Socks5 relay: \(endpoint.safeLabel) gave the relay on the port \(boundPort)", level: .notice)
         relayAddress = target.address
         relayLength = target.length
         udpSockets = [udp]
@@ -335,7 +351,7 @@ final class Socks5UDPRelay {
                                        total: Date().timeIntervalSince(started),
                                        answered: answered,
                                        retried: retried,
-                                       pair: "\(endpoint.label) -> \(destination):\(port)")
+                                       pair: "\(endpoint.safeLabel) -> \(destination):\(port)")
         }
         let budget = timeout - Date().timeIntervalSince(started)
         let socket: Int32
@@ -352,9 +368,9 @@ final class Socks5UDPRelay {
             //
             // It used to be said to nobody: the question was simply lost, and
             // the name looked like a name that does not exist.
-            ProviderDiagnostics.note("Socks5 relay: every socket is at work, the question for \(destination):\(port) did not go out (\(socketsAtWork) sockets at work) through \(endpoint.label)",
+            ProviderDiagnostics.note("Socks5 relay: every socket is at work, the question for \(destination):\(port) did not go out (\(socketsAtWork) sockets at work) through \(endpoint.safeLabel)",
                                      level: .warning,
-                                     atMostEvery: 30, key: "busy:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "busy:\(endpoint.safeLabel):\(destination)")
             DNSTunnelCosts.shared.noteWithoutSocket()
             return (nil, false)
         case .none:
@@ -380,9 +396,9 @@ final class Socks5UDPRelay {
         defer { giveBack(socket, generation: number) }
         // there has to be time left for the question itself
         guard budget > Socks5UDPRelay.minimumRetrySlice else {
-            ProviderDiagnostics.note("Socks5 relay: the question for \(destination):\(port) had no time left after waiting for a socket (\(endpoint.label))",
+            ProviderDiagnostics.note("Socks5 relay: the question for \(destination):\(port) had no time left after waiting for a socket (\(endpoint.safeLabel))",
                                      level: .warning,
-                                     atMostEvery: 30, key: "notime:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "notime:\(endpoint.safeLabel):\(destination)")
             return (nil, false)
         }
         let fd = socket
@@ -426,14 +442,14 @@ final class Socks5UDPRelay {
                 return send(fd, base, packet.count, 0)
             }
             guard sent == packet.count else {
-                ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out (\(endpoint.label))", level: .warning)
+                ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) did not go out (\(endpoint.safeLabel))", level: .warning)
                 // the datagram did not leave: the relay is broken, and the server
                 // behind it is very likely not there
                 return (nil, true)
             }
-            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out through \(endpoint.label) (\(socketsAtWork) sockets at work, \(socketsAtWorkAtTheMost) at the most)",
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) went out through \(endpoint.safeLabel) (\(socketsAtWork) sockets at work, \(socketsAtWorkAtTheMost) at the most)",
                                      level: .debug,
-                                     atMostEvery: 30, key: "out:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "out:\(endpoint.safeLabel):\(destination)")
             // the round trip starts here: from the datagram going out to the
             // answer coming back
             let sentAt = Date()
@@ -498,14 +514,14 @@ final class Socks5UDPRelay {
             // the time is what makes certain that it is read.
             slice = left
             retried = true
-            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again through \(endpoint.label)",
+            ProviderDiagnostics.note("Socks5 relay: the datagram for \(destination):\(port) is sent again through \(endpoint.safeLabel)",
                                      level: .debug,
-                                     atMostEvery: 30, key: "again:\(endpoint.label):\(destination)")
+                                     atMostEvery: 30, key: "again:\(endpoint.safeLabel):\(destination)")
         }
 
-        ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time through \(endpoint.label)",
+        ProviderDiagnostics.note("Socks5 relay: no answer for \(destination):\(port) in time through \(endpoint.safeLabel)",
                                  level: .warning,
-                                 atMostEvery: 30, key: "none:\(endpoint.label):\(destination)")
+                                 atMostEvery: 30, key: "none:\(endpoint.safeLabel):\(destination)")
         // The question got out and the server had no answer for it, so
         // the server is there. A relay whose control connection is
         // gone is closed, though, so that the next question opens a

@@ -95,6 +95,7 @@ final class DNSRelayStore {
     static func wire(_ endpoints: [Socks5RelayEndpoint]) -> [[String: Any]] {
         return endpoints.map { endpoint in
             [
+                "id": endpoint.id,
                 "host": endpoint.host,
                 "port": Int(endpoint.port),
                 "username": endpoint.username,
@@ -130,7 +131,8 @@ final class DNSRelayStore {
                 host: host,
                 port: UInt16(port),
                 username: item["username"] as? String ?? "",
-                password: item["password"] as? String ?? ""
+                password: item["password"] as? String ?? "",
+                id: item["id"] as? String ?? ""
             ))
         }
         return out

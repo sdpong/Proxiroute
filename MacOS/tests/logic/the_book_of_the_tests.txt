@@ -35,7 +35,7 @@ dnslatesay_tests.swift 22 224ea0922d0d6144
 dnsmap_tests.swift 39 323cda12901a091c
 dnsnetworkfallback_tests.swift 79 921250d404aa0968
 dnsovertlskept_tests.swift 26 105726b28b961ba7
-dnspairbook_tests.swift 33 a7effcba8d50c209
+dnspairbook_tests.swift 33 d81a4c32c1c0b520
 dnsparser_tests.swift 87 e724d5ac16e67e67
 dnsplaces_tests.swift 20 10e870beea1eb189
 dnspolicy_tests.swift 91 077e4e2328f3b7d1
@@ -47,6 +47,7 @@ dnsprovidercompiles_tests.swift 11 d63ce0be9bef8cca
 dnsproviderrevival_tests.swift 106 5ab810f9b79d0517
 dnsproviderverdict_tests.swift 42 8e6d63d7241603a9
 dnsqueuegate_tests.swift 54 aebc16174b938fea
+dnsrelaylabel_tests.swift 37 6e0c9e5758b1a41a
 dnsrelaystore_tests.swift 4 98f23252f4751d73
 dnsremote_tests.swift 49 b3464688ac3e5a48
 dnsremoteanswer_tests.swift 41 3b6573eb5a5f7485
@@ -142,7 +143,7 @@ signature_tests.swift 22 a6ba5101d6d4064e
 sockettimeout_tests.swift 46 79dacb0224e01c4a
 socks4_tests.swift 28 591b66adf2eae538
 socks5dns_tests.swift 169 07c7498ffdf49adf
-socks5relay_tests.swift 58 6b880cb6fb95e7e1
+socks5relay_tests.swift 58 abf2fa390e6d681b
 toolrunner_tests.swift 14 11aa9de236723ddd
 trafficmerge_tests.swift 44 5dae56b5630355af
 tunneldown_tests.swift 34 d4a4feb35b7afc6a

@@ -302,9 +302,9 @@ let relaySource = (try? String(contentsOf: extensionDir.appendingPathComponent("
                                  encoding: .utf8)) ?? ""
 t("the source of the socks5 relay is there", !relaySource.isEmpty, true)
 t("the relay says which tunnel a lost datagram went through",
-  relaySource.contains("no answer for \\(destination):\\(port) in time through \\(endpoint.label)"), true)
+  relaySource.contains("no answer for \\(destination):\\(port) in time through \\(endpoint.safeLabel)"), true)
 t("the relay says which tunnel a datagram that went out went through",
-  relaySource.contains("went out through \\(endpoint.label)"), true)
+  relaySource.contains("went out through \\(endpoint.safeLabel)"), true)
 
 if fails == 0 {
     print("dns remote answer of the road tests: ALL PASS")

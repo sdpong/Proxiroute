@@ -40,8 +40,8 @@ t("another resolver is another pair",
   DNSPair(server: server, host: "8.8.8.8", port: 53) == pairA, false)
 t("another port is another pair",
   DNSPair(server: server, host: "223.5.5.5", port: 853) == pairA, false)
-t("the label of a pair names the tunnel and the resolver",
-  pairA.label == "127.0.0.1:9991 -> 223.5.5.5:53", true)
+t("the name of a pair names the tunnel and the resolver",
+  pairA.safeLabel == "\(server.safeLabel) -> 223.5.5.5:53", true)
 
 // The book of the pairs.
 DNSPairBook.reset()
@@ -130,7 +130,7 @@ t("the book learns which pair answered",
 t("the old way of asking every resolver of every server at once is gone",
   remoteSource.contains("for resolver in resolvers {\n                    group.enter()"), false)
 t("the relay says which pair the question went through",
-  relaySource.contains("pair: \"\\(endpoint.label) -> \\(destination):\\(port)\""), true)
+  relaySource.contains("pair: \"\\(endpoint.safeLabel) -> \\(destination):\\(port)\""), true)
 t("the pairs of the tunnel are counted",
   relaySource.contains("func pairsSummary() -> String"), true)
 t("the pairs are written into the status of the provider",

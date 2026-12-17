@@ -84,6 +84,7 @@ enum RelaySelection {
         for proxy in proxies where selected.contains(proxy.id) {
             guard proxy.type.lowercased() == "socks5" else { continue }
             out.append([
+                "id": proxy.id,
                 "host": proxy.host,
                 "port": proxy.port,
                 "username": proxy.username,

@@ -60,7 +60,7 @@ t("a datagram of an unknown kind has no answer", Socks5UDPRelay.stripUDPHeader(D
 
 // the address of a server
 let endpoint = Socks5RelayEndpoint(host: "127.0.0.1", port: 9991, username: "", password: "")
-t("the label of a server names it", endpoint.label == "127.0.0.1:9991")
+t("the address of a server names it", endpoint.address == "127.0.0.1:9991")
 t("two servers are the same when they are the same",
   endpoint == Socks5RelayEndpoint(host: "127.0.0.1", port: 9991, username: "", password: ""))
 t("two servers are not the same when they are not",

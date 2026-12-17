@@ -12,7 +12,11 @@ struct DNSPair: Hashable {
     let port: UInt16
 
     // what the log says about it
-    var label: String { "\(server.label) -> \(host):\(port)" }
+    //
+    // The server is named by its id and the resolver by its address: a
+    // resolver is a resolver and not a proxy of the person who reads the
+    // log.
+    var safeLabel: String { "\(server.safeLabel) -> \(host):\(port)" }
 }
 
 // The book of the pairs.
@@ -665,7 +669,7 @@ enum RemoteDNS {
             //
             // The kind of the question is written down with it, so that the
             // log can tell an ipv6 question from an ipv4 one.
-            ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] through \(batch.map { $0.label }.joined(separator: ", "))",
+            ProviderDiagnostics.note("DNS remote: asking \(name) [\(DNSParser.questionTypeName(query))] through \(batch.map { $0.safeLabel }.joined(separator: ", "))",
                                      level: .debug,
                                      about: name,
                                      atMostEvery: RemoteDNS.sayInterval, key: "ask:\(name)")
@@ -688,7 +692,7 @@ enum RemoteDNS {
                 // pairs, or by nobody.
                 guard let queuedAt = DNSQueueGate.relay.enter() else {
                     group.leave()
-                    ProviderDiagnostics.note("DNS remote: the queue of the relay is full: \(name) was not asked of \(pair.label)",
+                    ProviderDiagnostics.note("DNS remote: the queue of the relay is full: \(name) was not asked of \(pair.safeLabel)",
                                              level: .warning,
                                              about: name,
                                              atMostEvery: RemoteDNS.sayInterval, key: "full:\(name)")
@@ -751,7 +755,7 @@ enum RemoteDNS {
                     // put in the box: the thread that waits for the answer is
                     // woken by that, and it may read the book before this
                     // thread has written the rest of it.
-                    DNSAnswerTimes.shared.notePair(pair: pair.label,
+                    DNSAnswerTimes.shared.notePair(pair: pair.safeLabel,
                                                    milliseconds: pairMilliseconds,
                                                    answered: pairAnswered)
                     // The book learns who answers: the pair that answered is
@@ -781,13 +785,13 @@ enum RemoteDNS {
                     }
                     // The line of the pair: how long it was in the air, and
                     // whether it answered.
-                    ProviderDiagnostics.note("DNS remote: \(name) through \(pair.label) \(RemoteDNS.pairOutcome(milliseconds: pairMilliseconds, answered: pairAnswered))",
+                    ProviderDiagnostics.note("DNS remote: \(name) through \(pair.safeLabel) \(RemoteDNS.pairOutcome(milliseconds: pairMilliseconds, answered: pairAnswered))",
                                              level: .debug,
                                              about: name)
                     if won {
                         // The line of the name: how long the program waited for
                         // it, and which pair answered it.
-                        ProviderDiagnostics.note("DNS remote: \(name) was answered in \(nameMilliseconds) ms through \(pair.label)",
+                        ProviderDiagnostics.note("DNS remote: \(name) was answered in \(nameMilliseconds) ms through \(pair.safeLabel)",
                                                  level: .debug,
                                                  about: name)
                     }
@@ -995,7 +999,7 @@ enum RemoteDNS {
             known.append(last)
             seen.insert(last)
         }
-        for endpoint in endpoints.sorted(by: { $0.label < $1.label }) where opened.contains(endpoint) && !seen.contains(endpoint) {
+        for endpoint in endpoints.sorted(by: { $0.address < $1.address }) where opened.contains(endpoint) && !seen.contains(endpoint) {
             known.append(endpoint)
             seen.insert(endpoint)
         }
@@ -1006,7 +1010,7 @@ enum RemoteDNS {
                 let localLeft = RemoteDNS.isOnThisMachine(lhs.host)
                 let localRight = RemoteDNS.isOnThisMachine(rhs.host)
                 if localLeft != localRight { return localLeft && !localRight }
-                return lhs.label < rhs.label
+                return lhs.address < rhs.address
             }
         return (known, rest)
     }
@@ -1203,7 +1207,7 @@ enum RemoteDNS {
             if Date() >= deadline { return }
             // the server is left alone for a moment: it is not asked
             if RemoteDNS.isPaused(server) { continue }
-            ProviderDiagnostics.note("DNS remote: asking \(name) over tcp through \(server.label)",
+            ProviderDiagnostics.note("DNS remote: asking \(name) over tcp through \(server.safeLabel)",
                                      level: .debug,
                                      about: name,
                                      atMostEvery: RemoteDNS.sayInterval, key: "asktcp:\(name)")
@@ -1221,7 +1225,7 @@ enum RemoteDNS {
                 // does not fit in it is not asked at all.
                 guard let queuedAt = DNSQueueGate.relay.enter() else {
                     group.leave()
-                    ProviderDiagnostics.note("DNS remote: the queue of the relay is full: \(name) was not asked of \(server.label)",
+                    ProviderDiagnostics.note("DNS remote: the queue of the relay is full: \(name) was not asked of \(server.safeLabel)",
                                              level: .warning,
                                              about: name,
                                              atMostEvery: RemoteDNS.sayInterval, key: "full:\(name)")
@@ -1239,7 +1243,7 @@ enum RemoteDNS {
                     // of the policy, and the road over tcp asks the ones that
                     // are not answered from here.
                     let pair = DNSPair(server: server, host: resolver.host, port: resolver.port)
-                    let label = "\(pair.label) over tcp"
+                    let label = "\(pair.safeLabel) over tcp"
                     // The time this pair was in the air.
                     //
                     // It is the time of the whole road of this pair: the
