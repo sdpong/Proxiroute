@@ -32,6 +32,17 @@ enum ChainHealth {
         var label: String {
             return "\(type.uppercased()) \(host):\(port)"
         }
+
+        // The label that may be written down in the log.
+        //
+        // The address of the proxy is not written down: the log of the machine
+        // is read by other people sometimes, and the address of a remote proxy
+        // is not theirs to read.  The id of the proxy is enough for the person
+        // who owns the machine, and it is the id that the rules and the list of
+        // the proxies use as well.
+        var safeLabel: String {
+            return "the proxy \(id)"
+        }
     }
 
     // How often the hops are probed.

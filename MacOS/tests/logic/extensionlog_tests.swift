@@ -227,6 +227,33 @@ check(ExtensionLogReader.parseChainHealth("Chain health: SOCKS5 1.2.3.4:1080 has
 check(ExtensionLogReader.parseChainHealth("Connection TCP curl -> host:443 via Direct") == nil,
       "a connection is not a health line")
 
+// a line of the health that names the proxy by its id is read as well
+let idHealth = ExtensionLogReader.parseChainHealth("Chain health: the proxy 125 does not answer")
+check(idHealth?.label == "the proxy 125", "the proxy of a health line that names it by its id is read")
+check(idHealth?.alive == false, "a proxy that does not answer is read when it is named by its id")
+let idUp = ExtensionLogReader.parseChainHealth("Chain health: the proxy 125 answers")
+check(idUp?.alive == true, "a proxy that answers is read when it is named by its id")
+let idBack = ExtensionLogReader.parseChainHealth("Chain health: the proxy 125 answers, it is back in its chain")
+check(idBack?.label == "the proxy 125", "a proxy that is back in its chain is read when it is named by its id")
+check(idBack?.alive == true, "a proxy that is back in its chain is alive")
+
+// a line that names a chain of proxies: the label of the chain is read whole
+let chainProxy = ExtensionLogReader.parse("Connection TCP curl -> host:443 via the proxy 125 -> the proxy 126 (rule 3)")
+check(chainProxy?.proxy == "the proxy 125 -> the proxy 126", "the label of a chain is read whole")
+check(chainProxy?.rule == 3, "the rule number is read when the proxy is a chain")
+check(chainProxy?.destination == "host", "the destination is read when the proxy is a chain")
+check(chainProxy?.port == "443", "the port is read when the proxy is a chain")
+if case .live(_, _, _, _, _, let proxy, _, _)? = ExtensionLogReader.parseFlow("FlowLive 12 TCP curl -> host:443 via the proxy 125 -> the proxy 126 100 200") {
+  check(proxy == "the proxy 125 -> the proxy 126", "the label of a chain in a flow line is read whole")
+} else {
+  check(false, "a flow line that names a chain is read")
+}
+if case .open(_, _, _, _, _, let proxy)? = ExtensionLogReader.parseFlow("FlowOpen 13 TCP curl -> host:443 via the proxy 125") {
+  check(proxy == "the proxy 125", "a flow line that names one proxy by its id is read")
+} else {
+  check(false, "a flow line that names one proxy by its id is read")
+}
+
 // what the extension says about the table of rules
 //
 // The line is the fact about the table of the extension, and on a build that

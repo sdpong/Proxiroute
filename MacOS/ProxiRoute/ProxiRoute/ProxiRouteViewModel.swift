@@ -161,8 +161,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // what the last import had to leave out, shown to the user once
     @Published var lastImportNotes: [String] = []
     // The health of the proxies the chains walk through, as the extension
-    // reported it. The key is the label of the proxy, e.g. "SOCKS5 127.0.0.1:9991":
+    // reported it. The key is the label of the proxy, e.g. "the proxy 125":
     // false means the proxy does not answer and is skipped.
+    //
+    // The extension does not write the address of a remote proxy down, so the
+    // key holds the id of the proxy and not its address.
     @Published private(set) var chainHealth: [String: Bool] = [:]
     // Bumped every time the DNS settings window is opened.
     //
@@ -5831,7 +5834,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             if let connection = line.connection {
                 if let c = makeConnectionLog(connection, date: line.date) { newConnections.append(c) }
                 // every connection that was decided counts towards the proxy it went through
-                proxyConnections[connection.proxy, default: 0] += 1
+                proxyConnections[proxyName(connection.proxy), default: 0] += 1
                 trafficChanged = true
             } else if let flow = line.flowEvent {
                 // the traffic of the open flows. the extension counts the bytes of every flow it
@@ -5842,7 +5845,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             } else if let health = line.chainHealth {
                 // the extension says which hop of a chain does not answer, and
                 // when it answers again
-                chainHealth[health.label] = health.alive
+                chainHealth[healthKey(for: health.label)] = health.alive
             } else if let road = line.roadEvent {
                 // the extension says that its road of the resolvers that speak
                 // tls opened
@@ -5856,7 +5859,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 }
             } else if let totals = line.proxyTotals {
                 // the totals the extension counted itself. they are the numbers the table shows
-                extensionTotals = totals
+                extensionTotals = totals.map { total in
+                    (proxy: proxyName(total.proxy), up: total.up,
+                     down: total.down, connections: total.connections)
+                }
                 trafficChanged = true
             } else {
                 if let a = makeActivityLog(line) { newActivity.append(a) }
@@ -5876,13 +5882,47 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         if trafficChanged { publishTraffic() }
     }
 
+    // The key of the health of a hop of a chain.
+    //
+    // A line that is written now says which proxy it is about by its id: the
+    // address of a remote proxy is not written down in the log, because the log
+    // of the machine is read by other people sometimes.  A line that was
+    // written before that says it by its address, and the list of the proxies
+    // is what says which id that address belongs to.
+    private func healthKey(for label: String) -> String {
+        if label.hasPrefix("the proxy ") { return label }
+        let proxy = proxyConfigs.first { "\($0.type.uppercased()) \($0.host):\($0.port)" == label }
+        if let id = proxy?.id { return "the proxy \(id)" }
+        return label
+    }
+
+    // The name of every proxy, by its id.
+    //
+    // The extension writes the id of a proxy and not its address, so the id
+    // is turned back into the name the window shows.
+    private var proxyLabelsById: [String: String] {
+        var out: [String: String] = [:]
+        for config in proxyConfigs {
+            out[config.id] = "\(config.type.uppercased()) \(config.host):\(config.port)"
+        }
+        return out
+    }
+
+    // The name of a proxy as the window shows it.
+    //
+    // The log says which proxy it is about by its id, and the list of the
+    // proxies is what turns the id back into a name.
+    private func proxyName(_ label: String) -> String {
+        return ProxyLabelText.resolved(label, labels: proxyLabelsById)
+    }
+
     // Takes one line about the traffic of the flows into the books.
     private func apply(_ event: ExtensionLogReader.FlowEvent, date: Date) {
         switch event {
         case .open(let id, let proto, let process, let destination, let port, let proxy):
             // the flow may already be known from the log that was read when the window opened
             let flow = freshFlow(id: id, proto: proto, process: process, destination: destination,
-                                 port: port, proxy: proxy, known: loggedFlows[id], date: date)
+                                 port: port, proxy: proxyName(proxy), known: loggedFlows[id], date: date)
             loggedFlows[id] = flow
             liveFlowIds.insert(id)
         case .bytes(let rows):
@@ -5904,7 +5944,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // then, and without this one the flow would have no name, no destination and no
             // proxy, and nothing could be shown for it.
             var flow = freshFlow(id: id, proto: proto, process: process, destination: destination,
-                                 port: port, proxy: proxy, known: loggedFlows[id], date: date)
+                                 port: port, proxy: proxyName(proxy), known: loggedFlows[id], date: date)
             if up != flow.bytesUp || down != flow.bytesDown { flow.lastActivity = date }
             flow.bytesUp = up
             flow.bytesDown = down
@@ -6565,7 +6605,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             process: connection.process,
             destination: connection.destination,
             port: connection.port,
-            proxy: connection.proxy
+            proxy: proxyName(connection.proxy)
         )
     }
 

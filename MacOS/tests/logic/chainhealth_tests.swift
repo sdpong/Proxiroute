@@ -54,5 +54,11 @@ t("the interval is ten minutes", ChainHealth.probeInterval == 600)
 t("the name of a hop says what it is", first.label == "SOCKS5 10.0.0.1:1080")
 t("the name of an http hop says what it is", third.label == "HTTP 10.0.0.3:8080")
 
+// the name that is written down in the log holds no address
+t("the name of a hop that is written down says which proxy it is",
+  first.safeLabel == "the proxy a")
+t("the name of a hop that is written down holds no address",
+  !first.safeLabel.contains(first.host) && !first.safeLabel.contains(String(first.port)))
+
 print(fails == 0 ? "chain health tests: ALL PASS" : "chain health tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

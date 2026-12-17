@@ -13,8 +13,11 @@ activitylogsink_tests.swift 10 1216260423a2582a
 appid_tests.swift 36 b8f9716f48174219
 applog_tests.swift 1 23bbc8ed4415a90b
 chain_tests.swift 26 03050919b1891f35
-chainhealth_tests.swift 15 840f9815374e3328
+chainhealth_tests.swift 17 420fa60f512ddae5
+chainhealthkey_tests.swift 12 08c8f3d60e406137
+chainlabel_tests.swift 8 02ed23d034af74cb
 chainstorage_tests.swift 16 7e8da7980629e295
+channelproxyname_tests.swift 9 5a398a08c8a07db3
 channelsilence_tests.swift 378 8b0fa9f0acaeab2a
 cli_tests.swift 127 0f27e4cf382fec04
 configurationremoved_tests.swift 12 c22789949d2d0ddb
@@ -60,7 +63,7 @@ entrystate_tests.swift 46 686d3a04702c726a
 entrywritegate_tests.swift 30 c506e3b72900ee34
 extensioncleanup_tests.swift 9 19238c110b96c0a6
 extensioninstall_tests.swift 37 c03baf3bd9737431
-extensionlog_tests.swift 110 505e999e90a5e847
+extensionlog_tests.swift 123 c8e3821e6876963a
 flowfailure_tests.swift 24 653d371cc73c4db6
 gateway_address_tests.swift 26 481e19f2e9cc9640
 gateway_anchor_tests.swift 36 8fa937bb3fd67bc2
@@ -115,6 +118,7 @@ profilesafety_tests.swift 11 b364eae02d2fa16d
 programshape_tests.swift 13 77c9b4014055654e
 providerchance_tests.swift 38 6dc237d8869936ff
 proxyhandshake_tests.swift 13 70a0d1c05a5300c8
+proxylabeltext_tests.swift 9 d2898a416297e55f
 proxytargetname_tests.swift 23 2cd124c345508504
 refusalwitness_tests.swift 29 da69a35755340bc0
 relayselection_tests.swift 17 47269b1ea4d62ed1

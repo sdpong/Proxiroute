@@ -427,6 +427,19 @@ run_test ruleoverlap_tests.swift "$APP/RuleOverlapIndex.swift" "$APP/RulePattern
 run_test ruleusage_tests.swift "$APP/RuleProgramUsage.swift" "$APP/RuleNameIndex.swift" "$APP/RulePatternValidator.swift" "$APP/ProcessList.swift"
 run_test appid_tests.swift "$EXT/ProxyAppIdentity.swift"
 run_test chainhealth_tests.swift "$EXT/ChainHealth.swift"
+# The name of a proxy, as the log carries it and as the window shows it: the
+# extension writes the id of a proxy and the app turns it back into a name.
+run_test proxylabeltext_tests.swift
+# The lines of the extension that name a proxy of a chain: they say which
+# proxy it is by its id and not by its address.
+run_test chainlabel_tests.swift
+# The key of the health of a hop: the extension does not write the address of
+# a remote proxy down, so the app keys the health by the id of the proxy.
+run_test chainhealthkey_tests.swift
+# The name of a proxy in the messages of the provider channel: the extension
+# turns the id back into the name when it answers, because those messages are
+# shown in the window and in the terminal.
+run_test channelproxyname_tests.swift
 run_test l10n_tests.swift "$APP/L10n.swift"
 run_test route_tests.swift "$EXT/RouteOptions.swift"
 run_shared_test localaddress_tests.swift

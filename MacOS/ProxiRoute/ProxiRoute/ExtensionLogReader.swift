@@ -133,7 +133,7 @@ enum ExtensionLogReader {
     /// The extension probes the hops of the chains every ten minutes and writes
     /// a line when the answer of a hop changes.
     struct ChainHealthEvent {
-        /// the proxy the line is about, e.g. "SOCKS5 127.0.0.1:9991"
+        /// the proxy the line is about, e.g. "the proxy 125"
         let label: String
         /// whether the proxy answers
         let alive: Bool
@@ -492,8 +492,12 @@ enum ExtensionLogReader {
 
     // Reads the health of a proxy of a chain out of one of the extension's lines.
     //
-    //   Chain health: SOCKS5 127.0.0.1:9991 does not answer, it is skipped until it does
-    //   Chain health: SOCKS5 127.0.0.1:9991 answers again, it is back in its chain
+    //   Chain health: the proxy 125 does not answer, it is skipped until it does
+    //   Chain health: the proxy 125 answers, it is back in its chain
+    //
+    // A line that was written before the change named the proxy by its
+    // address; it is read as well, and the list of the proxies of the app is
+    // what says which proxy that address belongs to.
     static func parseChainHealth(_ text: String) -> ChainHealthEvent? {
         guard text.hasPrefix("Chain health: ") else { return nil }
         var body = String(text.dropFirst("Chain health: ".count))

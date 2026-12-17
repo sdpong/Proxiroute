@@ -163,8 +163,11 @@ struct ProxyChainsView: View {
     // The hops of a chain the extension found to be down.
     private func downHops(of chain: ProxyChain) -> [String] {
         return hopConfigs(of: chain).compactMap { config in
-            let label = "\(config.type.uppercased()) \(config.host):\(config.port)"
-            if viewModel.chainHealth[label] == false { return label }
+            // the key is the id of the proxy: the extension does not write the
+            // address of a remote proxy down
+            if viewModel.chainHealth["the proxy \(config.id)"] == false {
+                return "\(config.type.uppercased()) \(config.host):\(config.port)"
+            }
             return nil
         }
     }
@@ -329,9 +332,9 @@ struct ProxyChainEditorView: View {
     // What the extension last heard about a proxy: nil when it has not heard
     // anything yet.
     private func health(of id: String) -> Bool? {
-        guard let config = viewModel.proxyConfigs.first(where: { $0.id == id }) else { return nil }
-        let label = "\(config.type.uppercased()) \(config.host):\(config.port)"
-        return viewModel.chainHealth[label]
+        // the key is the id of the proxy: the extension does not write the
+        // address of a remote proxy down
+        return viewModel.chainHealth["the proxy \(id)"]
     }
 
     private func addPicked() {

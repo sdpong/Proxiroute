@@ -427,11 +427,16 @@ class AppProxyProvider: NETransparentProxyProvider {
         case connection(proto: String, process: String, destination: String, port: String, proxy: String)
         case activity(timestamp: String, level: String, message: String)
 
-        func toDict() -> [String: String] {
+        // The proxy of a connection is named by its id, because the log of the
+        // machine must not hold the address of a remote proxy.  The messages
+        // of the provider channel are not that log: they are shown in the
+        // window and in the terminal, where the name of the proxy has always
+        // been shown.  So the id is turned back into the name on the way out.
+        func toDict(resolve: (String) -> String) -> [String: String] {
             switch self {
             case let .connection(proto, process, destination, port, proxy):
                 return ["type": "connection", "protocol": proto, "process": process,
-                        "destination": destination, "port": port, "proxy": proxy]
+                        "destination": destination, "port": port, "proxy": resolve(proxy)]
             case let .activity(timestamp, level, message):
                 return ["type": "activity", "timestamp": timestamp, "level": level, "message": message]
             }
@@ -1270,7 +1275,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         chainHealthProbedAt[hop.id] = Date()
         chainHealthLock.unlock()
 
-        let label = hop.label
+        let label = hop.safeLabel
         // the state is written every time a hop is probed, so the app knows it
         // even when it was not there when the state changed
         if previous == state {
@@ -1304,11 +1309,11 @@ class AppProxyProvider: NETransparentProxyProvider {
         for hop in hops {
             switch state[hop.id] ?? .unknown {
             case .healthy:
-                diag("Chain health: \(hop.label) answers")
+                diag("Chain health: \(hop.safeLabel) answers")
             case .unreachable:
-                diag("Chain health: \(hop.label) does not answer", level: .warning)
+                diag("Chain health: \(hop.safeLabel) does not answer", level: .warning)
             case .unknown:
-                diag("Chain health: \(hop.label) has not been probed yet", level: .info)
+                diag("Chain health: \(hop.safeLabel) has not been probed yet", level: .info)
             }
         }
     }
@@ -1849,23 +1854,27 @@ class AppProxyProvider: NETransparentProxyProvider {
             completionHandler?(try? JSONSerialization.data(withJSONObject: info))
         case "getLogs":
             logQueueLock.lock()
+            var entries: [LogEntry] = []
             if logCount > 0 {
                 let batchSize = min(100, logCount)
-                var logsToSend: [[String: String]] = []
-                logsToSend.reserveCapacity(batchSize)
+                entries.reserveCapacity(batchSize)
                 for _ in 0..<batchSize {
                     if let entry = logBuffer[logHead] {
-                        logsToSend.append(entry.toDict())
+                        entries.append(entry)
                     }
                     logBuffer[logHead] = nil  // release the drained entry
                     logHead = (logHead + 1) % AppProxyProvider.logCapacity
                     logCount -= 1
                 }
-                logQueueLock.unlock()
-                completionHandler?(try? JSONSerialization.data(withJSONObject: logsToSend))
-            } else {
-                logQueueLock.unlock()
+            }
+            logQueueLock.unlock()
+            if entries.isEmpty {
                 completionHandler?(nil)
+            } else {
+                // The names are asked for outside the lock of the log: the
+                // list of the proxies is behind a lock of its own.
+                let logsToSend = entries.map { $0.toDict(resolve: proxyNameForDisplay) }
+                completionHandler?(try? JSONSerialization.data(withJSONObject: logsToSend))
             }
         case "setTrafficLogging":
             if let enabled = message["enabled"] as? Bool {
@@ -2074,7 +2083,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     "process": flow.process,
                     "destination": flow.destination,
                     "port": Int(flow.port),
-                    "proxy": flow.proxy,
+                    "proxy": proxyNameForDisplay(flow.proxy),
                     "up": flow.bytesUp,
                     "down": flow.bytesDown,
                     "age": flow.ageSeconds(now: now),
@@ -2299,7 +2308,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     let walk = usableChainHops(hops)
                     if walk.count != hops.count {
                         let skipped = hops.filter { hop in !walk.contains { $0.id == hop.id } }
-                            .map { $0.config.type.uppercased() + " " + $0.config.host + ":" + String($0.config.port) }
+                            .map { "the proxy \($0.id)" }
                             .joined(separator: ", ")
                         diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: .warning)
                     }
@@ -2343,8 +2352,35 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
 
     // the label of a chain: every proxy it walks through, in order
+    //
+    // The id of the proxy is written down and not its address: the log of the
+    // machine is read by other people sometimes, and the address of a remote
+    // proxy is not theirs to read.  The app puts the address back when it
+    // shows the line on the screen.
     private func chainLabel(_ hops: [ChainHop]) -> String {
-        return hops.map { proxyLabel($0.config) }.joined(separator: " -> ")
+        return hops.map { "the proxy \($0.id)" }.joined(separator: " -> ")
+    }
+
+    // The name of a proxy, as the window and the terminal show it.
+    //
+    // The log of the machine carries the id of the proxy and not its address.
+    // The messages of the provider channel are not that log: they are asked
+    // for and answered at once, and they are shown where the name of the proxy
+    // has always been shown.  So the id is turned back into the name on the
+    // way out.
+    private func proxyNameForDisplay(_ label: String) -> String {
+        return ProxyLabelText.resolved(label, names: { self.proxyNamesById() })
+    }
+
+    // The name of every proxy, by its id.
+    private func proxyNamesById() -> [String: String] {
+        proxyLock.lock()
+        defer { proxyLock.unlock() }
+        var out: [String: String] = [:]
+        for (id, config) in storedProxyConfigs {
+            out[id] = proxyLabel(config)
+        }
+        return out
     }
     
     private func handleUDPFlow(_ flow: NEAppProxyUDPFlow) -> Bool {
