@@ -484,6 +484,27 @@ let thePlacesWhereTheTokenIsHandedOut = viewModelSource.components(separatedBy: 
 check(thePlacesWhereTheTokenIsHandedOut == 1,
       "the token of a start is handed out in one place only")
 
+// ---------------------------------------------------------------- the restart of the rules
+
+// The restart of the rules (the rule sync restart) is not overtaken by a
+// tunnel that is coming up: the mark of the restart and the mark of the
+// attempt are asked before it goes down, and it sets the same mark of a
+// restart as the person.  In that way the restart of the rules and the click
+// of the person do not make two stops and two waits.
+let theRuleRestart = body(of: viewModelSource, after: "private func restartTunnelNow() {")
+check(!theRuleRestart.isEmpty, "the restart of the rules has a body")
+check(theRuleRestart.contains("theTunnelThatIsComingUp.isComingUp(at: Date())"),
+      "the restart of the rules asks whether the tunnel is coming up")
+check(theRuleRestart.contains("|| tunnelStartPending"),
+      "the restart of the rules asks the mark of the attempt as well")
+let thePlaceOfTheRuleRestartMark = theRuleRestart.range(of: "aRestartIsOnItsWayNow")
+let thePlaceOfTheRuleRestartStop = theRuleRestart.range(of: "stopTheTunnel(clearsTheRules: false)")
+check(thePlaceOfTheRuleRestartMark != nil && thePlaceOfTheRuleRestartStop != nil
+        && thePlaceOfTheRuleRestartMark!.lowerBound < thePlaceOfTheRuleRestartStop!.lowerBound,
+      "the mark of the restart is set before the rules restart the tunnel")
+check(theRuleRestart.contains("self.theTunnelThatIsComingUp.theRestartIsOver()"),
+      "the mark of the restart goes away when the stop of the rules did not go out")
+
 // ---------------------------------------------------------------- the strings
 
 check(L10n.translate("Restart the Tunnel", language: .chinese) == "重起隧道",

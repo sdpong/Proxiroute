@@ -1332,7 +1332,7 @@ check(theStop.contains("let theStopIsByHand = manualStop.isStopped"),
       "whether the stop is by hand is read once, when the stop is asked for")
 check(!theHeadOfTheStop.contains("stopDNSCheckTimer()\n        // What says") ,
       "the dns check is stopped inside the gate as well")
-check(times("guard theStopWasIssued, let theStopThatWasAskedFor else { return }", in: viewModel) == 2,
+check(times("guard theStopWasIssued, let theStopThatWasAskedFor else", in: viewModel) == 3,
       "a caller that starts the tunnel again goes on only when the stop was issued and the value of the stop is there")
 
 // The clearing of the extension is sent inside the gate as well: the clearing

@@ -7250,8 +7250,19 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // away, or the person stopped it. It is not started again behind the
         // back of the person who stopped it.
         guard !self.manualStop.isStopped else { return }
+        // The tunnel is coming up already: a start or a restart that is on
+        // its way is not overtaken by the restart of the rules.  The mark of
+        // the restart is the one of the person and of the rules together, so
+        // that the restart of the rules and the click of the person do not
+        // make two stops and two waits.
+        if theTunnelThatIsComingUp.isComingUp(at: Date()) || tunnelStartPending {
+            AppLog.write("rule sync restart: the tunnel is coming up already, so the restart is not asked for")
+            return
+        }
         addLog("INFO", L10n.t("The extension did not answer, so the tunnel is restarted to pick up the change."))
         AppLog.write("rule sync restart: the tunnel is restarted now")
+        theTunnelThatIsComingUp.aRestartIsOnItsWayNow(
+            until: Date().addingTimeInterval(TheTunnelThatIsComingUp.theLimitOfTheStart))
 
         // the same path the on/off switch uses: it stops the tunnel, clears what
         // the extension has, and starts it again with the configuration of now.
@@ -7274,7 +7285,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // The answer of this stop is the answer of something that is
             // over: a start was asked for after it, or a tunnel came up after
             // it. That start is not started again by this one.
-            guard theStopWasIssued, let theStopThatWasAskedFor else { return }
+            guard theStopWasIssued, let theStopThatWasAskedFor else {
+                // The stop of the rules did not go out: the restart of the
+                // rules is over, and the mark is taken away so that the
+                // person can ask for a restart again.
+                self.theTunnelThatIsComingUp.theRestartIsOver()
+                return
+            }
             AppLog.write("rule sync restart: the tunnel was asked to stop, the wait for it to be down begins")
             self.startTheTunnelWhenItIsDown(session: session, theStopThatWasAskedFor: theStopThatWasAskedFor)
         }

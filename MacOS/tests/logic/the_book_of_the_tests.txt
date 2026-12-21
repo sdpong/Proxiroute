@@ -111,7 +111,7 @@ loginstart_tests.swift 38 6eaec727c9076e4a
 loglevel_tests.swift 56 74bcf81b45452e3f
 matcher_tests.swift 70 c3c51870a8f254d0
 menu_tests.swift 34 13889dd779441ce9
-menubarrestart_tests.swift 82 0471292cc78b5b13
+menubarrestart_tests.swift 87 2338d2d5f3af6700
 ownquestions_tests.swift 43 7e4aba760477c168
 ppx_tests.swift 57 e8f1030f4238df18
 probeoff_tests.swift 62 ea246bfcf7dac53b
