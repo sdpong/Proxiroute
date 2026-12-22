@@ -864,7 +864,7 @@ struct ProxyRulesView: View {
                                 action: room - wanted)
         }
         // there is not enough room: the three columns of names share it
-        var share = max(0, room - actionMinWidth)
+        let share = max(0, room - actionMinWidth)
         var widths = [max(nameMinWidth, nameWanted),
                       max(bundleMinWidth, bundleWanted),
                       max(hostMinWidth, hostWanted)]

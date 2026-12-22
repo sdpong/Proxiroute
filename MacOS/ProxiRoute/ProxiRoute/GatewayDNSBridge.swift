@@ -289,7 +289,7 @@ final class GatewayDNSBridge {
             var datagram = leg.header
             datagram.append(question)
             let relay = GatewayUDPSession.address(host: leg.association.host, port: leg.association.port)
-            GatewayDNSBridge.send(datagram, to: relay, on: leg.association.socket)
+            _ = GatewayDNSBridge.send(datagram, to: relay, on: leg.association.socket)
         }
 
         let left = budget - Date().timeIntervalSince(mark0)

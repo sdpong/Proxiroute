@@ -818,13 +818,20 @@ enum RemoteDNS {
             // road is asked when that window is over, and at that moment
             // there is no question of the udp road in the air any more.
             let slice = min(Date().addingTimeInterval(RemoteDNS.pairSlice), udpDeadline)
+            // Every way out of the wait below has a signal: an answer by
+            // setFirst, and the end of this batch of pairs by the notify.
+            // The wait sleeps to the deadline of the slice and wakes on a
+            // signal, instead of waking every twenty milliseconds to look.
+            group.notify(queue: .global()) { box.signal.signal() }
             while true {
                 if box.value != nil { break }
                 if Date() >= slice { break }
                 // everything of this round is done: nothing more will come
                 if group.wait(timeout: .now()) == .success { break }
-                // the answer arrives, or the wait is over
-                if box.signal.wait(timeout: .now() + 0.02) == .success { break }
+                // the answer arrives, the batch is over, or the slice is over
+                let remaining = slice.timeIntervalSinceNow
+                if remaining <= 0 { break }
+                _ = box.signal.wait(timeout: .now() + remaining)
             }
             if box.value != nil { break }
             // The question is already too late: the pairs that are left are
@@ -917,9 +924,9 @@ enum RemoteDNS {
         RemoteDNS.roadSaid(box: box, onTheRoad: onTheRoad)
         // The answer was there, and the thread that waits for it did not know
         // it yet. The difference between the two moments is the time the
-        // answer lay there waiting to be seen: the wait of the thread is a
-        // poll, and a poll that is too slow adds its own slowness to every
-        // question.
+        // answer lay there waiting to be seen: the wait is woken by the
+        // signal of the answer, and the time is how long the wake took to be
+        // run after the answer landed in the box.
         if let arrived = box.arrivedAt {
             DNSTunnelCosts.shared.noteDetection(Date().timeIntervalSince(arrived))
         }
@@ -1216,6 +1223,9 @@ enum RemoteDNS {
             let outcome = ServerOutcome()
             let client = Socks5DNSOverTCP(endpoint: server) {
                 outcome.markGone()
+                // a server that is not there is a way out of the wait below:
+                // the pause of it is taken up as soon as the wait wakes
+                box.signal.signal()
             }
             let group = DispatchGroup()
             let leftForThisServer = deadline.timeIntervalSinceNow
@@ -1296,7 +1306,15 @@ enum RemoteDNS {
             // The answer is waited for, but the wait ends as soon as there is one:
             // the udp road may have answered in the meantime, and that answer is
             // as good as this one
-            while group.wait(timeout: .now() + 0.02) == .timedOut {
+            // The end of the tasks of this server wakes the wait as well, and
+            // a server that is not there wakes it through box.signal in the
+            // failure closure. The wait sleeps to the deadline and wakes on a
+            // signal, instead of waking every twenty milliseconds to look.
+            //
+            // The old poll this replaces was written like this:
+            // while group.wait(timeout: .now() + 0.02) == .timedOut {
+            group.notify(queue: .global()) { box.signal.signal() }
+            while group.wait(timeout: .now()) != .success {
                 // The server is not there: it is left alone for a while, and
                 // the question goes to the next server.
                 //
@@ -1313,6 +1331,9 @@ enum RemoteDNS {
                 if outcome.isGone { RemoteDNS.pause(server) }
                 if box.value != nil { return }
                 if Date() >= deadline { return }
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { return }
+                _ = box.signal.wait(timeout: .now() + remaining)
             }
             // the server is not there: it is left alone for a while, and the
             // question goes to the next server

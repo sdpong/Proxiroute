@@ -499,10 +499,13 @@ class AppProxyProvider: NETransparentProxyProvider {
         let processName = (fullPath as NSString).lastPathComponent
         let identity = ProcessIdentity(name: processName, path: fullPath)
 
-        // store in cache, evict everything if full - processes rarely hit this
+        // store in cache; when it is full drop half of the entries instead of
+        // all of them - the cache is a memo only, and an evicted process is read
+        // again the next time it is seen
         pidCacheLock.lock()
         if pidCache.count >= AppProxyProvider.pidCacheMaxSize {
-            pidCache.removeAll(keepingCapacity: true)
+            let victims = Array(pidCache.keys.prefix(pidCache.count / 2))
+            for victim in victims { pidCache.removeValue(forKey: victim) }
         }
         pidCache[key] = identity
         pidCacheLock.unlock()
@@ -650,12 +653,14 @@ class AppProxyProvider: NETransparentProxyProvider {
 
     // the extension's own life cycle: to the unified log, which survives the extension, and to the
     // activity log, which the app shows while it is connected
-    private func diag(_ message: String, level: LogLevel = .notice) {
-        ProviderDiagnostics.note(message, level: level)
-        // The same gate as the line above: the two are one line, and the
+    private func diag(_ message: @autoclosure () -> String, level: LogLevel = .notice) {
+        // The same gate as the line of the log: the two are one line, and the
         // window of the app must not say what the log of the system does not.
+        // The message is built only when the gate lets it through.
         guard level.isWritten(at: ProviderDiagnostics.theLevel) else { return }
-        appendActivity(message, level: AppProxyProvider.levelText(of: level))
+        let text = message()
+        ProviderDiagnostics.note(text, level: level)
+        appendActivity(text, level: AppProxyProvider.levelText(of: level))
     }
 
     // One line for the window of the app.
@@ -1112,6 +1117,22 @@ class AppProxyProvider: NETransparentProxyProvider {
 
         // the pool is not allowed to grow for ever
         self.trimUDPAssociations()
+
+        // The rate-limit windows of the udp log that belong to programs that
+        // have been quiet for a second are dropped: the next line of such a
+        // program starts a new window anyway. A window that still carries
+        // dropped lines is kept until the next line of that program has said
+        // how many lines were left out; that line resets the window, and the
+        // next sweep drops it.
+        let now = Date()
+        udpLogLock.lock()
+        var staleWindows: [String] = []
+        for (process, window) in udpLogWindows
+        where now.timeIntervalSince(window.started) >= 1 && window.dropped == 0 {
+            staleWindows.append(process)
+        }
+        for process in staleWindows { udpLogWindows.removeValue(forKey: process) }
+        udpLogLock.unlock()
     }
 
     // The most associations of udp that are kept at the same time.
@@ -1336,7 +1357,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         if let id = takeTCPFlowId(for: connection), let flow = liveFlows.remove(id: id) { reportFlowEnd(flow) }
         // and whatever was remembered about it goes with it, so a later connection that happens to
         // reuse the same address does not inherit the wrong process or destination
-        takeFlowDescriptor(for: connection)
+        _ = takeFlowDescriptor(for: connection)
     }
     
     // The traffic of the open flows goes to the unified log, so the app can show it without the
@@ -1394,20 +1415,28 @@ class AppProxyProvider: NETransparentProxyProvider {
         // until the tunnel stops - and the dictionary would grow with every
         // connection that ever was. The flows that are open right now are
         // known, so everything else is dropped.
-        reportLock.lock()
+        //
+        // The bookkeeping of the whole round is done under one lock, and the
+        // lines are written after it is released: the lock is not held while
+        // the log is written, and it is taken once for the round instead of
+        // twice for every flow.
         let open = Set(flows.map { $0.id })
+        var toReport: [LiveFlowRegistry.Snapshot] = []
+        toReport.reserveCapacity(flows.count)
+        reportLock.lock()
         if lastReportedBytes.count > open.count {
             lastReportedBytes = lastReportedBytes.filter { open.contains($0.key) }
         }
-        reportLock.unlock()
-
         for flow in flows {
-            reportLock.lock()
             let last = lastReportedBytes[flow.id]
             let unchanged = !writeEveryFlow && last?.up == flow.bytesUp && last?.down == flow.bytesDown
-            if !unchanged { lastReportedBytes[flow.id] = (up: flow.bytesUp, down: flow.bytesDown) }
-            reportLock.unlock()
-            if unchanged { continue }
+            if !unchanged {
+                lastReportedBytes[flow.id] = (up: flow.bytesUp, down: flow.bytesDown)
+                toReport.append(flow)
+            }
+        }
+        reportLock.unlock()
+        for flow in toReport {
             ProviderDiagnostics.note("FlowLive \(flow.id) \(flow.proto) \(flow.process) -> \(flow.destination):\(flow.port) via \(flow.proxy) \(flow.bytesUp) \(flow.bytesDown)", level: .info)
         }
     }
@@ -1425,18 +1454,37 @@ class AppProxyProvider: NETransparentProxyProvider {
         guard !counters.isEmpty else { return }
 
         // the flows that are open right now still have to be counted: their bytes have not
-        // been added to the total yet, they only go there when they end
+        // been added to the total yet, they only go there when they end. The sums of the
+        // open flows are put together in one walk of the list, and not in one walk for
+        // every proxy.
+        var openByProxy: [String: (up: Int64, down: Int64)] = [:]
+        for flow in flows {
+            var sum = openByProxy[flow.proxy] ?? (up: 0, down: 0)
+            sum.up += flow.bytesUp
+            sum.down += flow.bytesDown
+            openByProxy[flow.proxy] = sum
+        }
         var records: [String] = []
+        records.reserveCapacity(counters.count)
         for (name, counter) in counters {
-            var up = counter.finishedUp
-            var down = counter.finishedDown
-            for flow in flows where flow.proxy == name {
-                up += flow.bytesUp
-                down += flow.bytesDown
-            }
+            let open = openByProxy[name] ?? (up: 0, down: 0)
+            let up = counter.finishedUp + open.up
+            let down = counter.finishedDown + open.down
             records.append("\(name)|\(up)|\(down)|\(counter.connections)")
         }
-        ProviderDiagnostics.note("ProxyTotals \(records.joined(separator: ";"))", level: .info)
+        let line = "ProxyTotals \(records.joined(separator: ";"))"
+        // A line that says the same thing again is not written again: the app keeps
+        // the totals it read last. Every tenth round the line is written once anyway,
+        // so a window of the app that opens on a quiet machine still finds the totals
+        // in the last minute of the log.
+        reportLock.lock()
+        let unchanged = line == lastProxyTotals
+        let heartbeat = reportRound % 10 == 0
+        let shouldSend = !unchanged || heartbeat
+        if shouldSend { lastProxyTotals = line }
+        reportLock.unlock()
+        guard shouldSend else { return }
+        ProviderDiagnostics.note(line, level: .info)
     }
 
     // ---- what the extension counted ----
@@ -1479,6 +1527,9 @@ class AppProxyProvider: NETransparentProxyProvider {
     // The bytes of every flow as they were written the last time, so a flow that carried
     // nothing is not written again.
     private var lastReportedBytes: [UInt64: (up: Int64, down: Int64)] = [:]
+    // The totals line that was written last, so a line that says the same thing
+    // again is not written again.
+    private var lastProxyTotals: String?
     // how many rounds of reports have gone by. every tenth round every open flow is written.
     private var reportRound = 0
     // the timer writes the report from its own queue and the tunnel is started and stopped from
@@ -1492,19 +1543,23 @@ class AppProxyProvider: NETransparentProxyProvider {
         reportLock.lock()
         lastFlowReport = nil
         lastReportedBytes.removeAll()
+        lastProxyTotals = nil
         reportRound = 0
         reportLock.unlock()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
+            self.reportLock.lock()
             self.reportRound += 1
+            let round = self.reportRound
+            self.reportLock.unlock()
             // One snapshot of the open flows for the whole round. The list is
             // walked three times, and with many open flows the walk is the
             // expensive part of the round.
             let flows = self.liveFlows.snapshot()
             self.reportOpenFlows(flows)
-            self.reportLiveFlows(flows, writeEveryFlow: self.reportRound % 10 == 0)
+            self.reportLiveFlows(flows, writeEveryFlow: round % 10 == 0)
             self.reportProxyTotals(flows)
         }
         timer.resume()
@@ -2138,7 +2193,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         // first question is whether the flows arrive at all
         flowCounter += 1
         if flowCounter <= 10 || flowCounter % 50 == 0 {
-            diag("Flow #\(flowCounter) from \(flow.metaData.sourceAppSigningIdentifier ?? "?")")
+            diag("Flow #\(flowCounter) from \(flow.metaData.sourceAppSigningIdentifier)")
         }
         if let tcpFlow = flow as? NEAppProxyTCPFlow {
             return handleTCPFlow(tcpFlow)

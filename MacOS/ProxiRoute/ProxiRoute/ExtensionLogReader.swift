@@ -78,6 +78,10 @@ enum ExtensionLogReader {
         var roadEvent: RoadEvent? = nil
         /// "ERROR" when the extension wrote it as an error, "INFO" otherwise.
         let level: String
+        /// The time of the line as the window shows it ("HH:mm:ss"), put
+        /// together once when the line is read instead of once for every line
+        /// on the main thread.
+        var shownTime: String = ""
 
         /// true when the extension said that the configuration of the dns
         /// proxy was removed.
@@ -353,14 +357,78 @@ enum ExtensionLogReader {
     static func parseCompact(_ raw: String) -> Line? {
         let parts = raw.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
         guard parts.count == 6 else { return nil }
-        guard let date = compactFormatter.date(from: "\(parts[0]) \(parts[1])") else { return nil }
+        guard let moment = momentOfTheLine(parts[0], parts[1]) else { return nil }
         // the tool writes the level in two letters: "Ee" is an error, the rest
         // is what the extension writes its notes as
         let level = ExtensionLogReader.levelText(String(parts[2]))
         let text = String(parts[5])
-        return Line(date: date, text: text, connection: parse(text), flowEvent: parseFlow(text),
+        return Line(date: moment.date, text: text, connection: parse(text), flowEvent: parseFlow(text),
                     proxyTotals: parseProxyTotals(text), chainHealth: parseChainHealth(text),
-                    roadEvent: parseRoad(text), level: level)
+                    roadEvent: parseRoad(text), level: level, shownTime: moment.shown)
+    }
+
+    // The moment of one compact line, and the time the window shows for it.
+    //
+    // The moment is "yyyy-MM-dd HH:mm:ss.SSS" in the time zone of the machine.
+    // A busy minute of the log has many lines in the same second, and parsing
+    // the whole stamp for every one of them was the expensive part of reading
+    // the log. The whole second is parsed once and kept in a one-place cache,
+    // and the milliseconds of the line are added to it; the words the window
+    // shows ("HH:mm:ss") are made at the same time, once for that second, and
+    // not again for every line on the main thread.
+    //
+    // A line whose stamp does not have the shape of the compact tool
+    // ("2026-11-07 15:54:32.627") is given to the old parser, so the lines
+    // that are not lines of the log are still refused the same way.
+    private static func momentOfTheLine(_ day: Substring, _ time: Substring)
+        -> (date: Date, shown: String)? {
+        // The bytes of the two parts. The fast way is taken only when every
+        // separator and every digit is where the shape of the stamp puts it;
+        // anything else is handed to the old parser below.
+        let dayBytes = Array(day.utf8)
+        let timeBytes = Array(time.utf8)
+        var fastMilliseconds: Int? = nil
+        if dayBytes.count == 10, timeBytes.count == 12,
+           dayBytes[4] == 45, dayBytes[7] == 45,
+           timeBytes[2] == 58, timeBytes[5] == 58, timeBytes[8] == 46 {
+            var digitsOnly = true
+            for i in 0..<10 where i != 4 && i != 7 {
+                if dayBytes[i] < 48 || dayBytes[i] > 57 { digitsOnly = false; break }
+            }
+            if digitsOnly {
+                for i in 0..<12 where i != 2 && i != 5 && i != 8 {
+                    if timeBytes[i] < 48 || timeBytes[i] > 57 { digitsOnly = false; break }
+                }
+            }
+            if digitsOnly {
+                fastMilliseconds = Int(timeBytes[9] - 48) * 100
+                    + Int(timeBytes[10] - 48) * 10 + Int(timeBytes[11] - 48)
+            }
+        }
+        if let milliseconds = fastMilliseconds {
+            let key = "\(day) \(time.prefix(8))"
+            momentLock.lock()
+            if key == lastSecondKey, let base = lastSecondDate {
+                let shown = lastShownTime
+                momentLock.unlock()
+                return (base.addingTimeInterval(Double(milliseconds) / 1000.0), shown)
+            }
+            if let base = secondFormatter.date(from: key) {
+                let shown = clockFormatter.string(from: base)
+                lastSecondKey = key
+                lastSecondDate = base
+                lastShownTime = shown
+                momentLock.unlock()
+                return (base.addingTimeInterval(Double(milliseconds) / 1000.0), shown)
+            }
+            momentLock.unlock()
+        }
+        momentLock.lock()
+        let date = compactFormatter.date(from: "\(day) \(time)")
+        let shown = date.map { clockFormatter.string(from: $0) } ?? ""
+        momentLock.unlock()
+        guard let date = date else { return nil }
+        return (date, shown)
     }
 
     /// The arguments that ask the tool of the system for the lines.
@@ -531,6 +599,29 @@ enum ExtensionLogReader {
         return f
     }()
 
+    // The same stamp without the milliseconds, and the words the window
+    // shows for a line. They are used once for every second of the log and
+    // the results are kept in the one-place cache below; the lock that
+    // guards the cache guards the two formatters as well.
+    private static let secondFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .current
+        return f
+    }()
+
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let momentLock = NSLock()
+    private static var lastSecondKey = ""
+    private static var lastSecondDate: Date?
+    private static var lastShownTime = ""
+
     /// The moment of a line, in the words the log itself uses.
     ///
     /// The moment of an event and the moment it is noticed are two different
@@ -538,7 +629,9 @@ enum ExtensionLogReader {
     /// of an hour ago is read now. So the moment of the event is put in the
     /// words of the event, and the two can be told apart.
     static func theMoment(of date: Date) -> String {
-        compactFormatter.string(from: date)
+        momentLock.lock()
+        defer { momentLock.unlock() }
+        return compactFormatter.string(from: date)
     }
 }
 

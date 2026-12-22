@@ -570,7 +570,7 @@ enum DNSProviderRevival {
             manager.isEnabled = true
             manager.saveToPreferences { error in
                 let words = error.map { whatTheSystemSaid($0) }
-                if let error {
+                if error != nil {
                     AppLog.write("the entry of the dns proxy could not be written on again: \(words ?? "")", level: "WARN")
                 }
                 // The step of the first kind is one write, and the write is
@@ -582,7 +582,7 @@ enum DNSProviderRevival {
             manager.isEnabled = false
             manager.saveToPreferences { error in
                 let offWords = error.map { whatTheSystemSaid($0) }
-                if let error {
+                if error != nil {
                     AppLog.write("the entry of the dns proxy could not be turned off for the chance: \(offWords ?? "")", level: "WARN")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitBetweenTheTwoWrites) {
@@ -590,7 +590,7 @@ enum DNSProviderRevival {
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
                         let onWords = error.map { whatTheSystemSaid($0) }
-                        if let error {
+                        if error != nil {
                             AppLog.write("the entry of the dns proxy could not be written on again: \(onWords ?? "")", level: "WARN")
                         }
                         // Both halves of the step are said: the one that
@@ -621,7 +621,7 @@ enum DNSProviderRevival {
         case .takeItOutAndPutItBack:
             manager.removeFromPreferences { error in
                 let outWords = error.map { whatTheSystemSaid($0) }
-                if let error {
+                if error != nil {
                     AppLog.write("the entry of the dns proxy could not be taken out for the chance: \(outWords ?? "")", level: "WARN")
                 } else {
                     // The entry is out of the system now, and that is seen
@@ -644,7 +644,7 @@ enum DNSProviderRevival {
                     manager.isEnabled = true
                     manager.saveToPreferences { error in
                         let onWords = error.map { whatTheSystemSaid($0) }
-                        if let error {
+                        if error != nil {
                             AppLog.write("the entry of the dns proxy could not be written into the system again: \(onWords ?? "")", level: "WARN")
                         }
                         // Both halves of the step are said, the one that takes

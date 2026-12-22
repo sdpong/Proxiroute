@@ -111,10 +111,10 @@ enum ProviderDiagnostics {
     // The gates are in this order: the level first, then the name, then the
     // table of the lines that were said. A line that is not to be written
     // does not take a place in the table either.
-    static func note(_ message: String, level: LogLevel, about name: String? = nil) {
+    static func note(_ message: @autoclosure () -> String, level: LogLevel, about name: String? = nil) {
         guard level.isWritten(at: ProviderDiagnostics.theLevel) else { return }
         guard !OwnQuestions.isOurs(name) else { return }
-        os_log("%{public}@", log: osLog, type: type(of: level), message)
+        os_log("%{public}@", log: osLog, type: type(of: level), message())
     }
 
     // A line that is not written every time.
@@ -136,12 +136,12 @@ enum ProviderDiagnostics {
     // The gates are in this order: the level first, then the name, then the
     // table of the lines that were said. A line that is not to be written
     // does not take a place in the table either.
-    static func note(_ message: String, level: LogLevel, about name: String? = nil,
+    static func note(_ message: @autoclosure () -> String, level: LogLevel, about name: String? = nil,
                      atMostEvery interval: TimeInterval, key: String) {
         guard level.isWritten(at: ProviderDiagnostics.theLevel) else { return }
         guard !OwnQuestions.isOurs(name) else { return }
         guard shouldSay(key, every: interval) else { return }
-        os_log("%{public}@", log: osLog, type: type(of: level), message)
+        os_log("%{public}@", log: osLog, type: type(of: level), message())
     }
 
     // The kind of the line in the log of the system.

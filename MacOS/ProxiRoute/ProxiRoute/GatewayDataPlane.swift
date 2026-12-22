@@ -344,9 +344,7 @@ final class GatewayDataPlane {
 
     // The rows of the table of the terminals, as they are right now.
     func flowRows() -> [GatewayFlowRow] {
-        trafficLock.lock()
-        defer { trafficLock.unlock() }
-        return GatewayDataPlane.rows(of: liveFlows.values.sorted { $0.id > $1.id })
+        return trafficRowsSnapshot().rows
     }
 
     // The traffic of the terminals of the network, as the window shows it.
@@ -354,6 +352,17 @@ final class GatewayDataPlane {
     // Every terminal has a line of its own: the terminals of the network are
     // counted apart from each other and from the traffic of this machine.
     func trafficSnapshot() -> (flows: [GatewayFlow], totals: [GatewayProxyTotal]) {
+        let all = trafficRowsSnapshot()
+        return (all.flows, all.totals)
+    }
+
+    // Everything the window asks for in one round: the open flows, the total
+    // of every terminal, and the rows of the terminals.
+    //
+    // A round used to take the lock twice and sort the same flows twice: once
+    // for the totals and once for the rows. One lock and one sort now give
+    // all three, and the rows and the totals come from the same list.
+    func trafficRowsSnapshot() -> (flows: [GatewayFlow], totals: [GatewayProxyTotal], rows: [GatewayFlowRow]) {
         trafficLock.lock()
         defer { trafficLock.unlock() }
         let flows = liveFlows.values.sorted { $0.id > $1.id }
@@ -362,7 +371,7 @@ final class GatewayDataPlane {
         // bytes have not been added to the total yet, they only go there when
         // they end.
         var totals = proxyTotals
-        for flow in liveFlows.values {
+        for flow in flows {
             var byProxy = totals[flow.client] ?? [:]
             var total = byProxy[flow.proxy, default: (connections: 0, up: 0, down: 0)]
             total.up += flow.bytesUp
@@ -383,7 +392,7 @@ final class GatewayDataPlane {
             if lhs.client != rhs.client { return lhs.client < rhs.client }
             return lhs.proxy < rhs.proxy
         }
-        return (flows, rows)
+        return (flows, rows, GatewayDataPlane.rows(of: flows))
     }
 
     // The port the datagrams are taken in on.
@@ -1380,7 +1389,7 @@ final class GatewayDataPlane {
         // an address of this machine - and the name in the first message of
         // the client says where it was going after all.
         var address = originalAddress
-        var port = originalPort
+        let port = originalPort
         var names: [String] = []
         var head = Data()
 

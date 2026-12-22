@@ -34,7 +34,7 @@ import NetworkExtension
 enum DNSExitBook {
 
     // What the book says.
-    enum Action: Equatable {
+    nonisolated enum Action: Equatable {
         // there is nothing of ours that is on: nothing is written
         case nothing
         // the entry of this app is there and it is on: it has to go off

@@ -643,7 +643,7 @@ final class GatewayController: ObservableObject {
             //
             // The door is on the loopback, so nothing of the network can reach
             // it, and it is opened for the terminals of the network alone.
-            GatewayDNSBridge.shared.open()
+            _ = GatewayDNSBridge.shared.open()
         } else {
             // The rules of the filter are not in place, so no traffic comes
             // in. The program stops listening as well, or it would wait for
@@ -772,6 +772,14 @@ final class GatewayController: ObservableObject {
     func trafficSnapshot() -> (flows: [GatewayDataPlane.GatewayFlow],
                                 totals: [GatewayDataPlane.GatewayProxyTotal]) {
         return dataPlane.trafficSnapshot()
+    }
+
+    // Everything the window asks for in one round: the flows, the totals and
+    // the rows of the terminals, taken in one lock and one sort of the plane.
+    func trafficRowsSnapshot() -> (flows: [GatewayDataPlane.GatewayFlow],
+                                   totals: [GatewayDataPlane.GatewayProxyTotal],
+                                   rows: [GatewayDataPlane.GatewayFlowRow]) {
+        return dataPlane.trafficRowsSnapshot()
     }
 
     // The table that is in the plane of the gateway, told as it is.

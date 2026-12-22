@@ -326,7 +326,7 @@ final class LocalProxyServer {
 
     private func handleHTTP(fd: Int32, first: UInt8, peer: String) {
         guard let head = LocalProxySocket.recvUntil(fd, Data("\r\n\r\n".utf8)) else { return }
-        var text = String(decoding: [first] + head, as: UTF8.self)
+        let text = String(decoding: [first] + head, as: UTF8.self)
         // the head that was read is the request, and it goes on to the far
         // side as it is
         var request = Data([first])
@@ -619,27 +619,38 @@ final class LocalProxyServer {
         // bytes have not been added to the total yet, they only go there when
         // they end. The extension counts it the same way, so the numbers of
         // the two are of the same kind.
-        var totals = proxyTotals
-        for flow in liveFlows.values {
-            var byProxy = totals[flow.client] ?? [:]
-            var total = byProxy[flow.proxy, default: (connections: 0, up: 0, down: 0)]
-            total.up += flow.bytesUp
-            total.down += flow.bytesDown
-            byProxy[flow.proxy] = total
-            totals[flow.client] = byProxy
+        //
+        // The closed totals are not copied and changed any more: the bytes of
+        // the open flows are added up here, and the rows are built from the
+        // two client by client and proxy by proxy in order. The copy of the
+        // whole table every second is gone, and the rows come out sorted
+        // without a second sort of the rows.
+        var open: [String: [String: (up: Int64, down: Int64)]] = [:]
+        for flow in flows {
+            var byProxy = open[flow.client] ?? [:]
+            var extra = byProxy[flow.proxy, default: (up: 0, down: 0)]
+            extra.up += flow.bytesUp
+            extra.down += flow.bytesDown
+            byProxy[flow.proxy] = extra
+            open[flow.client] = byProxy
         }
 
         var rows: [ServerProxyTotal] = []
-        for (client, byProxy) in totals {
-            for (proxy, total) in byProxy {
+        var clients = Set(proxyTotals.keys)
+        clients.formUnion(open.keys)
+        for client in clients.sorted() {
+            let closed = proxyTotals[client] ?? [:]
+            let opened = open[client] ?? [:]
+            var proxies = Set(closed.keys)
+            proxies.formUnion(opened.keys)
+            for proxy in proxies.sorted() {
+                let total = closed[proxy] ?? (connections: 0, up: 0, down: 0)
+                let extra = opened[proxy] ?? (up: 0, down: 0)
                 rows.append(ServerProxyTotal(client: client, proxy: proxy,
                                              connections: total.connections,
-                                             bytesUp: total.up, bytesDown: total.down))
+                                             bytesUp: total.up + extra.up,
+                                             bytesDown: total.down + extra.down))
             }
-        }
-        rows.sort { lhs, rhs in
-            if lhs.client != rhs.client { return lhs.client < rhs.client }
-            return lhs.proxy < rhs.proxy
         }
         return (flows, rows)
     }

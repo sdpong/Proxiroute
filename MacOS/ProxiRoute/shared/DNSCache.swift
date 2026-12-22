@@ -46,10 +46,91 @@ enum DNSCache {
         }
     }
 
+    // One deadline in the heap below: the moment an entry goes out of date
+    // and the key it belongs to.
+    private struct Deadline {
+        let expires: TimeInterval
+        let key: String
+    }
+
     private static let lock = NSLock()
     private static var entries: [String: Entry] = [:]
+    // The deadlines of the entries, kept as a min-heap on `expires` so that
+    // the oldest answer can be found without walking the whole table.
+    //
+    // An entry that is replaced or removed leaves its old record behind; a
+    // record is skipped when it reaches the top if it does not match the entry
+    // that is in the table now, and the heap is rebuilt from the table when it
+    // has grown past twice the table plus a little.
+    private static var deadlines: [Deadline] = []
     private static var hits = 0
     private static var misses = 0
+
+    private static func pushDeadline(_ record: Deadline) {
+        deadlines.append(record)
+        var index = deadlines.count - 1
+        while index > 0 {
+            let parent = (index - 1) / 2
+            if deadlines[parent].expires <= deadlines[index].expires { break }
+            deadlines.swapAt(parent, index)
+            index = parent
+        }
+    }
+
+    private static func popDeadline() -> Deadline? {
+        guard !deadlines.isEmpty else { return nil }
+        let first = deadlines[0]
+        let last = deadlines.removeLast()
+        if !deadlines.isEmpty {
+            deadlines[0] = last
+            siftDeadlineDown(0)
+        }
+        return first
+    }
+
+    private static func siftDeadlineDown(_ index: Int) {
+        var parent = index
+        while true {
+            let left = parent * 2 + 1
+            if left >= deadlines.count { break }
+            let right = left + 1
+            var smallest = left
+            if right < deadlines.count && deadlines[right].expires < deadlines[left].expires {
+                smallest = right
+            }
+            if deadlines[parent].expires <= deadlines[smallest].expires { break }
+            deadlines.swapAt(parent, smallest)
+            parent = smallest
+        }
+    }
+
+    private static func rebuildDeadlinesLocked() {
+        deadlines.removeAll(keepingCapacity: true)
+        for (key, entry) in entries {
+            deadlines.append(Deadline(expires: entry.expires, key: key))
+        }
+        if deadlines.count < 2 { return }
+        var index = deadlines.count / 2 - 1
+        while index >= 0 {
+            siftDeadlineDown(index)
+            index -= 1
+        }
+    }
+
+    private static func dropOldestEntryLocked() {
+        while let oldest = popDeadline() {
+            if let entry = entries[oldest.key], entry.expires == oldest.expires {
+                entries.removeValue(forKey: oldest.key)
+                return
+            }
+        }
+    }
+
+    private static func compactDeadlinesIfNeededLocked() {
+        if deadlines.count > entries.count * 2 + 32 {
+            rebuildDeadlinesLocked()
+        }
+    }
 
     // The key of a question: the name and the kind of record that is asked
     // for. The kind is part of the key, because the address of a name and the
@@ -72,6 +153,7 @@ enum DNSCache {
         }
         guard entry.expires > now else {
             entries.removeValue(forKey: key)
+            compactDeadlinesIfNeededLocked()
             misses += 1
             return nil
         }
@@ -103,11 +185,13 @@ enum DNSCache {
         guard let ttl else { return }
         lock.lock()
         defer { lock.unlock() }
-        if entries.count >= DNSCache.limit,
-           let oldest = entries.min(by: { $0.value.expires < $1.value.expires })?.key {
-            entries.removeValue(forKey: oldest)
+        let expires = now + ttl
+        if entries.count >= DNSCache.limit {
+            dropOldestEntryLocked()
         }
-        entries[key] = Entry(answer: answer, expires: now + ttl)
+        entries[key] = Entry(answer: answer, expires: expires)
+        pushDeadline(Deadline(expires: expires, key: key))
+        compactDeadlinesIfNeededLocked()
     }
 
     // The answer that says the question was not answered is kept for a moment.
@@ -146,6 +230,7 @@ enum DNSCache {
     static func clear() {
         lock.lock()
         entries.removeAll()
+        deadlines.removeAll()
         hits = 0
         misses = 0
         lock.unlock()

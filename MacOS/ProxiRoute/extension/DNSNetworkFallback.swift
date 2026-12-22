@@ -217,18 +217,101 @@ enum DNSNetworkFallback {
             let expires: TimeInterval
         }
 
+        // One deadline in the heap below: the moment an entry goes out of date
+        // and the key it belongs to.
+        private struct Deadline {
+            let expires: TimeInterval
+            let key: String
+        }
+
         private let lock = NSLock()
         private var entries: [String: Entry] = [:]
+        // The deadlines of the entries, kept as a min-heap on `expires` so that
+        // the oldest answer can be found without walking the whole table.
+        // A record whose entry was replaced or removed is skipped when it
+        // reaches the top, and the heap is rebuilt from the table when it has
+        // grown past twice the table plus a little.
+
+        // The helpers below are called with the lock held.
+        private var deadlines: [Deadline] = []
+
+        private func pushDeadline(_ record: Deadline) {
+            deadlines.append(record)
+            var index = deadlines.count - 1
+            while index > 0 {
+                let parent = (index - 1) / 2
+                if deadlines[parent].expires <= deadlines[index].expires { break }
+                deadlines.swapAt(parent, index)
+                index = parent
+            }
+        }
+
+        private func popDeadline() -> Deadline? {
+            guard !deadlines.isEmpty else { return nil }
+            let first = deadlines[0]
+            let last = deadlines.removeLast()
+            if !deadlines.isEmpty {
+                deadlines[0] = last
+                siftDeadlineDown(0)
+            }
+            return first
+        }
+
+        private func siftDeadlineDown(_ index: Int) {
+            var parent = index
+            while true {
+                let left = parent * 2 + 1
+                if left >= deadlines.count { break }
+                let right = left + 1
+                var smallest = left
+                if right < deadlines.count && deadlines[right].expires < deadlines[left].expires {
+                    smallest = right
+                }
+                if deadlines[parent].expires <= deadlines[smallest].expires { break }
+                deadlines.swapAt(parent, smallest)
+                parent = smallest
+            }
+        }
+
+        private func rebuildDeadlinesLocked() {
+            deadlines.removeAll(keepingCapacity: true)
+            for (key, entry) in entries {
+                deadlines.append(Deadline(expires: entry.expires, key: key))
+            }
+            if deadlines.count < 2 { return }
+            var index = deadlines.count / 2 - 1
+            while index >= 0 {
+                siftDeadlineDown(index)
+                index -= 1
+            }
+        }
+
+        private func dropOldestEntryLocked() {
+            while let oldest = popDeadline() {
+                if let entry = entries[oldest.key], entry.expires == oldest.expires {
+                    entries.removeValue(forKey: oldest.key)
+                    return
+                }
+            }
+        }
+
+        private func compactDeadlinesIfNeededLocked() {
+            if deadlines.count > entries.count * 2 + 32 {
+                rebuildDeadlinesLocked()
+            }
+        }
 
         func remember(_ answer: Data, for key: String, fingerprint: String,
                       now: TimeInterval = Date().timeIntervalSince1970) {
             lock.lock()
             defer { lock.unlock() }
-            if entries.count >= Cache.limit,
-               let oldest = entries.min(by: { $0.value.expires < $1.value.expires })?.key {
-                entries.removeValue(forKey: oldest)
+            let expires = now + Cache.ttl
+            if entries.count >= Cache.limit {
+                dropOldestEntryLocked()
             }
-            entries[key] = Entry(answer: answer, fingerprint: fingerprint, expires: now + Cache.ttl)
+            entries[key] = Entry(answer: answer, fingerprint: fingerprint, expires: expires)
+            pushDeadline(Deadline(expires: expires, key: key))
+            compactDeadlinesIfNeededLocked()
         }
 
         // The answer of the machine, if it was given under the same policy.
@@ -239,6 +322,7 @@ enum DNSNetworkFallback {
             guard let entry = entries[key] else { return nil }
             guard entry.expires > now else {
                 entries.removeValue(forKey: key)
+                compactDeadlinesIfNeededLocked()
                 return nil
             }
             guard entry.fingerprint == fingerprint else { return nil }
@@ -249,6 +333,7 @@ enum DNSNetworkFallback {
         func clear() {
             lock.lock()
             entries.removeAll()
+            deadlines.removeAll()
             lock.unlock()
         }
     }

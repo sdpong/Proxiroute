@@ -1375,7 +1375,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         serverFlows = snapshot.flows
         serverTotals = snapshot.totals
         activity.localProxyClients = localProxyServer.connectionCount
-        publishTraffic()
+        // publishTraffic already publishes the live flows when it runs; the
+        // separate call is only for a round that was held back by its interval
+        if !publishTraffic() { publishLiveFlows() }
     }
 
     // how often the traffic of the server is read
@@ -1410,11 +1412,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private func pollGatewayTraffic() {
         // the lists are not refreshed while a menu is drawn - see pollFlows
         guard !StandardMenuLocalizer.isDrawing else { return }
-        let snapshot = gateway.trafficSnapshot()
-        gatewayRows = gateway.flowRows()
+        let snapshot = gateway.trafficRowsSnapshot()
+        gatewayRows = snapshot.rows
         gatewayTotals = snapshot.totals
-        publishTraffic()
-        publishLiveFlows()
+        // publishTraffic already publishes the live flows when it runs; the
+        // separate call is only for a round that was held back by its interval
+        if !publishTraffic() { publishLiveFlows() }
     }
 
     // how often the traffic of the gateway is read
@@ -1797,7 +1800,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // the restart. A change that only carries the rules along would
             // not be allowed to ask for the restart while the window's change
             // is the one that is running.
-            ruleSyncBook.beginChange()
+            _ = ruleSyncBook.beginChange()
             deliverChangeToExtension()
             sendTrafficLoggingToExtension(isTrafficLoggingEnabled)
             sendDNSPolicyToExtension()
@@ -2040,7 +2043,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // rules window: the rules that used the chain are on DIRECT
                 // now. So this is a change of its own, and the list that is
                 // running has to be the new one.
-                ruleSyncBook.beginChange()
+                _ = ruleSyncBook.beginChange()
                 deliverChangeToExtension()
             }
         }
@@ -2084,7 +2087,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // rules window: the rules that used the proxy are on DIRECT
                 // now. So this is a change of its own, and the list that is
                 // running has to be the new one.
-                ruleSyncBook.beginChange()
+                _ = ruleSyncBook.beginChange()
                 deliverChangeToExtension()
             }
         }
@@ -3515,7 +3518,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // away, and it does not decide what the entry is now.
                 guard !self.theAnswerOfTheMachineIsStale(question, from: .theEntryIsOff) else { return }
                 self.noteHowTheMachineCameBack(cameBack, from: .theEntryIsOff)
-                self.noteWhatTheMachineSaid(dark, from: .theEntryIsOff)
+                _ = self.noteWhatTheMachineSaid(dark, from: .theEntryIsOff)
                 let decision = self.providerBook.noteTheEntryIsOff(machineHasAName: !dark)
                 if decision == .turnItOff {
                     // The log of the app says what really happened: the
@@ -4536,7 +4539,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // without the lock the two could pass each other and the tunnel
             // would come up behind the back of the person who stopped it.
             var theTunnelWasStarted = false
-            self.manualStop.runIfNotStoppedByHand {
+            _ = self.manualStop.runIfNotStoppedByHand {
                 theTunnelWasStarted = true
 
                 // This is a new attempt of the start of the tunnel, and the
@@ -5836,7 +5839,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 self.noteTheTableOfTheExtension(table, at: line.date)
             }
             if let connection = line.connection {
-                if let c = makeConnectionLog(connection, date: line.date) { newConnections.append(c) }
+                if let c = makeConnectionLog(connection, date: line.date, shownTime: line.shownTime) { newConnections.append(c) }
                 // every connection that was decided counts towards the proxy it went through
                 proxyConnections[proxyName(connection.proxy), default: 0] += 1
                 trafficChanged = true
@@ -5877,10 +5880,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // used to rebuild the window.
         if !newConnections.isEmpty {
             pendingConnections.append(contentsOf: newConnections)
+            if pendingConnections.count > maxLogEntries {
+                pendingConnections.removeFirst(pendingConnections.count - maxLogEntries)
+            }
             scheduleConnectionFlush()
         }
         if !newActivity.isEmpty {
             pendingActivity.append(contentsOf: newActivity)
+            if pendingActivity.count > maxLogEntries {
+                pendingActivity.removeFirst(pendingActivity.count - maxLogEntries)
+            }
             scheduleActivityFlush()
         }
         if trafficChanged { publishTraffic() }
@@ -5979,7 +5988,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     }
 
     // Builds the table: one row for every proxy the traffic went through.
-    private func publishTraffic() {
+    @discardableResult
+    private func publishTraffic() -> Bool {
         // The window is not redrawn while a menu is drawn.
         //
         // A redraw makes SwiftUI build the menu bar again, and macOS puts its
@@ -5987,7 +5997,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // is looking at it changes its height. That is the ghost under the
         // dropdown of the window menu. The numbers go out with the next
         // round, a moment later.
-        guard !StandardMenuLocalizer.isDrawing else { return }
+        guard !StandardMenuLocalizer.isDrawing else { return false }
         // The window is redrawn from what is published, and the log brings several
         // lines a second. Putting them out as they come would redraw the window
         // for every line of them.
@@ -5996,7 +6006,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // too soon: the numbers go out with the next round
             trafficPublishPending = true
             scheduleTrafficPublish()
-            return
+            return false
         }
         lastTrafficPublish = now
         trafficPublishPending = false
@@ -6036,10 +6046,6 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     bytesKnown: total.proxy != "Direct"
                 ))
             }
-            // the flows that are over are not needed any more: the totals above hold what they
-            // carried, and a window that is open for days would otherwise hold every flow that
-            // ever went through the machine
-            loggedFlows = loggedFlows.filter { !$0.value.ended || liveFlowIds.contains($0.key) }
         } else {
             // nothing came from the extension yet: the numbers the app counted itself are
             // shown until they do
@@ -6065,6 +6071,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 ))
             }
         }
+        // The flows that are over are not needed any more: the totals hold what they
+        // carried, and a window that is open for days would otherwise hold every flow
+        // that ever went through the machine. The table of the local mode is built
+        // from the flows themselves until the totals of the extension arrive, so the
+        // ended ones are kept only while there are no totals; in the server and the
+        // gateway mode the table comes from other totals and the ended flows go at once.
+        if runtimeMode != .local || !extensionTotals.isEmpty {
+            loggedFlows = loggedFlows.filter { !$0.value.ended || liveFlowIds.contains($0.key) }
+        }
         // The machine first, then the clients of the network by address; the
         // busiest proxy of a source on top, the same way Proxifier puts the
         // traffic it moved on top
@@ -6084,6 +6099,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
         setProxyTraffic(rows)
         publishLiveFlows()
+        return true
     }
 
     // Publishes the traffic rows, but only when they really changed.
@@ -6596,7 +6612,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     }
 
     // The same, for a line that came out of the unified log.
-    private func makeConnectionLog(_ connection: ExtensionLogReader.Connection, date: Date? = nil) -> ConnectionLog? {
+    private func makeConnectionLog(_ connection: ExtensionLogReader.Connection, date: Date? = nil,
+                                   shownTime: String = "") -> ConnectionLog? {
         guard isTrafficLoggingEnabled else { return nil }
 
         connectionIdCounter &+= 1
@@ -6604,7 +6621,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             id: connectionIdCounter,
             // the line knows when it was written, and a line that came from the
             // backlog says so - the time it was read is not the same thing
-            timestamp: date.map { timestampFormatter.string(from: $0) } ?? getCurrentTimestamp(),
+            timestamp: !shownTime.isEmpty ? shownTime
+                : (date.map { timestampFormatter.string(from: $0) } ?? getCurrentTimestamp()),
             connectionProtocol: connection.proto,
             process: connection.process,
             destination: connection.destination,
@@ -6623,8 +6641,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         activityIdCounter &+= 1
         return ActivityLog(
             id: activityIdCounter,
-            // the line knows when it was written
-            timestamp: timestampFormatter.string(from: line.date),
+            // the line knows when it was written; the words were made once for
+            // the second of the line when the line was read
+            timestamp: line.shownTime.isEmpty ? timestampFormatter.string(from: line.date) : line.shownTime,
             level: line.level,
             message: line.text
         )
@@ -7510,6 +7529,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             message: message
         )
         pendingActivity.append(log)
+        if pendingActivity.count > maxLogEntries {
+            pendingActivity.removeFirst(pendingActivity.count - maxLogEntries)
+        }
         scheduleActivityFlush()
     }
     

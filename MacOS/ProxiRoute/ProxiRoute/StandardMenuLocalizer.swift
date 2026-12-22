@@ -175,6 +175,13 @@ enum StandardMenuLocalizer {
 
         guard let menu = NSApp.mainMenu else { return }
 
+        // The same menu has nothing to rename and nothing to hide: the timer
+        // calls this every two seconds while the app is in front, and a pass
+        // that has already been done is skipped by the fingerprint of what
+        // the menu bar holds right now. A pass that changes anything records
+        // the fingerprint left after the change.
+        if fingerprint(of: menu) == lastFingerprint { return }
+
         // The titles of the menus of the menu bar itself are left alone.
         //
         // They are drawn by SwiftUI, and SwiftUI draws the menu bar again
@@ -228,6 +235,33 @@ enum StandardMenuLocalizer {
         // And what the window menu holds at the moment. It is only looked
         // at, never changed - see the note at the top.
         reportWindowMenu(menu)
+
+        lastFingerprint = fingerprint(of: menu)
+    }
+
+    // A fingerprint of the names the menu bar holds right now: the title
+    // and the hidden flag of every item, through the submenus of the items
+    // that are not hidden.
+    //
+    // applyNow() is called by the timer every two seconds and by the notices
+    // of the app; a menu bar that has not changed has nothing to rename or
+    // to hide. The fingerprint is read first, and when it is the same as the
+    // one left by the last pass the pass is skipped without writing a title
+    // or looking at the window menu again.
+    private static func fingerprint(of menu: NSMenu) -> String {
+        var text = ""
+        func add(_ menu: NSMenu) {
+            for item in menu.items {
+                text += item.isHidden ? "1" : "0"
+                text += item.title
+                text += "\u{1F}"
+                if !item.isHidden, let submenu = item.submenu {
+                    add(submenu)
+                }
+            }
+        }
+        add(menu)
+        return text
     }
 
     // Writes what does not belong to the window menu of the app into the log.
@@ -592,6 +626,8 @@ enum StandardMenuLocalizer {
     private static var menuTimer: Timer?
     // the titles the menu bar had the last time it was looked at
     private static var lastTitles = ""
+    // the fingerprint of the menu bar left by the last pass
+    private static var lastFingerprint = ""
     // the last line about the items that do not belong to the window menu
     private static var lastNoise = ""
 

@@ -120,6 +120,8 @@ final class Socks5UDPRelay {
     // back the second time is the question that was there all along, and
     // giving it the rest of the time makes it certain that it is read.
     private static let firstSlice: TimeInterval = 0.3
+    // how large the buffer for one datagram of the relay is
+    private static let readBufferSize = 4096
     // how many sockets are in use at this moment
     private var busySockets = 0
     // how many sockets were at work at the most
@@ -338,7 +340,7 @@ final class Socks5UDPRelay {
         let taken = takeSocket(timeout: min(timeout * 0.5, Socks5UDPRelay.maxSocketWait))
         // how long the wait for a socket was: it comes out of the budget of
         // the question, so it is worth knowing how much of it there is
-        var socketWait = Date().timeIntervalSince(started)
+        let socketWait = Date().timeIntervalSince(started)
         // from the datagram going out to the answer coming back
         var trip = 0.0
         // whether the question was answered at all
@@ -436,6 +438,12 @@ final class Socks5UDPRelay {
         // three hundred milliseconds and not six hundred.
         var slice = min(budget / 2, Socks5UDPRelay.firstSlice)
         var left = budget
+        // One buffer for the datagrams of this question, taken once and used
+        // again for the second try. Its bytes are not cleared: the part that
+        // recv did not write is never read.
+        let readBytes = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: Socks5UDPRelay.readBufferSize, alignment: 1)
+        defer { readBytes.deallocate() }
         while true {
             let sent = packet.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return 0 }
@@ -455,14 +463,15 @@ final class Socks5UDPRelay {
             let sentAt = Date()
 
             let deadline = Socks5UDPRelay.deadline(in: min(slice, left))
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            var waiting = true
+            let waiting = true
             while waiting && ProcessInfo.processInfo.systemUptime < deadline {
                 if !Socks5UDPRelay.waitForRead(fd, deadline: deadline) { break }
-                let received = recv(fd, &buffer, buffer.count, 0)
+                let received = recv(fd, readBytes.baseAddress, readBytes.count, 0)
                 if received > 0 {
-                    let data = Data(buffer[0..<received])
-                    guard let payload = Socks5UDPRelay.stripUDPHeader(data) else {
+                    // The datagram is read where it lies in the buffer; only
+                    // the payload is copied out, as a Data of its own.
+                    let datagram = UnsafeRawBufferPointer(start: readBytes.baseAddress, count: received)
+                    guard let payload = Socks5UDPRelay.stripUDPHeader(datagram) else {
                         // Something came in and could not be read. It is
                         // written down, because a window in which something
                         // came in cannot be used to say that the road was
@@ -687,21 +696,56 @@ final class Socks5UDPRelay {
         return header
     }
 
-    // Takes the header off a datagram that came back.
-    static func stripUDPHeader(_ data: Data) -> Data? {
-        let b = [UInt8](data)
-        guard b.count >= 5 else { return nil }
+    // Takes the header off a datagram that is sitting in the buffer it was
+    // read into.
+    //
+    // The bytes of the header are read in place and only the payload is
+    // copied out as a Data of its own, so the datagram is not turned into a
+    // Data and then sliced again for every answer that comes back. The rule
+    // is the same as stripUDPHeader(_ data: Data) byte for byte.
+    static func stripUDPHeader(_ bytes: UnsafeRawBufferPointer) -> Data? {
+        let count = bytes.count
+        guard count >= 5, let base = bytes.baseAddress else { return nil }
+        let b = base.assumingMemoryBound(to: UInt8.self)
+        let offset: Int
         switch b[3] {
         case 0x01:
-            guard b.count >= 10 else { return nil }
-            return Data(b[10...])
+            guard count >= 10 else { return nil }
+            offset = 10
         case 0x03:
             let length = Int(b[4])
-            guard b.count >= 5 + length + 2 else { return nil }
-            return Data(b[(5 + length + 2)...])
+            guard count >= 5 + length + 2 else { return nil }
+            offset = 5 + length + 2
         case 0x04:
-            guard b.count >= 22 else { return nil }
-            return Data(b[22...])
+            guard count >= 22 else { return nil }
+            offset = 22
+        default:
+            return nil
+        }
+        return Data(bytes: b + offset, count: count - offset)
+    }
+
+    // Takes the header off a datagram that came back.
+    //
+    // The header is read out of the bytes of the data itself and the payload is
+    // returned as a slice of it, without turning the whole datagram into an
+    // array of bytes and back: the datagram comes back for every question that
+    // goes over this road.
+    static func stripUDPHeader(_ data: Data) -> Data? {
+        let count = data.count
+        guard count >= 5 else { return nil }
+        let start = data.startIndex
+        switch data[start + 3] {
+        case 0x01:
+            guard count >= 10 else { return nil }
+            return Data(data.dropFirst(10))
+        case 0x03:
+            let length = Int(data[start + 4])
+            guard count >= 5 + length + 2 else { return nil }
+            return Data(data.dropFirst(5 + length + 2))
+        case 0x04:
+            guard count >= 22 else { return nil }
+            return Data(data.dropFirst(22))
         default:
             return nil
         }
@@ -760,7 +804,7 @@ final class Socks5UDPRelay {
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
         var address = target.address
-        var length = target.length
+        let length = target.length
         let result = withUnsafePointer(to: &address) { pointer -> Int32 in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { rebound in
                 connect(fd, rebound, length)
@@ -885,7 +929,10 @@ final class Socks5UDPRelay {
     // question of a program for ever.
     static func readExactly(_ fd: Int32, count: Int, deadline: TimeInterval) -> Data? {
         var out = Data()
-        var buffer = [UInt8](repeating: 0, count: 512)
+        // The buffer is no larger than what is still asked for: most reads of
+        // the handshake ask for two, four or six bytes, and a buffer of 512
+        // for each of them was clearing and allocating far more than it used.
+        var buffer = [UInt8](repeating: 0, count: min(512, max(count, 1)))
         while out.count < count {
             guard waitForRead(fd, deadline: deadline) else { return nil }
             let received = recv(fd, &buffer, min(buffer.count, count - out.count), 0)

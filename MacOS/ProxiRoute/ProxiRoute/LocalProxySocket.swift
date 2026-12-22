@@ -105,7 +105,7 @@ enum LocalProxySocket {
                 // holds them
                 parsed.rawValue.withUnsafeBytes { raw in
                     withUnsafeMutableBytes(of: &local.sin6_addr) { destination in
-                        raw.copyBytes(to: destination)
+                        _ = raw.copyBytes(to: destination)
                     }
                 }
             }
@@ -160,7 +160,7 @@ enum LocalProxySocket {
                 // an address that does not answer waits for a minute and a
                 // half, and the person who asked for a connection should not
                 // wait that long.
-                var flags = fcntl(fd, F_GETFL, 0)
+                let flags = fcntl(fd, F_GETFL, 0)
                 _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
                 // the address of the socket is a pointer: the sockaddr itself
                 // is what is passed on
@@ -189,7 +189,6 @@ enum LocalProxySocket {
                 lastCode = code
                 Darwin.close(fd)
                 if candidate == first {
-                    let reason = String(cString: strerror(code))
                     candidate = addr.pointee.ai_next
                     continue
                 }
