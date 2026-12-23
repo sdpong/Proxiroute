@@ -67,11 +67,19 @@ book_mark_method() {
 
 # The mark of the words that a test said.
 # <the file the test said them in>
+#
+# The lines are sorted in the C order of the bytes, and not in the order of
+# the locale of the machine. The order of the locale is not the same on every
+# machine: it puts the capital letters and the punctuation at other places -
+# in the en_US order a line with an X in the middle moves to another place -
+# so the same words gave two different marks on two machines, and the book
+# said that sixteen tests said something else when they said the same thing.
+# A mark of the words must be the same mark wherever the run happens.
 book_mark() {
     local file="$1"
     case "$MARK_METHOD" in
         1) grep "^[[:space:]]*ok[[:space:]]" "$file" | shasum -a 256 | cut -c1-16 ;;
-        2) grep "^[[:space:]]*ok[[:space:]]" "$file" | sort | shasum -a 256 | cut -c1-16 ;;
+        2) grep "^[[:space:]]*ok[[:space:]]" "$file" | LC_ALL=C sort | shasum -a 256 | cut -c1-16 ;;
         *) echo "none" ;;
     esac
 }
@@ -226,6 +234,8 @@ book_write() {
     echo "# the check is there and it is not the same check any more."
     echo "# method $(book_method)"
     echo "# mark method $(book_mark_method)"
-    sort "$new"
+    # the lines of the book are in the C order as well, so that the file
+    # written on one machine is the same file on every other machine
+    LC_ALL=C sort "$new"
   } > "$book"
 }
