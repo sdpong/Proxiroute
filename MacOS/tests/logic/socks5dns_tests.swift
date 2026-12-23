@@ -559,11 +559,18 @@ if gone.start(), there.start() {
     policy.remoteResolvers = ["127.0.0.1:53"]
     gone.setAnswersUDP(false)
     there.setAnswersUDP(false)
+    // The second server is called 127.1 and not localhost. Both mean this
+    // machine, but the name localhost depends on how the machine resolves
+    // names: on the CI runner the connections to localhost did not reach a
+    // server that listens on 127.0.0.1, and these tests failed there. 127.1
+    // is read as the number 127.0.0.1 by getaddrinfo without asking a
+    // resolver, and it still gives the second server a label of its own:
+    // "127.0.0.1:..." is asked before "127.1:...".
     DNSRelayStore.shared.set([["host": "127.0.0.1",
                                 "port": Int(gone.listenPort),
                                 "username": "",
                                 "password": ""],
-                               ["host": "localhost",
+                               ["host": "127.1",
                                 "port": Int(there.listenPort),
                                 "username": "",
                                 "password": ""]])
@@ -1463,7 +1470,7 @@ if budgetOne.start(), budgetOneSecond.start() {
                                 "port": Int(budgetOne.listenPort),
                                 "username": "",
                                 "password": ""],
-                               ["host": "localhost",
+                               ["host": "127.1",
                                 "port": Int(budgetOneSecond.listenPort),
                                 "username": "",
                                 "password": ""]])
@@ -1502,7 +1509,7 @@ if budgetTwo.start(), budgetTwoSecond.start() {
                                 "port": Int(budgetTwo.listenPort),
                                 "username": "",
                                 "password": ""],
-                               ["host": "localhost",
+                               ["host": "127.1",
                                 "port": Int(budgetTwoSecond.listenPort),
                                 "username": "",
                                 "password": ""]])
