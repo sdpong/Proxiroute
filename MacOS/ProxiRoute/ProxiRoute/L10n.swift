@@ -11,7 +11,7 @@ import Combine
 // The key of a translation is the English text itself. That keeps the two
 // sides next to each other in the source, and it makes a string that was
 // forgotten obvious: it simply stays English.
-enum L10n {
+nonisolated enum L10n {
 
     // The languages the app speaks.
     enum Language: String, CaseIterable, Identifiable {
@@ -749,7 +749,7 @@ enum L10n {
 // The views read the strings through L10n, which reads the language from here.
 // A view that wants to be redrawn when the language changes holds this object,
 // so the change reaches the window without a restart.
-final class LocalizationManager: ObservableObject {
+nonisolated final class LocalizationManager: ObservableObject {
     static let shared = LocalizationManager()
 
     // the key the language is remembered under

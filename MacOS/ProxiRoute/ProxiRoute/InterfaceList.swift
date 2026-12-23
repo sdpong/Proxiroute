@@ -50,8 +50,8 @@ final class InterfaceList: ObservableObject {
         monitor.pathUpdateHandler = { [weak self] path in
             let list = InterfaceList.entries(from: path.availableInterfaces)
             let status = path.status
+            guard let self else { return }
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.entries = list
                 // the proxy server binds its listener to one of them
                 self.onChange?(list.map { (kind: $0.kind, name: $0.name) })

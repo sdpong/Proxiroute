@@ -15,8 +15,8 @@ import NetworkExtension
 // The marker goes into the provider configuration, which is the one part of the
 // protocol this app is allowed to write.
 enum NetworkConfigOwner {
-    static let key = "owner"
-    static let value = "sdpong.ProxiRoute.fork"
+    nonisolated static let key = "owner"
+    nonisolated static let value = "sdpong.ProxiRoute.fork"
 
     // The bundle id of the extension of this app.
     //
@@ -30,7 +30,7 @@ enum NetworkConfigOwner {
     // found, updated in place and not written a second time. Without them the
     // old configuration would stay in the system list and the person would
     // see two entries with the same name.
-    static let olderValues = ["sdpong.ProxyBridge.fork"]
+    nonisolated static let olderValues = ["sdpong.ProxyBridge.fork"]
     // the name shows in System Settings > Network > VPN & Filters. It says which
     // build it belongs to, so two configurations of ProxiRoute can be told apart,
     // and it is short enough not to be cut off there.
@@ -44,7 +44,7 @@ enum NetworkConfigOwner {
     // not the provider bundle id: the id of the extension changed once, and a
     // configuration that was written before that still belongs to this app and has
     // to be updated instead of duplicated.
-    static func isOurs(_ manager: NETransparentProxyManager) -> Bool {
+    nonisolated static func isOurs(_ manager: NETransparentProxyManager) -> Bool {
         guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
         guard let marker = proto.providerConfiguration?[key] as? String else { return false }
         return marker == value || olderValues.contains(marker)
