@@ -106,17 +106,27 @@ enum ProcessEnumerator {
 
     // the kernel's p_comm is a fixed 17 byte field, so it is cut short. it is
     // only used when the path cannot be read at all.
+    //
+    // The bytes are decoded as they are, up to the first zero: the result of
+    // the prefix is not a C string any more, it has no zero at its end, and
+    // String(cString:) traps on an input without the zero (it did so on the
+    // x86_64 runner of the CI for every process of the list).
     private static func shortName(_ entry: kinfo_proc) -> String {
         return withUnsafeBytes(of: entry.kp_proc.p_comm) { raw in
-            let chars = raw.bindMemory(to: CChar.self)
-            return String(cString: Array(chars).prefix { $0 != 0 }.map { $0 })
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
         }
     }
 
     private static func readPath(_ pid: Int32) -> String {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buffer, UInt32(MAXPATHLEN)) > 0 else { return "" }
-        return String(cString: buffer)
+        let written = proc_pidpath(pid, &buffer, UInt32(MAXPATHLEN))
+        guard written > 0 else { return "" }
+        // the kernel says how many bytes it wrote; the buffer is read for
+        // those bytes only, and it is not required to end with a zero
+        let count = min(Int(written), buffer.count)
+        let bytes = buffer[0..<count].prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     // the owner of a process. the short flavor fills a proc_bsdshortinfo, which
