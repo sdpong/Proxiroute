@@ -26,11 +26,13 @@ object RuleText {
         val parts = text.split('|').map { it.trim() }
         val action = parts.getOrNull(0).orEmpty()
         if (action.isEmpty()) return@mapNotNull null
+        fun tokens(raw: String): List<String> =
+            raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         EngineRule(
             action = action,
-            hosts = parts.getOrNull(1).orEmpty().let { if (it.isEmpty()) emptyList() else listOf(it) },
-            ports = parts.getOrNull(2).orEmpty().let { if (it.isEmpty()) emptyList() else listOf(it) },
-            packages = parts.getOrNull(3).orEmpty().let { if (it.isEmpty()) emptyList() else listOf(it) }
+            hosts = tokens(parts.getOrNull(1).orEmpty()),
+            ports = tokens(parts.getOrNull(2).orEmpty()),
+            packages = tokens(parts.getOrNull(3).orEmpty())
         )
     }
 

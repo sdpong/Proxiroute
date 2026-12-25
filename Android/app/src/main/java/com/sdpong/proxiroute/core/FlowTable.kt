@@ -1,5 +1,6 @@
 package com.sdpong.proxiroute.core
 
+import com.sdpong.proxiroute.engine.DnsPolicy
 import com.sdpong.proxiroute.packet.IpPacket
 import com.sdpong.proxiroute.packet.PacketBuilder
 import com.sdpong.proxiroute.probe.OwnerAnswer
@@ -39,7 +40,7 @@ data class FlowRecord(
  */
 class FlowTable(
     private val writer: TunnelWriter,
-    private val opener: EgressOpener,
+    private val opener: FlowOpener,
     private val scope: CoroutineScope,
     /** Who opened the connection, as the machine says. */
     private val ownerOf: (IpPacket) -> OwnerAnswer,
@@ -47,8 +48,8 @@ class FlowTable(
     private val decide: (IpPacket, OwnerAnswer) -> FlowPlan,
     /** Which card each way out goes by. */
     private val choiceOf: () -> EgressChoice,
-    /** Where the names are asked, when the gateway has its own. */
-    private val nameserverOf: () -> String?,
+    /** WP15: the DNS policy of the gateway, read when a flow starts. */
+    private val dnsPolicyOf: () -> DnsPolicy = { DnsPolicy() },
     private val onNote: (String) -> Unit = {}
 ) {
 
@@ -127,7 +128,7 @@ class FlowTable(
                             choice = choice,
                             opener = opener,
                             scope = scope,
-                            nameserver = nameserverOf(),
+                            dnsPolicy = dnsPolicyOf(),
                             onNote = onNote
                         )
                     )
@@ -185,6 +186,26 @@ class FlowTable(
             flows.containsKey(record.key) ||
                 System.currentTimeMillis() - record.startedAt < RECORD_KEEP_MILLIS
         }
+    }
+
+    /**
+     * WP15: terminate one flow, not the process behind it.
+     *
+     * The socket of the flow is closed and the flow is taken out of the
+     * table; the program keeps running and opens a new flow if it asks again.
+     * Returns true when the flow was there and was closed.
+     */
+    fun killFlow(key: String): Boolean {
+        val flow = flows.remove(key) ?: return false
+        val record = _records.value.firstOrNull { it.key == key }
+        when (flow) {
+            is Flow.Tcp -> flow.flow.close()
+            is Flow.Udp -> flow.flow.close()
+        }
+        _records.value = _records.value.filterNot { it.key == key }
+        val label = record?.let { "${it.transport} ${it.remote}:${it.port}" } ?: key
+        onNote("已终止流 $label")
+        return true
     }
 
     /** Every flow is let go. */

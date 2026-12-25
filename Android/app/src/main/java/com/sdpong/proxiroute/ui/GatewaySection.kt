@@ -25,7 +25,10 @@ import androidx.compose.ui.unit.sp
 import com.sdpong.proxiroute.core.AppCards
 import com.sdpong.proxiroute.core.GatewayConfig
 import com.sdpong.proxiroute.core.RuleText
+import com.sdpong.proxiroute.engine.DnsPolicy
+import com.sdpong.proxiroute.engine.DnsResolutionMode
 import com.sdpong.proxiroute.engine.ProxyEndpoint
+import com.sdpong.proxiroute.profile.ProfileExchange
 import com.sdpong.proxiroute.probe.SimRow
 
 /**
@@ -55,6 +58,12 @@ class GatewayForm(private val context: Context) {
      */
     var appCards by mutableStateOf("")
 
+    /** WP15: DNS policy fields, saved with the rest of the gateway settings. */
+    var dnsMode by mutableStateOf("system")
+    var dnsUpstream by mutableStateOf("")
+    var dnsExcluded by mutableStateOf("")
+    var dnsLeakProtection by mutableStateOf(false)
+
     /** The name of the proxy the rules point at. */
     val proxyId = PROXY_ID
 
@@ -80,8 +89,44 @@ class GatewayForm(private val context: Context) {
             appCards = AppCards.parse(appCards.lines()),
             globalDirect = globalDirect,
             rules = RuleText.parse(rules.lines()),
-            proxies = proxies
+            proxies = proxies,
+            dnsPolicy = dnsPolicy()
         )
+    }
+
+    private fun dnsPolicy(): DnsPolicy = DnsPolicy(
+        mode = DnsResolutionMode.from(dnsMode),
+        upstreamResolvers = csv(dnsUpstream),
+        excludedDomains = csv(dnsExcluded),
+        leakProtection = dnsLeakProtection
+    )
+
+    private fun csv(raw: String): List<String> =
+        raw.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    /** WP15: the gateway settings as a schemaVersion 2 desktop profile. */
+    fun exportProfileJson(): String =
+        ProfileExchange.encode(ProfileExchange.fromGateway("android-gateway", config()))
+
+    /** WP15: read a desktop profile and apply the proxy and rules to the form. */
+    fun importProfileJson(text: String): Result<Unit> = runCatching {
+        val document = ProfileExchange.decode(text)
+        val applied = ProfileExchange.toGatewayConfig(document)
+        val firstProxy = applied.proxies.firstOrNull()
+        if (firstProxy != null) {
+            proxyHost = firstProxy.host
+            proxyPort = firstProxy.port.toString()
+            proxyType = firstProxy.type
+            proxyUser = firstProxy.username.orEmpty()
+            proxyPassword = firstProxy.password.orEmpty()
+        }
+        rules = RuleText.write(applied.rules).joinToString("\n")
+        val policy = applied.dnsPolicy
+        dnsMode = policy.mode.raw
+        dnsUpstream = policy.upstreamResolvers.joinToString("\n")
+        dnsExcluded = policy.excludedDomains.joinToString("\n")
+        dnsLeakProtection = policy.leakProtection
+        save()
     }
 
     fun load() {
@@ -96,6 +141,10 @@ class GatewayForm(private val context: Context) {
         proxyPassword = prefs.getString(KEY_PROXY_PASSWORD, "").orEmpty()
         rules = prefs.getString(KEY_RULES, "").orEmpty()
         appCards = prefs.getString(KEY_APP_CARDS, "").orEmpty()
+        dnsMode = prefs.getString(KEY_DNS_MODE, "system").orEmpty()
+        dnsUpstream = prefs.getString(KEY_DNS_UPSTREAM, "").orEmpty()
+        dnsExcluded = prefs.getString(KEY_DNS_EXCLUDED, "").orEmpty()
+        dnsLeakProtection = prefs.getBoolean(KEY_DNS_LEAK, false)
     }
 
     fun save() {
@@ -111,6 +160,10 @@ class GatewayForm(private val context: Context) {
             .putString(KEY_PROXY_PASSWORD, proxyPassword)
             .putString(KEY_RULES, rules)
             .putString(KEY_APP_CARDS, appCards)
+            .putString(KEY_DNS_MODE, dnsMode)
+            .putString(KEY_DNS_UPSTREAM, dnsUpstream)
+            .putString(KEY_DNS_EXCLUDED, dnsExcluded)
+            .putBoolean(KEY_DNS_LEAK, dnsLeakProtection)
             .apply()
     }
 
@@ -127,6 +180,10 @@ class GatewayForm(private val context: Context) {
         private const val KEY_PROXY_PASSWORD = "proxy_password"
         private const val KEY_RULES = "rules"
         private const val KEY_APP_CARDS = "app_cards"
+        private const val KEY_DNS_MODE = "dns_mode"
+        private const val KEY_DNS_UPSTREAM = "dns_upstream"
+        private const val KEY_DNS_EXCLUDED = "dns_excluded"
+        private const val KEY_DNS_LEAK = "dns_leak_protection"
     }
 }
 
@@ -272,6 +329,38 @@ fun GatewaySection(
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            Text(text = "DNS 策略", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+            Text(
+                text = "system：使用系统解析器；local / remote：按策略决定远程解析。排除域名用逗号或换行分隔。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = form.dnsMode,
+                onValueChange = { form.dnsMode = it; form.save() },
+                label = { Text("DNS 模式（system/local/remote）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = form.dnsUpstream,
+                onValueChange = { form.dnsUpstream = it; form.save() },
+                label = { Text("上游解析器（逗号或换行分隔）") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = form.dnsExcluded,
+                onValueChange = { form.dnsExcluded = it; form.save() },
+                label = { Text("排除域名（逗号或换行分隔）") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedButton(onClick = {
+                form.dnsLeakProtection = !form.dnsLeakProtection
+                form.save()
+            }) {
+                Text(if (form.dnsLeakProtection) "防泄漏解析：开" else "防泄漏解析：关")
             }
 
             Text(text = "规则", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)

@@ -418,6 +418,9 @@ private fun ProbeScreen() {
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    TextButton(onClick = { killGatewayFlow(context, flow.key) }) {
+                        Text("终止", fontSize = 12.sp)
+                    }
                 }
             }
         }
@@ -637,6 +640,14 @@ private fun startGatewayService(context: Context) {
 }
 
 /** Put the gateway down. */
+private fun killGatewayFlow(context: Context, key: String) {
+    val intent = Intent(context, GatewayTunnelService::class.java).apply {
+        action = GatewayTunnelService.ACTION_KILL
+        putExtra(GatewayTunnelService.EXTRA_FLOW_KEY, key)
+    }
+    runCatching { context.startService(intent) }
+}
+
 private fun stopGatewayService(context: Context) {
     val intent = Intent(context, GatewayTunnelService::class.java).apply {
         action = GatewayTunnelService.ACTION_STOP

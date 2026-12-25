@@ -1,5 +1,8 @@
 package com.sdpong.proxiroute.core
 
+import com.sdpong.proxiroute.engine.DnsDecision
+import com.sdpong.proxiroute.engine.DnsPolicy
+import com.sdpong.proxiroute.engine.DnsQuery
 import com.sdpong.proxiroute.packet.IpPacket
 import com.sdpong.proxiroute.packet.PacketBuilder
 import kotlinx.coroutines.CoroutineScope
@@ -30,8 +33,8 @@ class UdpFlow(
     private val choice: EgressChoice,
     private val opener: FlowOpener,
     private val scope: CoroutineScope,
-    /** Where the names are asked, when the gateway has its own. */
-    private val nameserver: String? = null,
+    /** WP15: the DNS policy used for queries to port 53. */
+    private val dnsPolicy: DnsPolicy = DnsPolicy(),
     private val onNote: (String) -> Unit = {}
 ) {
 
@@ -57,29 +60,59 @@ class UdpFlow(
         lastSeen.set(System.currentTimeMillis())
         bytesToServer += payload.size
 
-        val target = nameserver?.let { host ->
-            runCatching { InetAddress.getByName(host) }.getOrNull()
-        } ?: remoteAddress
-        val port = if (nameserver != null) remotePort else remotePort
-
         val current = socket
         if (current == null) {
+            val target = dnsTarget(payload)
+            targetAddress = target.first
+            targetPort = target.second
             scope.launch {
                 try {
-                    val (opened, _) = opener.openDatagram(choice, target.hostAddress ?: "", port)
+                    val (opened, _) = opener.openDatagram(
+                        choice,
+                        targetAddress.hostAddress ?: "",
+                        targetPort
+                    )
                     socket = opened
                     readLoop(opened)
                 } catch (failure: Throwable) {
                     onNote(
-                        "udp 出不去：${target.hostAddress ?: "?"}:$port " +
+                        "udp 出不去：${targetAddress.hostAddress ?: "?"}:$targetPort " +
                             "(${(failure.message ?: failure.javaClass.simpleName)})"
                     )
                 }
             }
             return
         }
-        send(current, target, port, payload)
+        send(current, targetAddress, targetPort, payload)
     }
+
+    /**
+     * WP15: where a datagram leaves by.
+     *
+     * Only a DNS query on port 53 is looked at by the policy. An excluded
+     * name keeps the original system resolver; a forward decision asks the
+     * configured upstream resolver when there is one, otherwise the system
+     * resolver. Other UDP traffic keeps its destination.
+     */
+    private fun dnsTarget(payload: ByteArray): Pair<InetAddress, Int> {
+        if (remotePort != 53) return remoteAddress to remotePort
+        val name = DnsQuery.questionName(payload) ?: return remoteAddress to remotePort
+        return when (val decision = dnsPolicy.decision(name)) {
+            is DnsDecision.Forward -> {
+                val resolver = decision.resolver
+                if (resolver == null) {
+                    remoteAddress to remotePort
+                } else {
+                    runCatching { InetAddress.getByName(resolver.host) to resolver.port }
+                        .getOrElse { remoteAddress to remotePort }
+                }
+            }
+            is DnsDecision.Excluded -> remoteAddress to remotePort
+        }
+    }
+
+    private var targetAddress: InetAddress = remoteAddress
+    private var targetPort: Int = remotePort
 
     /** Put the datagram on the wire. */
     private fun send(socket: DatagramSocket, target: InetAddress, port: Int, payload: ByteArray) {

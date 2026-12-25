@@ -60,6 +60,9 @@ class GatewayTunnelService : VpnService() {
     companion object {
         const val ACTION_START = "com.sdpong.proxiroute.gateway.START"
         const val ACTION_STOP = "com.sdpong.proxiroute.gateway.STOP"
+        /** WP15: terminate one flow, not the app behind it. */
+        const val ACTION_KILL = "com.sdpong.proxiroute.gateway.KILL"
+        const val EXTRA_FLOW_KEY = "flowKey"
 
         private const val NOTIFICATION_ID = 4202
         private const val CHANNEL_ID = "gateway"
@@ -143,6 +146,11 @@ class GatewayTunnelService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_KILL) {
+            val key = intent.getStringExtra(EXTRA_FLOW_KEY)
+            if (key != null) table?.killFlow(key)
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             stopGateway()
             return START_NOT_STICKY
@@ -251,7 +259,7 @@ class GatewayTunnelService : VpnService() {
             ownerOf = { packet -> ownerOf(packet) },
             decide = { packet, owner -> decide(packet, owner) },
             choiceOf = { GatewaySettings.config.value.choice },
-            nameserverOf = { GatewaySettings.config.value.nameserver },
+            dnsPolicyOf = { GatewaySettings.config.value.dnsPolicy },
             onNote = { text -> GatewaySettings.note(text) }
         )
         table = flowTable

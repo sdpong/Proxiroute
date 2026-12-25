@@ -1,0 +1,34 @@
+{
+  "name": "legacy",
+  "proxyConfigs": [
+    {
+      "id": "p1",
+      "name": "Legacy Proxy",
+      "type": "HTTP",
+      "host": "proxy.example.com",
+      "port": 8080,
+      "username": "bob",
+      "password": "synthetic-secret",
+      "sendDomain": false
+    }
+  ],
+  "proxyRules": [
+    {
+      "localId": "local-1",
+      "name": "Legacy Rule",
+      "processNames": "com.example.legacy",
+      "targetHosts": "example.net",
+      "targetPorts": "443",
+      "protocol": "udp",
+      "action": "p1",
+      "enabled": false
+    }
+  ],
+  "proxyChains": [
+    {
+      "id": "c1",
+      "name": "Legacy Chain",
+      "proxyIds": ["p1"]
+    }
+  ]
+}

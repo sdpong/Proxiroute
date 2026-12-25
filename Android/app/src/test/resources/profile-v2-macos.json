@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 2,
+  "name": "work-profile",
+  "proxyConfigs": [
+    {
+      "id": "p1",
+      "name": "Office",
+      "type": "socks5",
+      "host": "proxy.example.com",
+      "port": 1080,
+      "username": "alice",
+      "credentialRef": {
+        "version": 1,
+        "provider": "keychain",
+        "service": "com.sdpong.ProxiRoute.credentials",
+        "account": "proxyPassword.p1.cred",
+        "kind": "proxyPassword"
+      },
+      "sendDomain": true,
+      "sendAppId": false,
+      "tls": {
+        "trust": "system",
+        "pinnedCertificateSHA256": []
+      },
+      "customField": "kept"
+    }
+  ],
+  "proxyRules": [
+    {
+      "id": "r1",
+      "name": "Work TCP",
+      "comment": "synthetic",
+      "processNames": "com.example.app,com.example.tool",
+      "targetHosts": "example.com,*.example.org",
+      "targetPorts": "80,443",
+      "protocol": "TCP",
+      "action": "p1",
+      "enabled": true,
+      "outboundInterface": "en0",
+      "clientMatch": {
+        "addresses": ["192.168.1.10"],
+        "subnets": [],
+        "macs": []
+      },
+      "ruleExtra": 42
+    }
+  ],
+  "proxyChains": [
+    {
+      "id": "c1",
+      "name": "Chain One",
+      "proxies": ["p1"],
+      "policy": {
+        "strategy": "failover"
+      }
+    }
+  ],
+  "dnsEnabled": true,
+  "dnsPolicy": {
+    "mode": "remote",
+    "excludedDomains": ["*.local"],
+    "upstreamResolvers": ["1.1.1.1:53"],
+    "leakProtection": true
+  },
+  "trafficLoggingEnabled": false,
+  "closeToMenuBar": true,
+  "runAtStartup": false,
+  "docExtra": "keep-me"
+}

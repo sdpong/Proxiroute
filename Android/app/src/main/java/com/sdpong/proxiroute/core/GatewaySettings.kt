@@ -1,5 +1,6 @@
 package com.sdpong.proxiroute.core
 
+import com.sdpong.proxiroute.engine.DnsPolicy
 import com.sdpong.proxiroute.engine.EngineRule
 import com.sdpong.proxiroute.engine.ProxyEndpoint
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,8 +28,8 @@ data class GatewayConfig(
      * that belongs to the program instead of to the flow.
      */
     val appCards: Map<String, Int> = emptyMap(),
-    /** Where the names are asked, when the gateway has its own. */
-    val nameserver: String? = null,
+    /** WP15: the DNS policy (mode, exclusions, upstream resolvers, leak protection). */
+    val dnsPolicy: DnsPolicy = DnsPolicy(),
     /** When this is on, the rules are not read and everything goes straight out. */
     val globalDirect: Boolean = false,
     val rules: List<EngineRule> = emptyList(),

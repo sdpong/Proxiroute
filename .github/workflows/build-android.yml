@@ -1,0 +1,33 @@
+name: Build Android
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ dev, main, master ]
+    paths:
+      - 'Android/**'
+      - '.github/workflows/build-android.yml'
+  pull_request:
+    branches: [ dev, main, master ]
+    paths:
+      - 'Android/**'
+      - '.github/workflows/build-android.yml'
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+    - name: Run the unit tests and build the debug APK
+      run: |
+        cd Android
+        chmod +x gradlew
+        # The runner image carries Java 17 and the Android SDK. The same two
+        # commands are used locally on the machine, offline.
+        ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
