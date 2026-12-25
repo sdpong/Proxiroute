@@ -24,10 +24,22 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+    - name: Use Java 17
+      run: |
+        # The runner image defaults to a newer Java; Gradle 8.4 / AGP 8.3.0
+        # need Java 17. The image carries one under /usr/lib/jvm.
+        JAVA17=$(ls -d /usr/lib/jvm/*17* 2>/dev/null | head -n 1 || true)
+        if [ -z "$JAVA17" ]; then
+          echo "::error::Java 17 is not installed on the runner"
+          ls -la /usr/lib/jvm || true
+          exit 1
+        fi
+        echo "JAVA_HOME=$JAVA17" >> "$GITHUB_ENV"
+        echo "$JAVA17/bin" >> "$GITHUB_PATH"
+        "$JAVA17/bin/java" -version
+
     - name: Run the unit tests and build the debug APK
       run: |
         cd Android
         chmod +x gradlew
-        # The runner image carries Java 17 and the Android SDK. The same two
-        # commands are used locally on the machine, offline.
         ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
