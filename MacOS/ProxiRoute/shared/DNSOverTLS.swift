@@ -57,6 +57,18 @@ enum DNSOverTLS {
         "1.0.0.1": "cloudflare-dns.com",
         "9.9.9.9": "dns.quad9.net",
         "149.112.112.112": "dns.quad9.net",
+        // WP14: the ipv6 endpoints of the same resolvers, so that a policy
+        // that names an ipv6 resolver of dns over tls is asked over tls as
+        // well.
+        "2606:4700:4700::1111": "cloudflare-dns.com",
+        "2606:4700:4700::1001": "cloudflare-dns.com",
+        "2001:4860:4860::8888": "dns.google",
+        "2001:4860:4860::8844": "dns.google",
+        "2620:fe::fe": "dns.quad9.net",
+        "2620:fe::9": "dns.quad9.net",
+        "2400:3200::1": "dns.alidns.com",
+        "2400:3200:baba::1": "dns.alidns.com",
+        "2402:4e00::": "dot.pub",
     ]
 
     // The resolvers that can be asked over tls and are reachable without a
@@ -89,14 +101,32 @@ enum DNSOverTLS {
         for resolver in resolvers {
             let host = resolver.trimmingCharacters(in: .whitespaces)
             guard !host.isEmpty else { continue }
-            // an address with a port of its own is still the address of the
-            // resolver: the port of tls is the port of tls
-            let address = host.split(separator: ":").first.map(String.init) ?? host
-            guard let name = DNSOverTLS.known[address] else { continue }
+            // WP14: the address of the resolver may be an ipv6 literal, with
+            // a port after a colon or in brackets. The port of tls is the
+            // port of tls, and the colons of the address are part of it.
+            let address = DNSOverTLS.addressPart(of: host)
+            guard !address.isEmpty, let name = DNSOverTLS.known[address] else { continue }
             if out.contains(where: { $0.address == address }) { continue }
             out.append(Endpoint(address: address, name: name, port: DNSOverTLS.port))
         }
         return out
+    }
+
+    // The address of a resolver without the port that may follow it.
+    //
+    // A resolver written as "1.1.1.1:853" and one written as "[2001:db8::1]:853"
+    // name the same kind of place; an address written as "2001:db8::1" has no
+    // port of its own and its colons belong to the address.
+    static func addressPart(of host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("[") {
+            guard let close = trimmed.firstIndex(of: "]") else { return "" }
+            return String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+        }
+        if let colon = trimmed.lastIndex(of: ":"), trimmed.filter({ $0 == ":" }).count == 1 {
+            return String(trimmed[trimmed.startIndex..<colon])
+        }
+        return trimmed
     }
 
     // What came out of a question that was put on a connection.
@@ -1515,6 +1545,9 @@ enum DNSOverTLS {
     // the path of the network got longer for every one of them.
     private static let onlyThroughTheProxy: Set<String> = [
         "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
+        "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "2620:fe::fe", "2620:fe::9",
     ]
 
     // The resolvers that are asked over tls from here.

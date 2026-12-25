@@ -52,4 +52,44 @@ enum LocalAddresses {
     static func address(ofInterface name: String) -> String? {
         return all().first(where: { $0.name == name })?.address
     }
+
+    // WP14: every usable ipv6 address of this machine.
+    //
+    // The loopback, the link local addresses and the multicast addresses are
+    // left out: they are not addresses of the network of the clients, and a
+    // link local address cannot be written in a rule of the filter without a
+    // scope.
+    static func allV6() -> [Entry] {
+        var out: [Entry] = []
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return out }
+        defer { freeifaddrs(pointer) }
+
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = current {
+            let ifa = entry.pointee
+            if ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6) {
+                var address = ifa.ifa_addr.pointee
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(&address, socklen_t(ifa.ifa_addr.pointee.sa_len), &host,
+                               socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let text = String(cString: host)
+                    let lower = text.lowercased()
+                    if !text.contains("%"), text != "::1", text != "::",
+                       !lower.hasPrefix("fe8"), !lower.hasPrefix("fe9"),
+                       !lower.hasPrefix("fea"), !lower.hasPrefix("feb"),
+                       !lower.hasPrefix("ff") {
+                        out.append(Entry(address: text, name: String(cString: ifa.ifa_name)))
+                    }
+                }
+            }
+            current = ifa.ifa_next
+        }
+        return out
+    }
+
+    // WP14: the ipv6 address of one interface, when it has a usable one.
+    static func addressV6(ofInterface name: String) -> String? {
+        return allV6().first(where: { $0.name == name })?.address
+    }
 }

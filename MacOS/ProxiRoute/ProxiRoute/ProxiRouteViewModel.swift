@@ -155,6 +155,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // of this machine is carried by the extension, and that one is the
     // extension's business.
     var canTerminateGatewayFlows: Bool { gateway.isRunning }
+    // WP01: the secrets live in the Keychain; the profile only carries refs.
+    private let credentialStore: CredentialStoring = KeychainCredentialStore.shared
+    // WP10b: the non-blocking bridge of an interactive proxy authentication
+    // prompt, and the request the window is showing.
+    let proxyAuthPrompts = ProxyAuthPromptBridge()
+    @Published var pendingProxyAuthPrompt: ProxyAuthPromptRequest?
     @Published private(set) var proxyConfigs: [ProxyConfig] = []
     @Published private(set) var profiles: [String] = []
     @Published private(set) var activeProfile: String = "Default"
@@ -167,6 +173,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The extension does not write the address of a remote proxy down, so the
     // key holds the id of the proxy and not its address.
     @Published private(set) var chainHealth: [String: Bool] = [:]
+    // how long the last probe of a hop took, in milliseconds, and when it was,
+    // under the same key as the health
+    @Published private(set) var chainHealthLatency: [String: Double] = [:]
+    @Published private(set) var chainHealthProbedAt: [String: Date] = [:]
     // Bumped every time the DNS settings window is opened.
     //
     // The window is reused when it is opened again, and a SwiftUI view that
@@ -313,6 +323,34 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // started is gone from the log by the time the app looks.
     private var extensionTotals: [(proxy: String, up: Int64, down: Int64, connections: Int)] = []
 
+    // WP04b: the hits of the rules, merged from the extension (the traffic
+    // of this machine) and, when they are wired in, the gateway and the
+    // proxy server (the traffic of the network). The store is memory only:
+    // the hits are not part of a profile and are not written down anywhere.
+    private let ruleHits = RuleHitStore()
+    @Published private(set) var ruleHitSummary: RuleHitStore.Summary = .empty
+
+    // WP13b: the temporary manual override. It lives in memory only: the
+    // persistent rules are never written to, and the effective list sent to
+    // the extension is computed from them. The timer counts the remaining
+    // seconds and expires the override at its moment.
+    @Published private(set) var manualOverride: ManualOverrideState? = nil
+    @Published private(set) var manualOverrideRemaining: Int = 0
+    @Published private(set) var manualOverrideDelivered = false
+    private var manualOverrideTracker = ManualOverrideTracker()
+    private var manualOverrideTimer: Timer?
+
+    // WP06: the throughput of the last minute at one second and of the last
+    // ten minutes at five seconds. They are fed by the snapshots of the
+    // traffic table and of the live flows that are already published, and
+    // they live in memory only: nothing here is written to disk.
+    private var statisticsTimeline = StatisticsTimeline(granularity: .oneSecond)
+    private var statisticsLongTimeline = StatisticsTimeline(granularity: .fiveSeconds)
+    private var lastStatisticsRecordAt = Date.distantPast
+    // Called on the main thread when a new sample was recorded, so that the
+    // menu bar can follow the throughput without watching SwiftUI.
+    var onStatisticsUpdated: (() -> Void)?
+
     private let maxLogEntries = 500
     // trim back to this when the cap is hit, so we don't shift on every entry
     private let trimToEntries = 400
@@ -330,57 +368,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private var connectionIdCounter: Int = 0
     private var activityIdCounter: Int = 0
     
-    struct ProxyConfig: Identifiable, Codable {
-        let id: String
-        var name: String
-        let type: String
-        let host: String
-        let port: Int
-        let username: String?
-        let password: String?
-        // same as the windows app: true = the proxy gets the host name the app resolved
-        // (socks5h / CONNECT host:port), false = it gets the ip. per proxy, on by default
-        var sendDomain: Bool
-        // tell the proxy server which application the traffic comes from, so a server
-        // that routes by application can do it. off by default: a server that does not
-        // know about it ignores what is sent
-        var sendAppId: Bool
+    // The proxy config lives in ProxyConfig.swift now (WP01): the password is
+    // memory-only and the persisted shape carries a CredentialRef.
+    typealias ProxyConfig = ProxyConfigRecord
 
-        // name is optional, show type and host:port either way
-        var displayName: String {
-            let server = "\(type.uppercased()) \(host):\(port)"
-            return name.isEmpty ? server : "\(name) = \(server)"
-        }
-
-        init(id: String = UUID().uuidString, name: String = "", type: String, host: String, port: Int, username: String?, password: String?, sendDomain: Bool = true, sendAppId: Bool = false) {
-            self.sendDomain = sendDomain
-            self.sendAppId = sendAppId
-            self.id = id
-            self.name = name
-            self.type = type
-            self.host = host
-            self.port = port
-            self.username = username
-            self.password = password
-        }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            self.id = try c.decode(String.self, forKey: .id)
-            self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-            self.type = try c.decode(String.self, forKey: .type)
-            self.host = try c.decode(String.self, forKey: .host)
-            self.port = try c.decode(Int.self, forKey: .port)
-            self.username = try c.decodeIfPresent(String.self, forKey: .username)
-            self.password = try c.decodeIfPresent(String.self, forKey: .password)
-            // proxies saved before this option existed behave like the windows default
-            self.sendDomain = try c.decodeIfPresent(Bool.self, forKey: .sendDomain) ?? true
-            // the application id is a new thing: a proxy that was saved before it
-            // existed sends nothing
-            self.sendAppId = try c.decodeIfPresent(Bool.self, forKey: .sendAppId) ?? false
-        }
-    }
-    
     struct ConnectionLog: Identifiable {
         let id: Int
         let timestamp: String
@@ -416,6 +407,13 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         @Published var activityLogs: [ActivityLog] = []
         // how many clients of the network are connected right now
         @Published var localProxyClients = 0
+        // WP06: the two windows of the throughput and the digest of the
+        // statistics page. They live here for the same reason as the traffic
+        // rows: a window that shows none of them is not drawn again when
+        // they change.
+        @Published var statisticsOneSecond: StatisticsTimeline.Window = StatisticsTimeline.Window.empty(.oneSecond)
+        @Published var statisticsFiveSeconds: StatisticsTimeline.Window = StatisticsTimeline.Window.empty(.fiveSeconds)
+        @Published var statisticsDigest: StatisticsDigest = .empty
     }
 
     // A flow that is proxied right now. The extension reports the ones that are open, so the
@@ -584,6 +582,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // WP10b: the prompt bridge reports the new request on the main queue.
+        proxyAuthPrompts.onRequest = { [weak self] request in
+            self?.pendingProxyAuthPrompt = request
+        }
         // both arrays are capped at maxLogEntries, reserve up front so a busy
         // session doesn't keep reallocating the backing storage as it fills
         activity.connections.reserveCapacity(maxLogEntries)
@@ -593,6 +595,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         loadDNSSetting()
         loadProfiles()
         restoreWorkingListsIfTheyAreMissing()
+        migrateStoredProxyCredentials()
         loadProxyConfig()
         // The list of the rules of right now is remembered before the tunnel
         // comes up: the extension writes the line about it down in the log
@@ -701,7 +704,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             stopLogPollingTimer()
         }
         // the live connections are not a log, so they are polled whenever the tunnel runs
-        if tunnelSession != nil && isWindowVisible {
+        if tunnelSession != nil {
             startFlowPollingTimer()
         } else {
             stopFlowPollingTimer()
@@ -1214,7 +1217,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         return proxyConfigs.first(where: { $0.id == routeSettings.globalProxyId }).map { config in
             ProxyEndpoint(id: config.id, name: config.name, type: config.type,
                           host: config.host, port: config.port,
-                          username: config.username, password: config.password)
+                          username: config.username, password: config.password,
+                          auth: config.auth, authLabel: config.authLabel)
         }
     }
 
@@ -1306,7 +1310,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         localProxyServer.proxyConfigs = proxyConfigs.map { config in
             ProxyEndpoint(id: config.id, name: config.name, type: config.type,
                           host: config.host, port: config.port,
-                          username: config.username, password: config.password)
+                          username: config.username, password: config.password,
+                          tls: config.tls, auth: config.auth, authLabel: config.authLabel)
         }
         localProxyServer.rules = localProxyRules()
         localProxyServer.chains = localProxyChains()
@@ -1440,6 +1445,161 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         return out
     }
 
+    // MARK: - WP13b: the temporary manual override
+
+    // The actions the override may point at: every proxy and every chain that
+    // has a hop. The title is for the picker only; the rule and the log use
+    // the action (the id of the proxy or the chain action).
+    func manualOverrideChoices() -> [ManualOverrideChoice] {
+        var out: [ManualOverrideChoice] = []
+        for config in proxyConfigs {
+            out.append(ManualOverrideChoice(action: config.id, title: config.displayName))
+        }
+        for chain in chains where !chain.proxyIds.isEmpty {
+            out.append(ManualOverrideChoice(action: chain.action, title: chain.displayName))
+        }
+        return out
+    }
+
+    private func manualOverrideCatalog() -> ManualOverrideCatalog {
+        var chainsById: [String: [String]] = [:]
+        for chain in chains where !chain.proxyIds.isEmpty {
+            chainsById[chain.id] = chain.proxyIds
+        }
+        return ManualOverrideCatalog(proxyIds: Set(proxyConfigs.map { $0.id }), chains: chainsById)
+    }
+
+    // The list of rules that is in force right now: the override rule in
+    // front when one is active, the rules of the preferences untouched
+    // otherwise. The preferences are only read, never written.
+    private func effectiveRulesForExtension() -> [[String: Any]] {
+        let saved = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        return ManualOverride.effectiveRules(original: saved, active: manualOverrideTracker.active)
+    }
+
+    // Starts a temporary override and sends the list with the override rule
+    // in front to the extension. Returns the reason when the request is
+    // refused, nil when it started.
+    @discardableResult
+    func startManualOverride(_ request: ManualOverrideRequest) -> ManualOverrideProblem? {
+        if manualOverrideTracker.active != nil {
+            cancelManualOverride()
+        }
+        let now = Date()
+        let stateID = "ov-" + UUID().uuidString.prefix(8)
+        switch manualOverrideTracker.start(request, at: now, id: String(stateID), catalog: manualOverrideCatalog()) {
+        case .refused(let problem):
+            noteManualOverride("WARN", ManualOverrideLog.refused(problem))
+            return problem
+        case .started(let state):
+            manualOverride = state
+            manualOverrideRemaining = state.remainingSeconds(at: now)
+            manualOverrideDelivered = false
+            noteManualOverride("INFO", ManualOverrideLog.started(state))
+            startManualOverrideTimer()
+            sendRulesToExtensionForManualOverride(id: state.id, rules: effectiveRulesForExtension())
+            return nil
+        }
+    }
+
+    // Ends the override before its time and puts the original rules back.
+    func cancelManualOverride() {
+        let now = Date()
+        guard let state = manualOverrideTracker.cancel() else { return }
+        noteManualOverride("INFO", ManualOverrideLog.cancelled(state, at: now))
+        finishManualOverride(state)
+    }
+
+    // Puts the state away and sends the original rules to the extension
+    // again. The override rule was never written to the preferences, so the
+    // original list is the list of the preferences, exactly as it was.
+    private func finishManualOverride(_ state: ManualOverrideState) {
+        manualOverride = nil
+        manualOverrideRemaining = 0
+        manualOverrideDelivered = false
+        stopManualOverrideTimer()
+        let rules = effectiveRulesForExtension()
+        let canSend = providerChannelAvailable && tunnelSession != nil
+        noteManualOverride(canSend ? "INFO" : "WARN",
+                           ManualOverrideLog.restored(id: state.id, ruleCount: rules.count,
+                                                      extensionUpdated: canSend))
+        sendRulesToExtensionForManualOverride(id: state.id, rules: rules)
+    }
+
+    // The timer asks the pure tracker once a second where the override is.
+    // The expiry is decided by the clock handed in and not by the timer: a
+    // timer that fires late still expires the override at its moment.
+    private func startManualOverrideTimer() {
+        stopManualOverrideTimer()
+        manualOverrideTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.manualOverrideTimerFired()
+        }
+    }
+
+    private func stopManualOverrideTimer() {
+        manualOverrideTimer?.invalidate()
+        manualOverrideTimer = nil
+    }
+
+    private func manualOverrideTimerFired() {
+        let now = Date()
+        switch manualOverrideTracker.tick(at: now) {
+        case .idle:
+            stopManualOverrideTimer()
+        case .active(let remainingSeconds):
+            if manualOverrideRemaining != remainingSeconds {
+                manualOverrideRemaining = remainingSeconds
+            }
+        case .expired(let state):
+            noteManualOverride("INFO", ManualOverrideLog.expired(state, at: now))
+            finishManualOverride(state)
+        }
+    }
+
+    // Sends the given list to the extension over the provider channel. When
+    // the channel is not open the state is kept as it is - the app does not
+    // pretend the extension was updated - and the log says so.
+    private func sendRulesToExtensionForManualOverride(id: String, rules: [[String: Any]]) {
+        guard providerChannelAvailable, let session = tunnelSession else {
+            if manualOverride?.id == id { manualOverrideDelivered = false }
+            noteManualOverride("WARN", ManualOverrideLog.channelUnavailable(id: id, ruleCount: rules.count))
+            return
+        }
+        let change = ruleSyncBook.currentChange()
+        rememberTheListThatHasToBeRunning(theList: rules)
+        let gate: RuleSyncGate = { [weak self] body in
+            guard let self = self else { return false }
+            return self.ruleSyncBook.runIfCurrent(change) { body() }
+        }
+        RuleManager.applyRulesReporting(session: session, rules: rules, from: "manual override", gate: gate) { [weak self] outcome in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch outcome {
+                case .theRulesAreIn(let count):
+                    if self.manualOverride?.id == id {
+                        self.manualOverrideDelivered = true
+                    }
+                    self.noteManualOverride("INFO", ManualOverrideLog.sent(id: id, ruleCount: count))
+                case .theRulesWereLeftBehind:
+                    break
+                default:
+                    if self.manualOverride?.id == id {
+                        self.manualOverrideDelivered = false
+                    }
+                    self.noteManualOverride("WARN", ManualOverrideLog.deliveryFailed(id: id))
+                }
+            }
+        }
+    }
+
+    // One line of a manual override goes to the unified log and to the
+    // activity log of the window. The line is made by ManualOverrideLog and
+    // holds ids and counts only.
+    private func noteManualOverride(_ level: String, _ line: String) {
+        AppLog.write(line, level: level)
+        addLog(level, line)
+    }
+
     // The configuration of the app, delivered to the extension.
     //
     // The extension is a program of its own and it stays up when the app
@@ -1485,10 +1645,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the rules window that comes in between makes this list old before
         // it is even sent, and the gate then stops it.
         let change = ruleSyncBook.currentChange()
-        let rules = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        let rules = effectiveRulesForExtension()
         // The list that goes out is the list that has to be running, and the
         // app waits for the line of the extension that says it is in.
-        self.rememberTheListThatHasToBeRunning()
+        self.rememberTheListThatHasToBeRunning(theList: rules)
         let gate: RuleSyncGate = { [weak self] body in
             guard let self = self else { return false }
             return self.ruleSyncBook.runIfCurrent(change) { body() }
@@ -1550,10 +1710,19 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         try? session.sendProviderMessage(data) { _ in }
     }
     
+    // Moves every old plaintext password of the active and saved profiles to
+    // the Keychain, and writes the preferences back without the password.
+    private func migrateStoredProxyCredentials() {
+        _ = ProxyCredentialVault.migrateSnapshots(defaults: .standard, store: credentialStore)
+    }
+
     private func loadProxyConfig() {
-        if let data = UserDefaults.standard.data(forKey: "proxyConfigs"),
-           let configs = try? JSONDecoder().decode([ProxyConfig].self, from: data) {
-            proxyConfigs = configs
+        if let data = UserDefaults.standard.data(forKey: "proxyConfigs") {
+            let result = ProxyCredentialVault.load(data, store: credentialStore)
+            proxyConfigs = result.configs
+            if result.migrated, let encoded = ProxyCredentialVault.encode(result.configs) {
+                UserDefaults.standard.set(encoded, forKey: "proxyConfigs")
+            }
         } else {
             proxyConfigs = []
         }
@@ -1811,6 +1980,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         refreshUpstreamWaitFile()
     }
 
+    // WP09: reload the active profile from the stored copy into the running
+    // app (the control channel's --reload).
+    func reloadActiveProfile() {
+        applyActiveProfile()
+    }
+
     func switchProfile(to name: String) {
         guard name != activeProfile, profiles.contains(name) else { return }
         flushWorkingSet(to: activeProfile)
@@ -1889,81 +2064,109 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         d.set(profiles, forKey: "profiles")
     }
 
-    // build a portable .pbprofile json for a profile
+    // build a portable .pbprofile json for a profile: the canonical
+    // schemaVersion 2 document of the frozen contract. It carries credential
+    // references and never a plaintext password.
     func exportProfileData(_ name: String) -> Data? {
         guard profiles.contains(name) else { return nil }
         // make sure the active profile's snapshot reflects the latest edits
         if name == activeProfile { flushWorkingSet(to: name) }
         let d = UserDefaults.standard
-        let configsJSON = d.data(forKey: profileConfigsKey(name))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
-        let dict: [String: Any] = [
-            "name": name,
-            "trafficLoggingEnabled": d.object(forKey: profileLoggingKey(name)) as? Bool ?? true,
-            "closeToMenuBar": d.object(forKey: profileCloseKey(name)) as? Bool ?? false,
-            "runAtStartup": d.object(forKey: profileStartupKey(name)) as? Bool ?? false,
-            "dnsEnabled": d.object(forKey: profileDNSKey(name)) as? Bool ?? true,
-            "dnsPolicy": d.data(forKey: profileDNSPolicyKey(name))
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? dnsPolicy.toDictionary(),
-            "proxyConfigs": configsJSON,
-            "proxyRules": d.array(forKey: profileRulesKey(name)) ?? [],
-            // the chains go out in the current shape, so an exported profile
-            // is read the same way whatever build wrote the snapshot
-            "proxyChains": ProxyChain.list(from: d.data(forKey: profileChainsKey(name)))
-                .map { ["id": $0.id, "name": $0.name, "proxies": $0.proxyIds] }
-        ]
-        return try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+        let configs: [ProxyConfig]
+        if let data = d.data(forKey: profileConfigsKey(name)),
+           let decoded = try? JSONDecoder().decode([ProxyConfig].self, from: data) {
+            configs = decoded
+        } else {
+            configs = []
+        }
+        let rules = d.array(forKey: profileRulesKey(name)) as? [[String: Any]] ?? []
+        let policy = (d.data(forKey: profileDNSPolicyKey(name))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? dnsPolicy.toDictionary()
+        let stored = ProfileExchange.StoredProfile(
+            name: name,
+            proxyConfigs: configs,
+            rules: rules,
+            chains: ProxyChain.list(from: d.data(forKey: profileChainsKey(name))),
+            dnsEnabled: d.object(forKey: profileDNSKey(name)) as? Bool ?? true,
+            dnsPolicy: policy,
+            trafficLoggingEnabled: d.object(forKey: profileLoggingKey(name)) as? Bool ?? true,
+            closeToMenuBar: d.object(forKey: profileCloseKey(name)) as? Bool ?? false,
+            runAtStartup: d.object(forKey: profileStartupKey(name)) as? Bool ?? false,
+            routing: nil)
+        return try? ProfileSchema.encode(ProfileExchange.document(from: stored))
     }
 
-    // create a new profile from a .pbprofile json (or a Proxifier .ppx) and switch to it
+    // Optional passphrase-encrypted export: the redacted profile is encrypted
+    // with AES-GCM and a PBKDF2-HMAC-SHA256 key.
+    func exportEncryptedProfileData(_ name: String, passphrase: String) -> Data? {
+        guard let plain = exportProfileData(name) else { return nil }
+        return try? ProfileEncryption.encrypt(plain, passphrase: passphrase)
+    }
+
+    // create a new profile from a .pbprofile json, a Windows/Linux profile, a
+    // schemaVersion 2 document or a Proxifier .ppx and switch to it. Existing
+    // profiles are never changed: the profile always gets a new name.
     @discardableResult
-    func importProfile(from data: Data, name: String? = nil) -> Bool {
-        // a Proxifier profile is xml, not json: it is converted first
+    func importProfile(from data: Data, name: String? = nil, passphrase: String? = nil) -> Bool {
         var payload = data
-        if PPXImporter.looksLikePPX(data) {
-            guard let imported = PPXImporter.parse(data, name: name ?? "Proxifier") else { return false }
-            lastImportNotes = imported.warnings
+        let wasEncrypted = ProfileEncryption.isEncrypted(data)
+        if wasEncrypted {
+            guard let passphrase = passphrase, !passphrase.isEmpty,
+                  let decrypted = try? ProfileEncryption.decrypt(data, passphrase: passphrase) else {
+                lastImportNotes = [L10n.t("The encrypted profile could not be read. Check the passphrase and try again.")]
+                return false
+            }
+            payload = decrypted
+        }
+        var notes: [String] = []
+        // a Proxifier profile is xml, not json: it is converted first
+        if PPXImporter.looksLikePPX(payload) {
+            guard let imported = PPXImporter.parse(payload, name: name ?? "Proxifier") else { return false }
+            notes = imported.warnings
             guard let converted = try? JSONSerialization.data(withJSONObject: imported.profile) else { return false }
             payload = converted
-        } else {
-            lastImportNotes = []
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return false }
-        var base = (obj["name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? "Imported"
+        let document: ProfileSchema.Document
+        do {
+            document = try ProfileExchange.decode(payload)
+        } catch let error as ProfileExchangeError {
+            lastImportNotes = [error.message]
+            return false
+        } catch {
+            lastImportNotes = [L10n.t("The profile could not be read.")]
+            return false
+        }
+        let imported = ProfileExchange.imported(from: document, credentialStore: credentialStore)
+        notes.append(contentsOf: imported.notes)
+        lastImportNotes = notes
+
+        var base = imported.name.trimmingCharacters(in: .whitespaces)
         if base.isEmpty { base = "Imported" }
         let name = uniqueProfileName(base)
 
         let d = UserDefaults.standard
-        // re-encode the configs array back to the Data form we store, ids are kept
-        // so each rule's action still points at the right proxy config
-        if let configsJSON = obj["proxyConfigs"],
-           let configsData = try? JSONSerialization.data(withJSONObject: configsJSON) {
-            d.set(configsData, forKey: profileConfigsKey(name))
+        // the records never carry a plaintext password: a legacy password was
+        // moved to the credential store, a ref that did not resolve was dropped
+        if let safe = ProxyCredentialVault.encode(imported.proxies) {
+            d.set(safe, forKey: profileConfigsKey(name))
         } else {
             d.removeObject(forKey: profileConfigsKey(name))
         }
-        d.set(obj["proxyRules"] as? [[String: Any]] ?? [], forKey: profileRulesKey(name))
-        d.set(obj["trafficLoggingEnabled"] as? Bool ?? true, forKey: profileLoggingKey(name))
-        d.set(obj["closeToMenuBar"] as? Bool ?? false, forKey: profileCloseKey(name))
-        d.set(obj["runAtStartup"] as? Bool ?? false, forKey: profileStartupKey(name))
-        d.set(obj["dnsEnabled"] as? Bool ?? true, forKey: profileDNSKey(name))
+        d.set(imported.rules, forKey: profileRulesKey(name))
+        d.set(imported.trafficLoggingEnabled, forKey: profileLoggingKey(name))
+        d.set(imported.closeToMenuBar, forKey: profileCloseKey(name))
+        d.set(imported.runAtStartup, forKey: profileStartupKey(name))
+        d.set(imported.dnsEnabled, forKey: profileDNSKey(name))
         // the policy travels with the profile, a profile without one keeps the default
-        if let policyDict = obj["dnsPolicy"] as? [String: Any],
+        if let policyDict = imported.dnsPolicy,
            let policyData = try? JSONSerialization.data(withJSONObject: policyDict) {
             d.set(policyData, forKey: profileDNSPolicyKey(name))
+        } else {
+            d.removeObject(forKey: profileDNSPolicyKey(name))
         }
-        // the chains travel with the profile. they are read through the decoder and
-        // written back in the current shape, so a profile that came in with the
-        // hops under another key keeps its hops.
-        if let chainsJSON = obj["proxyChains"] as? [[String: Any]] {
-            let chains = chainsJSON.map { chain in
-                ProxyChain(id: chain["id"] as? String ?? UUID().uuidString,
-                           name: chain["name"] as? String ?? "",
-                           proxyIds: ProxyChain.hops(from: chain))
-            }
-            if let chainsData = try? JSONEncoder().encode(chains) {
-                d.set(chainsData, forKey: profileChainsKey(name))
-            }
+        // the chains travel with the profile in the current shape
+        if let chainsData = try? JSONEncoder().encode(imported.chains) {
+            d.set(chainsData, forKey: profileChainsKey(name))
         }
 
         profiles.append(name)
@@ -1980,24 +2183,48 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     }
 
     private func saveProxyConfigs() {
-        if let data = try? JSONEncoder().encode(proxyConfigs) {
+        var configs = proxyConfigs
+        for i in configs.indices where configs[i].password != nil {
+            _ = ProxyCredentialVault.store(&configs[i], store: credentialStore)
+        }
+        proxyConfigs = configs
+        if let data = ProxyCredentialVault.encode(configs) {
             UserDefaults.standard.set(data, forKey: "proxyConfigs")
         }
         refreshUpstreamWaitFile()
     }
 
     func addProxyConfig(_ config: ProxyConfig) {
-        proxyConfigs.append(config)
+        var newConfig = config
+        _ = ProxyCredentialVault.store(&newConfig, store: credentialStore)
+        proxyConfigs.append(newConfig)
         saveProxyConfigs()
         deliverChangeToExtension()
     }
 
     func updateProxyConfig(_ config: ProxyConfig) {
-        if let index = proxyConfigs.firstIndex(where: { $0.id == config.id }) {
-            proxyConfigs[index] = config
-            saveProxyConfigs()
-            deliverChangeToExtension()
+        guard let index = proxyConfigs.firstIndex(where: { $0.id == config.id }) else { return }
+        let old = proxyConfigs[index]
+        var updated = config
+        if updated.password == nil || updated.password?.isEmpty == true {
+            // The password was cleared: the Keychain item goes with it.
+            if updated.credentialRef == nil || !(updated.credentialRef?.isValid ?? false) {
+                updated.credentialRef = old.credentialRef
+            }
+            ProxyCredentialVault.clear(&updated, store: credentialStore)
+        } else {
+            if updated.credentialRef == nil || !(updated.credentialRef?.isValid ?? false) {
+                updated.credentialRef = old.credentialRef
+            }
+            _ = ProxyCredentialVault.store(&updated, store: credentialStore)
+            if let oldRef = old.credentialRef, let newRef = updated.credentialRef,
+               oldRef.isValid, newRef.isValid, oldRef != newRef {
+                try? credentialStore.remove(oldRef)
+            }
         }
+        proxyConfigs[index] = updated
+        saveProxyConfigs()
+        deliverChangeToExtension()
     }
 
     // MARK: - Proxy chains
@@ -2016,9 +2243,26 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     func updateChain(_ chain: ProxyChain) {
         if let index = chains.firstIndex(where: { $0.id == chain.id }) {
+            let previous = chains[index]
             chains[index] = chain
+            // what the extension knew about the health of the old policy does
+            // not belong to the new one
+            if previous.policy != chain.policy {
+                clearChainHealth(of: Array(Set(previous.proxyIds + chain.proxyIds)))
+            }
             saveChains()
             pushChainsToExtension()
+        }
+    }
+
+    // The last probe of these proxies is forgotten: the health shown next to
+    // the chain is the health of the policy that is set now.
+    private func clearChainHealth(of proxyIds: [String]) {
+        for id in proxyIds {
+            let key = "the proxy \(id)"
+            chainHealth.removeValue(forKey: key)
+            chainHealthLatency.removeValue(forKey: key)
+            chainHealthProbedAt.removeValue(forKey: key)
         }
     }
 
@@ -2048,6 +2292,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             }
         }
         chains.removeAll { $0.id == chain.id }
+        clearChainHealth(of: chain.proxyIds)
         saveChains()
         pushChainsToExtension()
     }
@@ -2060,6 +2305,28 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     private func pushChainsToExtension() {
         deliverChangeToExtension()
+    }
+
+    // WP10b: asks the window for the credentials of a proxy that needs them.
+    // The request is handed to the prompt bridge and the answer comes back
+    // through the completion; neither side blocks the window.
+    func askForProxyCredentials(_ request: ProxyAuthPromptRequest,
+                                completion: @escaping (ProxyAuthPromptResult) -> Void) {
+        proxyAuthPrompts.request(request) { [weak self] result in
+            DispatchQueue.main.async {
+                if self?.pendingProxyAuthPrompt?.id == request.id {
+                    self?.pendingProxyAuthPrompt = nil
+                }
+                completion(result)
+            }
+        }
+    }
+
+    // The answer of the prompt window.
+    func resolveProxyAuthPrompt(_ result: ProxyAuthPromptResult) {
+        guard let pending = pendingProxyAuthPrompt else { return }
+        pendingProxyAuthPrompt = nil
+        proxyAuthPrompts.resolve(id: pending.id, result: result)
     }
 
     func rulesUsingProxy(id: String) -> Int {
@@ -2090,6 +2357,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 _ = ruleSyncBook.beginChange()
                 deliverChangeToExtension()
             }
+        }
+        if var stored = proxyConfigs.first(where: { $0.id == config.id }) {
+            ProxyCredentialVault.clear(&stored, store: credentialStore)
         }
         proxyConfigs.removeAll { $0.id == config.id }
         saveProxyConfigs()
@@ -2349,12 +2619,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             ]
             if let u = config.username { dict["proxyUsername"] = u }
             if let p = config.password { dict["proxyPassword"] = p }
+            // WP10a: the TLS shape travels with an https proxy.
+            if config.type.lowercased() == "https" {
+                dict["tls"] = (config.tls ?? ProfileSchema.ProxyTLS()).wireObject
+            }
+            // WP10b: the authentication method travels with the proxy.
+            if let auth = config.auth { dict["auth"] = auth.wireObject }
+            if let label = config.authLabel { dict["authLabel"] = label }
             return dict
         }
-        let chains: [[String: Any]] = chains.map { chain in
-            ["id": chain.id, "name": chain.name, "proxies": chain.proxyIds]
-        }
-        let rules = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        let chains: [[String: Any]] = chains.map { $0.wireObject() }
+        let rules = effectiveRulesForExtension()
         var payload: [String: Any] = [
             "version": 1,
             "proxies": proxies,
@@ -3137,51 +3412,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         var configuration: [String: Any] = [:]
         let policy = dnsPolicy.toDictionary()
         if !policy.isEmpty { configuration["dnsPolicy"] = policy }
-        let relays = dnsRelayEndpoints()
-        if !relays.isEmpty { configuration["dnsRelays"] = relays }
+        // WP01: the relay passwords are no longer in the provider configuration
+        // (the system stores it). The tunnel provider serves the relay list on
+        // a loopback broker with a random token; the DNS provider reads the
+        // broker descriptor from the shared container.
         // The dns proxy is a provider of its own, and it writes to the same
         // log: the level of the log goes with its configuration as well.
         configuration["logLevel"] = logLevel.name
         return configuration
-    }
-
-    // The servers that can carry a dns query to a resolver that is somewhere
-    // else.
-    //
-    // Only a socks5 server can: an http proxy has no way to carry a
-    // datagram, so it is of no use for a query that goes out as one.
-    //
-    // And only the proxies the rules name: a dns question is traffic, and it
-    // goes out through the proxy that carries the traffic. A proxy that no
-    // rule names is not one of them - and a proxy that is not there at all is
-    // worse, because every name that is asked pays a timeout for it.
-    //
-    // The extension builds the same list when the tunnel comes up - this one is
-    // the list the dns proxy provider starts with. The rule is in one place,
-    // so the two cannot drift apart.
-    private func dnsRelayEndpoints() -> [[String: Any]] {
-        // the proxies of the profile
-        let proxies = proxyConfigs.map { config in
-            RelaySelection.Proxy(id: config.id,
-                                  type: config.type,
-                                  host: config.host,
-                                  port: config.port,
-                                  username: config.username ?? "",
-                                  password: config.password ?? "")
-        }
-        // the chains of the profile: the id of a chain and the proxies it walks through
-        var chains: [String: [String]] = [:]
-        for chain in self.chains { chains[chain.id] = chain.proxyIds }
-        // the rules that are on. they are the rules the extension is given, so
-        // the two lists are made of the same rules
-        let saved = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
-        var actions: [String] = []
-        for rule in saved where rule["enabled"] as? Bool ?? true {
-            if let action = rule["action"] as? String { actions.append(action) }
-        }
-        // the global mode is above the rules: everything goes to one proxy
-        if routeSettings.globalMode { actions.append(routeSettings.globalProxyId) }
-        return RelaySelection.wire(proxies, chains: chains, actions: actions)
     }
 
     // The protocol of the dns proxy of this app.
@@ -5801,7 +6039,16 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         var newConnections: [ConnectionLog] = []
         var newActivity: [ActivityLog] = []
         var trafficChanged = false
+        var ruleHitsChanged = false
         for line in lines {
+            // WP04b: the hits of the rules, the fallback for a build that has
+            // no provider channel. The line is `RuleHits <json>` and the json
+            // is a RuleTelemetry.Batch. It is not a line of the activity log.
+            if let batch = RuleHitStore.parseLogLine(line.text) {
+                ruleHits.merge(batch)
+                ruleHitsChanged = true
+                continue
+            }
             // The configuration of the dns proxy was removed.
             //
             // The extension says it in the provider's stop callback, and the
@@ -5853,6 +6100,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 // the extension says which hop of a chain does not answer, and
                 // when it answers again
                 chainHealth[healthKey(for: health.label)] = health.alive
+                if let ms = health.latencyMs {
+                    chainHealthLatency[healthKey(for: health.label)] = ms
+                } else {
+                    chainHealthLatency.removeValue(forKey: healthKey(for: health.label))
+                }
+                chainHealthProbedAt[healthKey(for: health.label)] = line.date
             } else if let road = line.roadEvent {
                 // the extension says that its road of the resolvers that speak
                 // tls opened
@@ -5893,6 +6146,68 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             scheduleActivityFlush()
         }
         if trafficChanged { publishTraffic() }
+        if ruleHitsChanged { publishRuleHits() }
+    }
+
+    // WP04b: what the window shows of the rule hits, on the main thread.
+    private func publishRuleHits() {
+        let summary = ruleHits.summary()
+        if ruleHitSummary != summary { ruleHitSummary = summary }
+    }
+
+    // WP04b: clears the hits shown in the window, and asks the extension to
+    // forget its counts when the provider channel answers. Without the
+    // channel the extension counts on and its next line carries its running
+    // count again; the window is cleared at once either way.
+    func resetRuleHits() {
+        ruleHits.reset()
+        publishRuleHits()
+        guard providerChannelAvailable, let session = tunnelSession else { return }
+        let message = ["action": RuleTelemetry.Wire.resetMessage]
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        try? session.sendProviderMessage(data) { _ in }
+    }
+
+    // WP12: the traffic dump over the provider channel. One message, one
+    // dictionary answer on the main thread. nil when the channel is closed
+    // or the message could not be sent: an ad-hoc signed build has no channel,
+    // and the dump does not fall back to anything else.
+    func sendTrafficDumpMessage(_ message: [String: Any], completion: @escaping ([String: Any]?) -> Void) {
+        guard providerChannelAvailable, let session = tunnelSession else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        do {
+            try session.sendProviderMessage(data) { response in
+                let reply = response.flatMap {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                }
+                DispatchQueue.main.async { completion(reply) }
+            }
+        } catch {
+            DispatchQueue.main.async { completion(nil) }
+        }
+    }
+
+    // WP04b: the rule hits over the provider channel, when that channel
+    // answers. A build that is not signed by a developer has no channel: the
+    // same records come in on the unified log as `RuleHits <json>`.
+    private func pollRuleTelemetry(session: NETunnelProviderSession) {
+        let message = ["action": RuleTelemetry.Wire.getMessage]
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        try? session.sendProviderMessage(data) { [weak self] response in
+            guard let self = self,
+                  let responseData = response,
+                  let batch = RuleHitStore.parseProviderResponse(responseData) else { return }
+            DispatchQueue.main.async {
+                self.ruleHits.merge(batch)
+                self.publishRuleHits()
+            }
+        }
     }
 
     // The key of the health of a hop of a chain.
@@ -6279,6 +6594,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             let clientRows = LiveFlowRows.rows(of: clients.map { $0.asRowInput })
                 .map { LiveFlow(row: $0, origin: .client) }
             setLiveFlows(clientRows + machine)
+            recordStatisticsSample()
             return
         }
 
@@ -6293,6 +6609,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // row keeps the flows under it, so that the whole row is closed
             // and not only one of the lines under it.
             let now = Date()
+            let clientNames = GatewayClientNamesStore.load()
             let terminals = gatewayRows.map { row in
                 LiveFlow(
                     id: LiveFlow.gatewayTableId(row.id),
@@ -6300,7 +6617,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     originIds: row.members,
                     origin: .gateway,
                     protocolName: row.protocolName,
-                    process: row.client,
+                    process: GatewayClientNamesStore.displayName(for: row.client, in: clientNames),
                     destination: row.destination,
                     port: row.port,
                     proxy: row.proxy,
@@ -6312,10 +6629,154 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 )
             }
             setLiveFlows(terminals + machine)
+            recordStatisticsSample()
             return
         }
 
         setLiveFlows(machine)
+        recordStatisticsSample()
+    }
+
+    // WP06: records one snapshot of the traffic table and of the open flows
+    // into the two timelines, and publishes the windows and the digest.
+    //
+    // The snapshot is taken from what was just published; the timeline reads
+    // nothing itself. At most one sample every half second is kept: the log
+    // poll and the flow poll both run once a second and can arrive together,
+    // and a second sample of the same moment would only add zeroes.
+    private func recordStatisticsSample() {
+        let now = Date()
+        guard now.timeIntervalSince(lastStatisticsRecordAt) >= 0.5 else { return }
+        lastStatisticsRecordAt = now
+        let at = now.timeIntervalSince1970
+        let traffic = activity.proxyTraffic.map { row in
+            StatisticsTimeline.TrafficRow(sourceKey: row.source.key,
+                                          proxy: row.proxy,
+                                          bytesUp: row.bytesUp,
+                                          bytesDown: row.bytesDown,
+                                          connections: row.connections,
+                                          bytesKnown: row.bytesKnown)
+        }
+        let flows = activity.liveFlows.map { flow in
+            StatisticsTimeline.FlowRow(id: flow.id,
+                                       process: flow.origin == .machine
+                                           ? (flow.process.isEmpty ? "unknown" : flow.process) : "",
+                                       proxy: flow.proxy,
+                                       sourceKey: statisticsSourceKey(for: flow),
+                                       bytesUp: flow.bytesUp,
+                                       bytesDown: flow.bytesDown,
+                                       idle: flow.idle,
+                                       connections: flow.connections)
+        }
+        let sample = StatisticsTimeline.Sample(traffic: traffic, flows: flows)
+        statisticsTimeline.record(sample, at: at)
+        statisticsLongTimeline.record(sample, at: at)
+        let one = statisticsTimeline.window(at: at)
+        let five = statisticsLongTimeline.window(at: at)
+        let digest = StatisticsDigest.build(traffic: traffic, flows: flows,
+                                            rules: statisticsRuleRows(),
+                                            sourceLabels: statisticsSourceLabels(),
+                                            signals: statisticsSignals())
+        if activity.statisticsOneSecond != one { activity.statisticsOneSecond = one }
+        if activity.statisticsFiveSeconds != five { activity.statisticsFiveSeconds = five }
+        if activity.statisticsDigest != digest { activity.statisticsDigest = digest }
+        onStatisticsUpdated?()
+    }
+
+    // The source key of a live flow, the same shape the traffic table uses.
+    private func statisticsSourceKey(for flow: LiveFlow) -> String {
+        switch flow.origin {
+        case .machine: return "machine"
+        case .client: return "client:\(flow.process)"
+        case .gateway: return "gateway:\(flow.process)"
+        }
+    }
+
+    // The labels of the sources, with the name a person gave a client of the
+    // gateway or of the proxy server (WP08).
+    private func statisticsSourceLabels() -> [String: String] {
+        var labels: [String: String] = [:]
+        let names = GatewayClientNamesStore.load()
+        for row in activity.proxyTraffic {
+            let key = row.source.key
+            if labels[key] != nil { continue }
+            if let address = row.source.clientAddress {
+                labels[key] = GatewayClientNamesStore.displayName(for: address, in: names)
+            } else {
+                labels[key] = L10n.t("This machine")
+            }
+        }
+        return labels
+    }
+
+    // The rules that were hit (WP04b), with their names when the list of
+    // the preferences has one.
+    private func statisticsRuleRows() -> [StatisticsDigest.RuleRow] {
+        let dicts = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+        var names: [String: String] = [:]
+        for dict in dicts {
+            let id = RuleManager.stableRuleID(of: dict)
+            guard !id.isEmpty else { continue }
+            let name = (dict["name"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { names[id] = name }
+        }
+        return ruleHitSummary.rules.values.map { rule in
+            StatisticsDigest.RuleRow(ruleID: rule.ruleID,
+                                     label: names[rule.ruleID] ?? rule.ruleID,
+                                     hits: rule.hits,
+                                     lastHitAt: rule.lastHitAt)
+        }
+    }
+
+    // The signals the app already has, and nothing else: no latency is made
+    // up for the alerts.
+    private func statisticsSignals() -> StatisticsDigest.Signals {
+        let proxyAvailable: Bool
+        switch runtimeMode {
+        case .local, .gateway: proxyAvailable = isProxyActive
+        case .server: proxyAvailable = localProxyRunning
+        }
+        return StatisticsDigest.Signals(proxyAvailable: proxyAvailable,
+                                        waitingForUpstream: waitingForUpstream,
+                                        hasExtensionProblem: extensionProblem != nil,
+                                        chainHealth: chainHealth,
+                                        idleThreshold: LiveConnectionFilter.idleThreshold)
+    }
+
+    // WP06: the window of the throughput the menu bar reads once a second.
+    // The current moment is passed in, so a window that has had no traffic
+    // for a while ends in zeroes and does not keep showing the last rate.
+    func statisticsWindow(for granularity: StatisticsTimeline.Granularity,
+                          at now: TimeInterval = Date().timeIntervalSince1970) -> StatisticsTimeline.Window {
+        switch granularity {
+        case .oneSecond: return statisticsTimeline.window(at: now)
+        case .fiveSeconds: return statisticsLongTimeline.window(at: now)
+        }
+    }
+
+    // WP06: the export of the statistics page. The file is redacted by
+    // default; the proxy addresses and the credentials never go out.
+    func exportStatisticsData(format: StatisticsExport.Format,
+                              granularity: StatisticsTimeline.Granularity,
+                              includeNames: Bool = false) -> Data? {
+        let now = Date().timeIntervalSince1970
+        return try? StatisticsExport.data(digest: activity.statisticsDigest,
+                                           window: statisticsWindow(for: granularity, at: now),
+                                           format: format,
+                                           generatedAt: now,
+                                           options: StatisticsExport.Options(includeNames: includeNames))
+    }
+
+    // WP06: forgets the timeline of the chart. The table of the traffic and
+    // the hits of the rules are not touched: they belong to the extension.
+    func resetStatisticsTimeline() {
+        statisticsTimeline.reset()
+        statisticsLongTimeline.reset()
+        lastStatisticsRecordAt = .distantPast
+        activity.statisticsOneSecond = StatisticsTimeline.Window.empty(.oneSecond)
+        activity.statisticsFiveSeconds = StatisticsTimeline.Window.empty(.fiveSeconds)
+        onStatisticsUpdated?()
     }
 
     // Publishes the connections, but only when they really changed.
@@ -6399,6 +6860,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // second, on the thread that draws the window.
         guard providerChannelAvailable else { return }
         guard let session = tunnelSession else { return }
+
+        // the hits of the rules come over the same channel, when it answers
+        pollRuleTelemetry(session: session)
 
         let message = ["action": "getFlows"]
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
@@ -6951,7 +7415,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         return proxyConfigs.map { config in
             ProxyEndpoint(id: config.id, name: config.name, type: config.type,
                           host: config.host, port: config.port,
-                          username: config.username, password: config.password)
+                          username: config.username, password: config.password,
+                          auth: config.auth, authLabel: config.authLabel)
         }
     }
 
@@ -7450,12 +7915,18 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             ]
             if let u = config.username { dict["proxyUsername"] = u }
             if let p = config.password { dict["proxyPassword"] = p }
+            // WP10a: the TLS shape travels with an https proxy.
+            if config.type.lowercased() == "https" {
+                dict["tls"] = (config.tls ?? ProfileSchema.ProxyTLS()).wireObject
+            }
+            // WP10b: the authentication method travels with the proxy.
+            if let auth = config.auth { dict["auth"] = auth.wireObject }
+            if let label = config.authLabel { dict["authLabel"] = label }
             return dict
         }
-        // the chains go with the proxies: a chain is an ordered list of proxy ids
-        let chainsArray: [[String: Any]] = chains.map { chain in
-            ["id": chain.id, "name": chain.name, "proxies": chain.proxyIds]
-        }
+        // the chains go with the proxies: a chain is an ordered list of proxy ids,
+        // with its policy when it has one
+        let chainsArray: [[String: Any]] = chains.map { $0.wireObject() }
         let message: [String: Any] = ["action": "setProxyConfigs", "configs": configsArray, "chains": chainsArray]
         guard let data = try? JSONSerialization.data(withJSONObject: message) else {
             addLog("ERROR", L10n.t("Failed to encode proxy configs"))
@@ -7542,6 +8013,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     deinit {
         NotificationCenter.default.removeObserver(self)
         logTimer?.invalidate()
+        manualOverrideTimer?.invalidate()
         stopApprovalWatch()
         // the tool that follows the log is a process of its own: it goes when
         // the app goes

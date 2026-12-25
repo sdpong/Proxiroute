@@ -1,6 +1,8 @@
 import Foundation
 import Network
 import NetworkExtension
+import Security
+import CryptoKit
 
 // The connection to an upstream proxy.
 //
@@ -39,6 +41,62 @@ extension NWTCPConnection: UpstreamConnection {
     }
 }
 
+// MARK: - the TLS shape on the wire
+
+// WP10a: the TLS settings of an https proxy travel as the frozen WP00 object:
+// { serverName?, trust: "system"|"pinned", pinnedCertificateSHA256: [...] }.
+// An object that cannot be read gives nil, and an https proxy with no TLS
+// object still verifies the system trust of its certificate.
+enum ProxyTLSWire {
+    static func read(_ value: Any?) -> ProfileSchema.ProxyTLS? {
+        guard let dict = value as? [String: Any],
+              JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let tls = try? JSONDecoder().decode(ProfileSchema.ProxyTLS.self, from: data) else { return nil }
+        return tls
+    }
+}
+
+// MARK: - the authentication shape on the wire
+
+// WP10b: the authentication of a proxy travels as the frozen WP00 object:
+// { method, authenticationURL? }. The old profiles carry no object at all and
+// keep the old Basic behavior. The extension data path performs none and basic;
+// digest, ntlm, kerberos and externalURL are refused with a clear reason
+// instead of being downgraded to Basic.
+enum ProxyAuthWire {
+    static func read(_ value: Any?) -> ProfileSchema.ProxyAuth? {
+        guard let dict = value as? [String: Any],
+              JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let auth = try? JSONDecoder().decode(ProfileSchema.ProxyAuth.self, from: data) else { return nil }
+        return auth
+    }
+
+    // Nil when the extension can use the object; the reason in words otherwise.
+    static func problem(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        guard let dict = value as? [String: Any] else {
+            return "the proxy authentication object could not be read"
+        }
+        let raw = (dict["method"] as? String ?? "basic").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let method = ProfileSchema.ProxyAuth.Method(rawValue: raw) else {
+            return "the proxy authentication method '\(raw)' is not known"
+        }
+        if method == .externalURL {
+            let url = (dict["authenticationURL"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if url.isEmpty { return "the externalURL authentication has no authenticationURL" }
+            if !url.lowercased().hasPrefix("https://") { return "the authenticationURL must use HTTPS" }
+        }
+        switch method {
+        case .none, .basic:
+            return nil
+        case .digest, .ntlm, .kerberos, .externalURL:
+            return "the extension data path does not support \(method.rawValue) proxy authentication; the connection is refused instead of downgrading to Basic"
+        }
+    }
+}
+
 // MARK: - the connection that knows its interface
 
 // An NWConnection that leaves through the interface the user picked.
@@ -57,13 +115,42 @@ final class BoundUpstreamConnection: UpstreamConnection {
     private var queuedWrites: [(Data, (Error?) -> Void)] = []
     private var queuedRead: ((Int, Int, (Data?, Error?) -> Void))?
 
-    init(host: String, port: String, interface: NWInterface?, queue: DispatchQueue) {
+    init(host: String, port: String, interface: NWInterface?, queue: DispatchQueue,
+         tls: ProfileSchema.ProxyTLS? = nil,
+         onTLSFailure: ((String) -> Void)? = nil) {
         // The endpoint is built here and not handed in: the old wrapper and
         // the modern connection want two different kinds of endpoint, and the
         // extension has the old one in its hands.
         let endpointPort = Network.NWEndpoint.Port(rawValue: UInt16(port) ?? 0) ?? Network.NWEndpoint.Port(rawValue: 0)!
         let endpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(host), port: endpointPort)
-        let parameters = NWParameters.tcp
+        let parameters: NWParameters
+        if let tls = tls {
+            // WP10a: TLS to the https proxy. The system trust is always
+            // evaluated for the expected server name; a pinned configuration
+            // adds the certificate SHA-256 check on top of it and never
+            // replaces the system verification.
+            let tlsOptions = NWProtocolTLS.Options()
+            let secOptions = tlsOptions.securityProtocolOptions
+            let configured = tls.serverName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let serverName = configured.isEmpty ? host : configured
+            sec_protocol_options_set_tls_server_name(secOptions, serverName)
+            sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
+            let requirePinned = tls.trust == .pinned
+            let allowed = Set(tls.pinnedCertificateSHA256.compactMap { BoundUpstreamConnection.normalizeFingerprint($0) })
+            let report = onTLSFailure
+            sec_protocol_options_set_verify_block(secOptions, { _, secTrust, complete in
+                let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+                let ok = BoundUpstreamConnection.verify(trust: trust,
+                                                        serverName: serverName,
+                                                        requirePinned: requirePinned,
+                                                        allowed: allowed,
+                                                        report: report)
+                complete(ok)
+            }, queue)
+            parameters = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        } else {
+            parameters = NWParameters.tcp
+        }
         parameters.allowLocalEndpointReuse = true
         // no interface asked for: the system picks the route, the way it
         // always did
@@ -198,5 +285,69 @@ final class BoundUpstreamConnection: UpstreamConnection {
                 completion(data, nil)
             }
         }
+    }
+
+    // MARK: - TLS verification of an https proxy
+
+    // A SHA-256 fingerprint as 64 lowercase hex characters; colons, dashes
+    // and white space are accepted and removed, and the letters may be
+    // upper or lower case.
+    private static func normalizeFingerprint(_ raw: String) -> String? {
+        var cleaned = ""
+        for character in raw {
+            if character == ":" || character == "-" || character == " " || character == "\t"
+                || character == "\n" || character == "\r" {
+                continue
+            }
+            cleaned.append(character)
+        }
+        guard cleaned.count == 64 else { return nil }
+        let allowed = Set("0123456789abcdefABCDEF")
+        guard cleaned.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return cleaned.lowercased()
+    }
+
+    // Evaluates the system trust for the expected server name and, when the
+    // configuration is pinned, also checks that a certificate of the chain
+    // has one of the pinned SHA-256 fingerprints. Any failure refuses the
+    // connection; the reason is logged without any credential.
+    private static func verify(trust: SecTrust,
+                              serverName: String,
+                              requirePinned: Bool,
+                              allowed: Set<String>,
+                              report: ((String) -> Void)?) -> Bool {
+        let certs = (SecTrustCopyCertificateChain(trust) as? [SecCertificate]) ?? []
+        guard !certs.isEmpty else {
+            report?("HTTPS proxy TLS verification failed for \(serverName): the proxy presented no certificate")
+            return false
+        }
+        let policy = SecPolicyCreateSSL(true, serverName as CFString)
+        var evaluation: SecTrust?
+        guard SecTrustCreateWithCertificates(certs as CFArray, policy, &evaluation) == errSecSuccess,
+              let evaluation else {
+            report?("HTTPS proxy TLS verification failed for \(serverName): the certificate chain could not be evaluated")
+            return false
+        }
+        var error: CFError?
+        guard SecTrustEvaluateWithError(evaluation, &error) else {
+            var detail = "not trusted"
+            if let error {
+                detail = (CFErrorCopyDescription(error) as String?) ?? detail
+            }
+            report?("HTTPS proxy TLS verification failed for \(serverName): certificate is not trusted by the system (\(detail))")
+            return false
+        }
+        guard requirePinned else { return true }
+        guard !allowed.isEmpty else {
+            report?("HTTPS proxy TLS verification failed for \(serverName): pinned trust has no certificate fingerprint")
+            return false
+        }
+        for cert in certs {
+            let der = SecCertificateCopyData(cert) as Data
+            let digest = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+            if allowed.contains(digest) { return true }
+        }
+        report?("HTTPS proxy TLS verification failed for \(serverName): the certificate fingerprint is not in the pinned list")
+        return false
     }
 }

@@ -483,9 +483,34 @@ struct ProxiRouteGUIApp: App {
         NSApp.terminate(nil)
     }
 
+    // WP01: a passphrase is optional. Empty means the redacted JSON export
+    // (CredentialRef values only); not empty encrypts the file with AES-GCM.
+    private func askPassphrase(title: String, informative: String, placeholder: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = informative
+        alert.addButton(withTitle: L10n.t("OK"))
+        alert.addButton(withTitle: L10n.t("Cancel"))
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.placeholderString = placeholder
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
+    }
+
     private func exportActiveProfile() {
         let name = viewModel.activeProfile
-        guard let data = viewModel.exportProfileData(name) else { return }
+        guard let passphrase = askPassphrase(
+            title: L10n.t("Export Profile"),
+            informative: L10n.t("Passwords are kept in the Keychain and are not included in the exported file. Enter a passphrase to encrypt the file, or leave it empty for a redacted JSON export."),
+            placeholder: L10n.t("Passphrase (optional)")) else { return }
+        let data: Data?
+        if passphrase.isEmpty {
+            data = viewModel.exportProfileData(name)
+        } else {
+            data = viewModel.exportEncryptedProfileData(name, passphrase: passphrase)
+        }
+        guard let data = data else { return }
         let panel = NSSavePanel()
         panel.title = L10n.t("Export Profile")
         panel.nameFieldStringValue = "\(name).pbprofile"
@@ -509,10 +534,20 @@ struct ProxiRouteGUIApp: App {
         panel.allowedContentTypes = types
         if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
             let name = url.deletingPathExtension().lastPathComponent
-            if viewModel.importProfile(from: data, name: name) {
+            var passphrase: String? = nil
+            if ProfileEncryption.isEncrypted(data) {
+                passphrase = askPassphrase(
+                    title: L10n.t("Import Profile"),
+                    informative: L10n.t("The file is encrypted. Enter the passphrase."),
+                    placeholder: L10n.t("Passphrase"))
+                guard let passphrase = passphrase else { return }
+            }
+            if viewModel.importProfile(from: data, name: name, passphrase: passphrase) {
                 // what could not be carried over is said out loud, not dropped silently
                 let notes = viewModel.lastImportNotes
                 if !notes.isEmpty { showImportNotes(profileName: name, notes: notes) }
+            } else if !viewModel.lastImportNotes.isEmpty {
+                showImportNotes(profileName: name, notes: viewModel.lastImportNotes)
             }
         }
     }
@@ -646,6 +681,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     static var origin: LaunchOrigin = .byHand
 
     private var statusItem: NSStatusItem?
+    // WP06: the small text of the throughput beside the icon in the menu bar.
+    private var throughputTimer: Timer?
+    // WP09: the local control channel while this app is the controller.
+    private var controlServer: ControlChannelServer?
 
     private var closeToMenuBar: Bool { UserDefaults.standard.bool(forKey: "closeToMenuBar") }
 
@@ -700,7 +739,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        startControlChannel()
         setupStatusItem()
+        // WP06: the view model says when a new sample of the throughput was
+        // recorded, so the menu bar follows it without watching the window.
+        AppDelegate.viewModel?.onStatisticsUpdated = { [weak self] in
+            self?.refreshThroughputIndicator()
+        }
         // the menus macOS brings itself are renamed, so that they speak the
         // language of the app. it is done here and not from the window: the
         // window can be hidden in the menu bar, and the menus are there even
@@ -891,6 +936,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         menu.delegate = self
         item.menu = menu
         statusItem = item
+        refreshThroughputIndicator()
+        startThroughputTimer()
+    }
+
+    // WP06: the throughput beside the icon of the menu bar, once a second.
+    //
+    // The timer only reads the window the view model already keeps: nothing
+    // is polled, nothing waits, and the menu itself is not touched. The
+    // window is asked for the moment of now, so a minute without traffic
+    // ends in zeroes and the last rate is not kept on the screen.
+    private func startThroughputTimer() {
+        guard throughputTimer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshThroughputIndicator()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        throughputTimer = timer
+    }
+
+    private func refreshThroughputIndicator() {
+        guard let button = statusItem?.button else { return }
+        guard !StandardMenuLocalizer.isDrawing else { return }
+        let window: StatisticsTimeline.Window
+        if let viewModel = AppDelegate.viewModel {
+            window = viewModel.statisticsWindow(for: .oneSecond)
+        } else {
+            window = StatisticsTimeline.Window.empty(.oneSecond)
+        }
+        let title = ThroughputFormat.menuBarTitle(for: window)
+        if button.title != title { button.title = title }
+        button.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        button.toolTip = L10n.f("Throughput: %@ sent, %@ received per second",
+                                ThroughputFormat.rate(window.latestUpPerSecond),
+                                ThroughputFormat.rate(window.latestDownPerSecond))
     }
 
     // What the app is doing right now, in one line. The mode is the answer:
@@ -1069,12 +1148,100 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
+    // WP09: the local control channel of the app.
+    //
+    // It starts with the app and answers --status, --flows, --kill and
+    // --reload. The handler runs on the thread of the channel, so it reads
+    // and changes the view model on the main thread. The reads are snapshots
+    // of what the app already publishes: the flow table is the one the app
+    // polls while its window is visible, and a build whose provider channel
+    // is closed can only close the flows the gateway carries itself.
+    private func startControlChannel() {
+        guard controlServer == nil else { return }
+        let server = ControlChannelServer { [weak self] request in
+            guard let self = self else {
+                return ControlResponse.failure(code: "unavailable", message: "The app is stopping.")
+            }
+            return self.handleControlRequest(request)
+        }
+        do {
+            try server.start()
+            controlServer = server
+        } catch let error as ControlChannelError {
+            AppLog.write("the local control channel could not start: \(error.message)", level: "WARN")
+        } catch {
+            AppLog.write("the local control channel could not start: \(error.localizedDescription)", level: "WARN")
+        }
+    }
+
+    private func handleControlRequest(_ request: ControlRequest) -> ControlResponse {
+        let current: ProxiRouteViewModel? = DispatchQueue.main.sync { AppDelegate.viewModel }
+        guard let viewModel = current else {
+            return ControlResponse.failure(code: "unavailable", message: "The app is not ready.")
+        }
+        switch request.command ?? "" {
+        case "status":
+            let status = DispatchQueue.main.sync { () -> ControlStatus in
+                ControlStatus(controller: "gui", running: viewModel.isProxyActive,
+                              mode: viewModel.runtimeMode.rawValue, profile: viewModel.activeProfile,
+                              pid: getpid(), flows: viewModel.activity.liveFlows.count,
+                              providerChannel: viewModel.canTerminateFlows ? "open" : "closed")
+            }
+            return ControlResponse(ok: true, status: status)
+        case "flows":
+            let flows = DispatchQueue.main.sync { () -> [ControlFlow] in
+                let labels = viewModel.proxyConfigs.map {
+                    ControlProxyLabel(id: $0.id, name: $0.name, type: $0.type, host: $0.host, port: $0.port)
+                }
+                return viewModel.activity.liveFlows.map { flow in
+                    ControlFlow(id: flow.id,
+                                process: CLIText.safe(flow.process),
+                                destination: CLIText.safe(flow.destination),
+                                port: flow.port,
+                                protocolName: CLIText.safe(flow.protocolName),
+                                proxy: CLIText.safe(ControlChannel.safeProxy(flow.proxy, proxies: labels)),
+                                bytesUp: flow.bytesUp,
+                                bytesDown: flow.bytesDown,
+                                age: max(0, flow.age),
+                                idle: max(0, flow.idle),
+                                source: flow.origin.key)
+                }
+            }
+            return ControlResponse(ok: true, flows: flows)
+        case "kill":
+            guard let id = request.id, id > 0 else {
+                return ControlResponse.failure(code: "bad_request", message: "kill needs a flow id.")
+            }
+            return DispatchQueue.main.sync { () -> ControlResponse in
+                guard let flow = viewModel.activity.liveFlows.first(where: { $0.id == id }) else {
+                    return ControlResponse(ok: false, code: "not_found",
+                                           error: "No live connection with id \(id).", killed: false)
+                }
+                if flow.origin == .machine && !viewModel.canTerminateFlows {
+                    return ControlResponse.failure(code: "unavailable",
+                                                   message: "The extension does not answer over the provider channel; the connection cannot be closed.")
+                }
+                viewModel.killFlow(id: id)
+                return ControlResponse(ok: true, killed: true)
+            }
+        case "reload":
+            DispatchQueue.main.sync { viewModel.reloadActiveProfile() }
+            return ControlResponse(ok: true, reloaded: true, message: "Profile reloaded.")
+        default:
+            return ControlResponse.failure(code: "unknown_command", message: "Unknown command.")
+        }
+    }
+
     // The app is closed by the person: the agent has to leave it alone.
     //
     // The agent comes back every 20 seconds, and it starts the app when it is
     // not there. A closed app means that the proxy is wanted no more, so the
     // marker says that the app was closed and not only that it was started.
     func applicationWillTerminate(_ notification: Notification) {
+        throughputTimer?.invalidate()
+        throughputTimer = nil
+        controlServer?.stop()
+        controlServer = nil
         UpstreamWait.writeSessionMarker(session: UpstreamWait.currentSession(), quit: true)
         // The gateway mode goes off with the app: the traffic of the network
         // is redirected to a port that the app listens on, and the port stops

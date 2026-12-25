@@ -77,4 +77,29 @@ int proxiroute_natlook(uint32_t client_address, uint16_t client_port,
                        int protocol_number, int protocol_variant,
                        struct proxiroute_natlook_result *result);
 
+/*
+ * The answer for a connection of the ipv6 family.
+ *
+ * The address is the sixteen bytes of the address in the order of the
+ * network, and the port is the port in the order of the network.
+ */
+struct proxiroute_natlook_result_v6 {
+    uint8_t address[16];
+    uint16_t port;
+};
+
+/*
+ * Where was this ipv6 connection going?
+ *
+ * The same lookup as proxiroute_natlook, for a state of the ipv6 family:
+ * the addresses are sixteen bytes each, and the family of the request is
+ * AF_INET6.
+ *
+ * Returns 0 when the kernel answered, and -1 when it did not.
+ */
+int proxiroute_natlook_v6(const uint8_t client_address[16], uint16_t client_port,
+                          const uint8_t destination_address[16], uint16_t destination_port,
+                          int protocol_number, int protocol_variant,
+                          struct proxiroute_natlook_result_v6 *result);
+
 #endif /* PROXIROUTE_PFNATLOOK_H */

@@ -63,6 +63,11 @@ SWIFT_SOURCES=(
     # and for the helper: the helper gives its questions a deadline, and the
     # deadline goes through the same place as every other one.
     "$HELPER_DIR/../shared/SocketTimeout.swift"
+    # WP05: the frozen access control contract the gateway policy and its
+    # validation are written in. The credential reference is the one the
+    # server half of the contract mentions, and the contract is one file.
+    "$HELPER_DIR/../shared/AccessControlPolicy.swift"
+    "$HELPER_DIR/../shared/CredentialRef.swift"
 )
 
 for source in "${SWIFT_SOURCES[@]}"; do

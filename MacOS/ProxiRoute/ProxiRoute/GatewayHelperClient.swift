@@ -108,11 +108,20 @@ enum GatewayHelperClient {
     }
 
     // Turns the gateway on.
+    //
+    // WP05: the access policy goes with the question. An old helper ignores
+    // the field it does not know, and the app checks the capability of the
+    // helper before it asks for a policy that denies a client.
     static func enable(interface: String, redirectPort: Int,
                        redirectAddress: String? = nil,
-                       proxyHosts: [String] = []) -> Result {
+                       redirectAddressV6: String? = nil,
+                       proxyHosts: [String] = [],
+                       accessPolicy: GatewayAccessControl? = nil) -> Result {
         return ask(.enable(interface: interface, redirectPort: redirectPort,
-                           redirectAddress: redirectAddress, proxyHosts: proxyHosts))
+                           redirectAddress: redirectAddress,
+                           redirectAddressV6: redirectAddressV6,
+                           proxyHosts: proxyHosts,
+                           accessPolicy: accessPolicy))
     }
 
     // Turns the gateway off.

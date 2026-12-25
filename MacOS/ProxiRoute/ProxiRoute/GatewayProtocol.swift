@@ -126,11 +126,19 @@ enum GatewayProtocol {
         // the answer of the filter has to come from the same place the
         // traffic was sent to, or the kernel does not recognise it.
         var redirectAddress: String?
+        // WP14: the ipv6 address the ipv6 traffic of the clients is taken in
+        // on. Absent in a question of an older app; the helper then uses the
+        // ipv6 address of the interface when there is one.
+        var redirectAddressV6: String?
         // the addresses of the proxies of the app
         //
         // The traffic to a proxy does not go through a proxy, or the proxy
         // would be talking to itself.
         var proxyHosts: [String]?
+        // WP05: who may use the gateway. Absent in a question of an older
+        // app, and then the helper keeps the old behaviour: every client is
+        // allowed.
+        var accessPolicy: GatewayAccessControl? = nil
         // the address of the client that opened the connection
         var clientAddress: String?
         // the port the client opened the connection from
@@ -164,9 +172,14 @@ enum GatewayProtocol {
         // the question of turning the gateway on
         static func enable(interface: String, redirectPort: Int,
                            redirectAddress: String? = nil,
-                           proxyHosts: [String] = []) -> Request {
+                           redirectAddressV6: String? = nil,
+                           proxyHosts: [String] = [],
+                           accessPolicy: GatewayAccessControl? = nil) -> Request {
             return Request(command: .enable, interface: interface, redirectPort: redirectPort,
-                           redirectAddress: redirectAddress, proxyHosts: proxyHosts)
+                           redirectAddress: redirectAddress,
+                           redirectAddressV6: redirectAddressV6,
+                           proxyHosts: proxyHosts,
+                           accessPolicy: accessPolicy)
         }
 
         // the question of turning the gateway off
@@ -217,6 +230,10 @@ enum GatewayProtocol {
         var redirectPort: Int?
         // the address the redirected traffic is taken in on
         var redirectAddress: String?
+        // WP14: the ipv6 address the redirected traffic is taken in on, and
+        // whether the helper speaks the ipv6 language of the gateway.
+        var redirectAddressV6: String?
+        var supportsIPv6: Bool?
         // the address of the client, when the answer is about one connection
         var clientAddress: String?
         // where the connection was going before it was redirected
@@ -234,6 +251,14 @@ enum GatewayProtocol {
         var resolvers: [String]?
         // the service of the card whose resolvers they are
         var resolverService: String?
+        // WP05: the access control language the helper speaks. It is absent
+        // in an answer of an older helper, and the app must not take that
+        // silence for a helper that enforces a policy.
+        var accessControlVersion: Int?
+        // WP05: whether the helper enforces a gateway access policy at all.
+        var supportsAccessControl: Bool?
+        // WP05: the fingerprint of the policy the rules were armed with.
+        var accessPolicyFingerprint: String?
 
         // an answer that says it worked
         static func success(message: String? = nil, version: String? = nil) -> Response {
@@ -250,7 +275,56 @@ enum GatewayProtocol {
     //
     // It is in every answer, so that an app and a helper that do not know
     // each other can say so instead of talking past each other.
-    static let version = "1"
+    //
+    // Version 2 added the gateway access policy (WP05). An older helper
+    // ignores the policy field it does not know, so the app reads the
+    // capability of the helper before it asks for a policy that denies a
+    // client; the helper's own version constant moves with this one.
+    static let version = "2"
+
+    // The version of the access control language of the gateway.
+    static let accessControlVersion = 1
+
+    // The fingerprint of a policy.
+    //
+    // The helper says which policy its rules were armed with, and the app
+    // compares that answer with the policy it wants to be in force. The
+    // rules in the filter only say that some rules of the gateway are there;
+    // they do not say that they are the rules of the policy of now.
+    static func accessPolicyFingerprint(_ policy: GatewayAccessControl?) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(policy ?? GatewayAccessControl())) ?? Data()
+        var hash: UInt64 = 1469598103934665603
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    // Whether a policy changes who may use the gateway.
+    //
+    // A policy that is off, or that allows every client and denies none, is
+    // the old behaviour: it does not need a helper that knows about access
+    // control. Anything else is a promise to the person in front of the
+    // window, and it may only be made when the helper can keep it.
+    static func policyNeedsEnforcement(_ policy: GatewayAccessControl?) -> Bool {
+        guard let policy = policy, policy.enabled else { return false }
+        return policy.defaultPolicy == .deny || !policy.deniedClients.isEmpty
+    }
+
+    // Whether the helper that answered speaks the access control language.
+    static func helperSupportsAccessControl(_ response: Response) -> Bool {
+        return response.supportsAccessControl == true
+            && (response.accessControlVersion ?? 0) >= accessControlVersion
+    }
+
+    // Whether the helper that answered has the given policy in force.
+    static func helperAppliesPolicy(_ response: Response, policy: GatewayAccessControl?) -> Bool {
+        guard helperSupportsAccessControl(response) else { return false }
+        return response.accessPolicyFingerprint == accessPolicyFingerprint(policy)
+    }
 
     // The one line of a message.
     //

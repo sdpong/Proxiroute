@@ -8,6 +8,12 @@ import Foundation
 // message, so the list is written into the shared container and read back
 // from there - the same way the DNS policy travels.
 //
+// WP01: the list in the shared container no longer holds a password. The
+// tunnel provider keeps the passwords in memory and serves the list from a
+// loopback broker (shared/DNSRelayBroker.swift); the file only carries the
+// ephemeral port and token of that broker, with mode 0600. A legacy file
+// that still holds the old wire array is read for compatibility.
+//
 // Only the servers that can carry udp are in the list. An http proxy has no
 // way to carry a datagram, so it is of no use for a query that goes out as
 // one.
@@ -17,6 +23,8 @@ final class DNSRelayStore {
     private let lock = NSLock()
     private var cached: [Socks5RelayEndpoint] = []
     private var lastRead: TimeInterval = 0
+    private var broker: DNSRelayBrokerServer?
+    private var brokerStarted = false
 
     // the list is read at most this often, so a burst of dns queries does not
     // turn into a burst of file reads
@@ -33,16 +41,69 @@ final class DNSRelayStore {
     }
 
     // Writes the list where the dns proxy provider can find it.
+    //
+    // The password stays in this process: the broker answers on loopback,
+    // and the file carries only the broker port and the random token.
     func publish(_ endpoints: [Socks5RelayEndpoint]) {
         lock.lock()
         cached = endpoints
         lastRead = ProcessInfo.processInfo.systemUptime
+        if endpoints.isEmpty {
+            let server = broker
+            broker = nil
+            brokerStarted = false
+            lock.unlock()
+            server?.stop()
+            if let url = DNSRelayStore.sharedURL { try? FileManager.default.removeItem(at: url) }
+            ProviderDiagnostics.note("DNS relay list: \(endpoints.count) server(s) published", level: .notice)
+            return
+        }
+        guard let url = DNSRelayStore.sharedURL,
+              let payload = try? JSONSerialization.data(withJSONObject: DNSRelayStore.wire(endpoints)) else {
+            lock.unlock()
+            ProviderDiagnostics.note("DNS relay list: \(endpoints.count) server(s) published", level: .notice)
+            return
+        }
+        let server: DNSRelayBrokerServer
+        if let existing = broker {
+            server = existing
+        } else {
+            let created = DNSRelayBrokerServer()
+            broker = created
+            server = created
+            brokerStarted = false
+        }
+        var port: UInt16 = 0
+        if !brokerStarted {
+            if let descriptor = server.start() {
+                brokerStarted = true
+                port = descriptor.brokerPort
+            }
+        } else {
+            port = server.port
+        }
+        if port > 0 {
+            server.update(payload: payload)
+            let descriptor = DNSRelayBrokerDescriptor(brokerPort: port, token: server.token, count: endpoints.count)
+            if let data = try? JSONEncoder().encode(descriptor) {
+                try? data.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+        }
         lock.unlock()
         ProviderDiagnostics.note("DNS relay list: \(endpoints.count) server(s) published", level: .notice)
+    }
 
-        guard let url = DNSRelayStore.sharedURL,
-              let data = try? JSONSerialization.data(withJSONObject: DNSRelayStore.wire(endpoints)) else { return }
-        try? data.write(to: url, options: .atomic)
+    // Stops the broker and removes the descriptor when the tunnel stops.
+    func withdraw() {
+        lock.lock()
+        let server = broker
+        broker = nil
+        brokerStarted = false
+        lock.unlock()
+        server?.stop()
+        if let url = DNSRelayStore.sharedURL { try? FileManager.default.removeItem(at: url) }
+        ProviderDiagnostics.note("DNS relay list: withdrawn", level: .info)
     }
 
     // Takes the list as it comes with the configuration of the dns proxy.
@@ -91,7 +152,7 @@ final class DNSRelayStore {
         lock.unlock()
     }
 
-    // The wire form: the plain numbers a json file can hold.
+    // The wire form of the relay list that the broker serves on loopback.
     static func wire(_ endpoints: [Socks5RelayEndpoint]) -> [[String: Any]] {
         return endpoints.map { endpoint in
             [
@@ -113,7 +174,20 @@ final class DNSRelayStore {
     static func readShared() -> [Socks5RelayEndpoint]? {
         guard let url = sharedURL,
               let data = try? Data(contentsOf: url),
-              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        // Legacy file: the old wire array, read only.
+        if let list = json as? [[String: Any]] {
+            return DNSRelayStore.decode(list)
+        }
+        // Broker descriptor: fetch the list from the loopback broker.
+        guard let object = json as? [String: Any],
+              let descriptorData = try? JSONSerialization.data(withJSONObject: object),
+              let descriptor = try? JSONDecoder().decode(DNSRelayBrokerDescriptor.self, from: descriptorData),
+              descriptor.isValid,
+              let payload = DNSRelayBrokerClient.fetch(descriptor: descriptor),
+              let list = try? JSONSerialization.jsonObject(with: payload) as? [[String: Any]] else {
+            return nil
+        }
         return DNSRelayStore.decode(list)
     }
 
@@ -132,8 +206,7 @@ final class DNSRelayStore {
                 port: UInt16(port),
                 username: item["username"] as? String ?? "",
                 password: item["password"] as? String ?? "",
-                id: item["id"] as? String ?? ""
-            ))
+                id: item["id"] as? String ?? ""))
         }
         return out
     }

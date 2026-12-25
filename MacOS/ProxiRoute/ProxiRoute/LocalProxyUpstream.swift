@@ -8,6 +8,60 @@ import Network
 // the model of a rule, of a flow and of a proxy lives there, so that the
 // helper of the gateway mode reads them the same way.
 
+// MARK: - the upstream connection
+
+// What reading from an upstream connection returned.
+enum ProxyUpstreamRead {
+    case data(Data)
+    case wouldBlock
+    case closed
+}
+
+// The connection to the proxy, plain or wrapped in TLS.
+//
+// The relay polls the socket by its descriptor and reads and writes through
+// this wrapper. For an https proxy the wrapper carries the whole tunnel
+// inside TLS, so neither the CONNECT request nor the traffic after it is
+// ever written in plaintext.
+final class ProxyUpstream {
+    let fd: Int32
+    private let tls: ProxyTLS.Connection?
+
+    init(fd: Int32, tls: ProxyTLS.Connection?) {
+        self.fd = fd
+        self.tls = tls
+    }
+
+    func write(_ data: Data) -> Bool {
+        if let tls { return tls.write(data) }
+        return LocalProxySocket.sendAll(fd, data)
+    }
+
+    func readSome() -> ProxyUpstreamRead {
+        if let tls {
+            switch tls.readSome() {
+            case .data(let data): return .data(data)
+            case .wouldBlock: return .wouldBlock
+            case .closed: return .closed
+            }
+        }
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        let count = recv(fd, &buffer, buffer.count, 0)
+        if count > 0 { return .data(Data(buffer[0..<count])) }
+        if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { return .wouldBlock }
+        return .closed
+    }
+
+    func clearTimeout() {
+        LocalProxySocket.clearTimeout(fd)
+    }
+
+    func close() {
+        tls?.close()
+        Darwin.close(fd)
+    }
+}
+
 // MARK: - the handshake with the proxy
 
 // The proxy handshake, on top of the socket that reaches it.
@@ -23,9 +77,14 @@ enum LocalProxyDialer {
     // the client waiting for ever. The timeout goes off when the greeting is
     // done, because the connection lives as long as the flow does and it is
     // idle most of the time.
+    //
+    // An https proxy is TLS and is opened through connectUpstream: a raw
+    // descriptor cannot carry the TLS session, and returning one would send
+    // the CONNECT and the traffic in plaintext. It is refused here instead.
     static func connectAndGreet(endpoint: ProxyEndpoint,
                                  target: FlowTarget,
                                  timeout: TimeInterval = 15) -> Int32? {
+        guard endpoint.type.lowercased() != "https" else { return nil }
         let result = LocalProxySocket.connect(host: endpoint.host, port: endpoint.port, timeout: timeout)
         guard let fd = result.fd else { return nil }
         guard handshake(fd: fd, through: endpoint, target: target) else {
@@ -41,9 +100,14 @@ enum LocalProxyDialer {
     // Every proxy but the last one is asked to reach the next one, and the
     // last one is asked to reach the place the client wanted to go. The
     // timeout is on for the whole of it, for the same reason as above.
+    //
+    // A chain whose last hop is https needs a TLS session on top of the
+    // tunnel, which only connectUpstreamChain can carry; this plain
+    // descriptor path refuses it instead of talking in plaintext.
     static func connectAndGreetChain(hops: [ProxyEndpoint],
                                      target: FlowTarget,
                                      timeout: TimeInterval = 15) -> Int32? {
+        guard !hops.contains(where: { $0.type.lowercased() == "https" }) else { return nil }
         guard let first = hops.first else { return nil }
         let result = LocalProxySocket.connect(host: first.host, port: first.port, timeout: timeout)
         guard let fd = result.fd else { return nil }
@@ -64,14 +128,144 @@ enum LocalProxyDialer {
         return fd
     }
 
+    // The connection to a proxy that the relay can carry, plain or TLS.
+    static func connectUpstream(endpoint: ProxyEndpoint,
+                                target: FlowTarget,
+                                timeout: TimeInterval = 15) -> ProxyUpstream? {
+        if endpoint.type.lowercased() == "https" {
+            return connectHTTPS(endpoint: endpoint, target: target, timeout: timeout)
+        }
+        guard let fd = connectAndGreet(endpoint: endpoint, target: target, timeout: timeout) else { return nil }
+        return ProxyUpstream(fd: fd, tls: nil)
+    }
+
+    // A chain whose last hop may be an https proxy.
+    static func connectUpstreamChain(hops: [ProxyEndpoint],
+                                     target: FlowTarget,
+                                     timeout: TimeInterval = 15) -> ProxyUpstream? {
+        guard let last = hops.last else { return nil }
+        if last.type.lowercased() == "https" {
+            return connectHTTPSChain(hops: hops, target: target, timeout: timeout)
+        }
+        guard let fd = connectAndGreetChain(hops: hops, target: target, timeout: timeout) else { return nil }
+        return ProxyUpstream(fd: fd, tls: nil)
+    }
+
+    // An https proxy: open the socket, wrap it in TLS, verify the certificate
+    // (system trust always, pinned fingerprints on top), then CONNECT inside
+    // the TLS session.
+    private static func connectHTTPS(endpoint: ProxyEndpoint,
+                                     target: FlowTarget,
+                                     timeout: TimeInterval) -> ProxyUpstream? {
+        let result = LocalProxySocket.connect(host: endpoint.host, port: endpoint.port, timeout: timeout)
+        guard let fd = result.fd else { return nil }
+        guard let tls = ProxyTLS.connect(fd: fd, host: endpoint.host, tls: endpoint.tls, timeout: timeout) else {
+            Darwin.close(fd)
+            return nil
+        }
+        guard httpConnectTLS(tls, endpoint: endpoint, target: target) else {
+            tls.close()
+            Darwin.close(fd)
+            return nil
+        }
+        LocalProxySocket.clearTimeout(fd)
+        return ProxyUpstream(fd: fd, tls: tls)
+    }
+
+    // A chain whose last hop is an https proxy. The hops before it open the
+    // tunnel to the next proxy; the last hop's TLS session runs inside that
+    // tunnel and is verified the same way as a direct https proxy.
+    private static func connectHTTPSChain(hops: [ProxyEndpoint],
+                                          target: FlowTarget,
+                                          timeout: TimeInterval) -> ProxyUpstream? {
+        guard let last = hops.last, last.type.lowercased() == "https", let first = hops.first else { return nil }
+        let result = LocalProxySocket.connect(host: first.host, port: first.port, timeout: timeout)
+        guard let fd = result.fd else { return nil }
+        for i in 0..<(hops.count - 1) {
+            let next = hops[i + 1]
+            let type = hops[i].type.lowercased()
+            guard type != "http" && type != "https",
+                  handshake(fd: fd, through: hops[i],
+                            target: FlowTarget(host: next.host, port: next.port)) else {
+                Darwin.close(fd)
+                return nil
+            }
+        }
+        guard let tls = ProxyTLS.connect(fd: fd, host: last.host, tls: last.tls, timeout: timeout) else {
+            Darwin.close(fd)
+            return nil
+        }
+        guard httpConnectTLS(tls, endpoint: last, target: target) else {
+            tls.close()
+            Darwin.close(fd)
+            return nil
+        }
+        LocalProxySocket.clearTimeout(fd)
+        return ProxyUpstream(fd: fd, tls: tls)
+    }
+
+    // The CONNECT request of an https proxy, sent inside the TLS session.
+    // WP10b: the authentication exchange runs the same inside TLS.
+    private static func httpConnectTLS(_ tls: ProxyTLS.Connection, endpoint: ProxyEndpoint, target: FlowTarget) -> Bool {
+        let exchange = httpAuthExchange(endpoint: endpoint, target: target)
+        return httpConnectLoop(exchange: exchange, target: target,
+                               send: { tls.write($0) },
+                               readHead: { tls.readUntil(Data("\r\n\r\n".utf8)) })
+    }
+
+    // The state of the proxy authentication of one HTTP/HTTPS connection.
+    private static func httpAuthExchange(endpoint: ProxyEndpoint, target: FlowTarget) -> ProxyAuthExchange {
+        return ProxyAuthExchange(auth: endpoint.auth, proxyId: endpoint.id, host: endpoint.host,
+                                 requestURI: "\(target.proxyHost):\(target.port)",
+                                 username: endpoint.username, password: endpoint.password)
+    }
+
+    // The CONNECT with the configured authentication. A 407/401 asks the
+    // exchange for the next header (Digest, NTLM, Negotiate); a method the
+    // proxy does not offer fails instead of falling back to Basic.
+    private static func httpConnectLoop(exchange: ProxyAuthExchange, target: FlowTarget,
+                                        send: (Data) -> Bool, readHead: () -> Data?) -> Bool {
+        var header: String?
+        do {
+            header = try exchange.initialHeader()
+        } catch {
+            return false
+        }
+        var rounds = 0
+        while rounds < 4 {
+            let request = ProxyHTTPConnect.request(host: target.proxyHost, port: target.port,
+                                                   username: nil, password: nil, authorization: header)
+            guard send(request) else { return false }
+            guard let head = readHead() else { return false }
+            guard let parsed = ProxyAuthHTTP.parseHead(head) else { return false }
+            if (200...299).contains(parsed.status) { return true }
+            guard parsed.status == 407 || parsed.status == 401 else { return false }
+            let diagnosis = exchange.diagnose(status: parsed.status,
+                                              authenticateHeaders: parsed.challengeHeaders)
+            guard diagnosis.retryable else { return false }
+            do {
+                header = try exchange.nextHeader(authenticateHeaders: parsed.challengeHeaders,
+                                                 status: parsed.status)
+            } catch {
+                return false
+            }
+            rounds += 1
+        }
+        return false
+    }
+
     static func handshake(fd: Int32, through endpoint: ProxyEndpoint, target: FlowTarget) -> Bool {
         switch endpoint.type.lowercased() {
         case "socks5":
             return socks5(fd: fd, endpoint: endpoint, target: target)
         case "socks4":
             return socks4(fd: fd, endpoint: endpoint, target: target)
-        case "http", "https":
+        case "http":
             return httpConnect(fd: fd, endpoint: endpoint, target: target)
+        case "https":
+            // An https proxy is TLS and must go through connectUpstream; a
+            // plain handshake here would put the CONNECT on the wire in clear.
+            return false
         default:
             return false
         }
@@ -89,7 +283,8 @@ enum LocalProxyDialer {
     // greeting of an association of udp is the same as the greeting of a
     // connection.
     static func socks5Greeting(fd: Int32, endpoint: ProxyEndpoint) -> Bool {
-        let hasAuth = endpoint.username != nil && endpoint.password != nil
+        // WP10b: an explicit `none` method never offers the stored credential.
+        let hasAuth = endpoint.username != nil && endpoint.password != nil && endpoint.auth?.method != ProfileSchema.ProxyAuth.Method.none
         // The greeting says how many ways of saying who it is there are, and
         // then the ways themselves.
         //
@@ -310,7 +505,8 @@ enum LocalProxyDialer {
             : relay.host
 
         // the socket of the datagrams
-        guard let socket = LocalProxySocket.bindUDP() else {
+        let relayFamily: Int32 = IPv6Address(host) != nil ? AF_INET6 : AF_INET
+        guard let socket = LocalProxySocket.bindUDP(family: relayFamily) else {
             Darwin.close(control)
             return (nil, .noSocket)
         }
@@ -374,7 +570,8 @@ enum LocalProxyDialer {
         } else {
             request.append(contentsOf: [0, 0, 0, 1])
         }
-        let user = Array((endpoint.username ?? "").utf8)
+        let socksUser = endpoint.auth?.method == ProfileSchema.ProxyAuth.Method.none ? nil : endpoint.username
+        let user = Array((socksUser ?? "").utf8)
         guard user.count <= 255 else { return false }
         request.append(contentsOf: user)
         request.append(0)
@@ -390,15 +587,9 @@ enum LocalProxyDialer {
     }
 
     private static func httpConnect(fd: Int32, endpoint: ProxyEndpoint, target: FlowTarget) -> Bool {
-        let host = target.proxyHost.contains(":") ? "[\(target.proxyHost)]" : target.proxyHost
-        var request = "CONNECT \(host):\(target.port) HTTP/1.1\r\nHost: \(host):\(target.port)\r\n"
-        if let user = endpoint.username, let password = endpoint.password {
-            let credentials = Data("\(user):\(password)".utf8).base64EncodedString()
-            request += "Proxy-Authorization: Basic \(credentials)\r\n"
-        }
-        request += "\r\n"
-        guard LocalProxySocket.sendAll(fd, Data(request.utf8)) else { return false }
-        guard let head = LocalProxySocket.recvUntil(fd, Data("\r\n\r\n".utf8)) else { return false }
-        return String(decoding: head, as: UTF8.self).contains(" 200")
+        let exchange = httpAuthExchange(endpoint: endpoint, target: target)
+        return httpConnectLoop(exchange: exchange, target: target,
+                               send: { LocalProxySocket.sendAll(fd, $0) },
+                               readHead: { LocalProxySocket.recvUntil(fd, Data("\r\n\r\n".utf8)) })
     }
 }

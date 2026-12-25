@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // The tab the window shows.
 //
@@ -23,6 +24,16 @@ struct ContentView: View {
     @State private var activitySearchText = ""
     // whether the long form of the notice is shown
     @State private var showNoticeDetails = false
+    // WP13b: the form of the temporary manual override and the note of the
+    // last refusal. Nothing here is stored in the preferences.
+    @State private var showManualOverrideForm = false
+    @State private var overrideProcessNames = ""
+    @State private var overrideTargetHosts = ""
+    @State private var overrideTargetPorts = ""
+    @State private var overrideTransport: ManualOverrideTransport = .both
+    @State private var overrideAction = ""
+    @State private var overrideTTLSeconds = 300
+    @State private var overrideNote = ""
 
     init(viewModel: ProxiRouteViewModel) {
         self.viewModel = viewModel
@@ -33,16 +44,114 @@ struct ContentView: View {
         VStack(spacing: 0) {
             Divider()
             noticeBanner
+            manualOverrideBanner
             tabSelector
             Divider()
             contentView
         }
         .frame(minWidth: 800, minHeight: 600)
+        .sheet(isPresented: $showManualOverrideForm) {
+            manualOverrideForm
+        }
         .onReceive(NotificationCenter.default.publisher(for: .proxirouteSelectTab)) { note in
             if let tab = note.object as? Int, tab >= 0, tab < 5 {
                 selectedTab = tab
             }
         }
+    }
+
+    // WP13b: the marker of a manual override that is active. It shows the
+    // label, the time that is left and the way to end it before its time.
+    @ViewBuilder
+    private var manualOverrideBanner: some View {
+        if let state = viewModel.manualOverride {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "bolt.shield.fill")
+                    .foregroundColor(Color.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.f("Manual override active: %@ · %@ s left",
+                                state.label, "\(viewModel.manualOverrideRemaining)"))
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !viewModel.manualOverrideDelivered {
+                        Text(L10n.t("The extension was not updated. The override is active in the app only."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(L10n.t("Cancel Override")) {
+                    viewModel.cancelManualOverride()
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.12))
+        }
+    }
+
+    // WP13b: the form of a temporary manual override. It is never saved: the
+    // start hands the request to the view model and the state lives in memory.
+    private var manualOverrideForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.t("Manual Override"))
+                .font(.headline)
+            Text(L10n.t("Temporarily send the selected process or target through a proxy or chain. The override expires by itself, is never saved to the profile, and the original rules are restored when it ends."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField(L10n.t("Process names (comma or semicolon separated)"), text: $overrideProcessNames)
+            TextField(L10n.t("Target hosts (semicolon separated, optional)"), text: $overrideTargetHosts)
+            TextField(L10n.t("Target ports (e.g. 443 or 8000-9000, optional)"), text: $overrideTargetPorts)
+            Picker(L10n.t("Protocol"), selection: $overrideTransport) {
+                ForEach(ManualOverrideTransport.allCases, id: \.rawValue) { transport in
+                    Text(transport == .both ? L10n.t("TCP and UDP") : transport.rawValue)
+                        .tag(transport)
+                }
+            }
+            Picker(L10n.t("Proxy or chain"), selection: $overrideAction) {
+                Text(L10n.t("Choose...")).tag("")
+                ForEach(viewModel.manualOverrideChoices(), id: \.action) { choice in
+                    Text(choice.title).tag(choice.action)
+                }
+            }
+            Stepper(L10n.f("Lifetime: %@ s", "\(overrideTTLSeconds)"),
+                    value: $overrideTTLSeconds,
+                    in: ManualOverride.minimumTTLSeconds...ManualOverride.maximumTTLSeconds,
+                    step: 60)
+            if !overrideNote.isEmpty {
+                Text(overrideNote)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button(L10n.t("Close")) { showManualOverrideForm = false }
+                Button(L10n.t("Start Override")) { startOverrideFromForm() }
+                    .disabled(overrideAction.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 480)
+    }
+
+    // WP13b: the form is checked by the view model and the pure logic; a
+    // refusal is shown in the form and nothing is started.
+    private func startOverrideFromForm() {
+        let request = ManualOverrideRequest(processNames: overrideProcessNames,
+                                            targetHosts: overrideTargetHosts,
+                                            targetPorts: overrideTargetPorts,
+                                            transport: overrideTransport,
+                                            action: overrideAction,
+                                            ttlSeconds: overrideTTLSeconds)
+        if let problem = viewModel.startManualOverride(request) {
+            overrideNote = L10n.t(problem.messageKey)
+            return
+        }
+        overrideNote = ""
+        showManualOverrideForm = false
     }
     
     // A notice the user has to act on: the system extension still waits for the
@@ -165,6 +274,16 @@ struct ContentView: View {
             TabButton(title: L10n.t("Options"), isSelected: selectedTab == 4) {
                 selectedTab = 4
             }
+            // WP13b: the door to the temporary manual override. It is a sheet
+            // and not a tab: it is an action on the rules of the moment, not
+            // a page of the app.
+            Button(L10n.t("Manual Override...")) {
+                overrideNote = ""
+                showManualOverrideForm = true
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(viewModel.manualOverride == nil ? Color.accentColor : Color.orange)
+            .padding(.horizontal, 8)
             Spacer()
             // what the app is doing right now, at the end of the row of the
             // tabs. The mode is a thing a person wants to see without opening
@@ -179,10 +298,13 @@ struct ContentView: View {
         Group {
             switch selectedTab {
             case 0:
-                ProxyTrafficView(rows: activity.proxyTraffic,
-                                showsSource: viewModel.runtimeMode != .local,
-                                emptyTitle: emptyTrafficTitle,
-                                emptyHint: emptyTrafficHint)
+                StatisticsPageView(
+                    viewModel: viewModel,
+                    activity: activity,
+                    showsSource: viewModel.runtimeMode != .local,
+                    emptyTitle: emptyTrafficTitle,
+                    emptyHint: emptyTrafficHint
+                )
             case 1:
                 LiveConnectionsView(
                     flows: activity.liveFlows,
@@ -382,7 +504,9 @@ struct ProxyTrafficView: View {
     // The name of the source of a row: this machine, or the address of the
     // client the traffic came from.
     private func sourceName(_ source: TrafficMerge.Source) -> String {
-        if let address = source.clientAddress { return address }
+        if let address = source.clientAddress {
+            return GatewayClientNamesStore.displayName(for: address)
+        }
         return L10n.t("This machine")
     }
 
@@ -483,6 +607,434 @@ struct ProxyTrafficView: View {
     }
 }
 
+// WP06: what the throughput chart shows: the whole traffic or one proxy, one
+// source or one application.
+enum StatisticsChartDimension: String, CaseIterable, Hashable {
+    case total
+    case proxy
+    case source
+    case application
+}
+
+// WP06: the statistics page. The throughput of the time window is on top,
+// with the alerts and the rankings of the proxies, the sources, the
+// applications and the rules; the table of the traffic by proxy stays under
+// them, the way it always was.
+struct StatisticsPageView: View {
+    // the language of the app: the strings are read through it, so a change of
+    // the language redraws the window
+    @ObservedObject private var loc = LocalizationManager.shared
+    @ObservedObject var viewModel: ProxiRouteViewModel
+    @ObservedObject var activity: ProxiRouteViewModel.MachineActivity
+    let showsSource: Bool
+    let emptyTitle: String
+    let emptyHint: String
+
+    @State private var granularity: StatisticsTimeline.Granularity = .oneSecond
+    @State private var dimension: StatisticsChartDimension = .total
+    @State private var selectedKey = ""
+
+    private static let peakClock: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let fileClock: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            controls
+            Divider()
+            VSplitView {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        overviewBar
+                        chartCard
+                        alertsSection
+                        rankingsSection
+                    }
+                    .padding(12)
+                }
+                .frame(minHeight: 180, idealHeight: 310)
+
+                ProxyTrafficView(rows: activity.proxyTraffic,
+                                 showsSource: showsSource,
+                                 emptyTitle: emptyTitle,
+                                 emptyHint: emptyHint)
+                    .frame(minHeight: 140, idealHeight: 240)
+            }
+        }
+    }
+
+    private var window: StatisticsTimeline.Window {
+        return granularity == .oneSecond
+            ? activity.statisticsOneSecond
+            : activity.statisticsFiveSeconds
+    }
+
+    private func dimensionTitle(_ item: StatisticsChartDimension) -> String {
+        switch item {
+        case .total: return L10n.t("Total")
+        case .proxy: return L10n.t("Proxy")
+        case .source: return L10n.t("Source")
+        case .application: return L10n.t("Application")
+        }
+    }
+
+    private var dimensionEntries: [StatisticsDigest.Entry] {
+        switch dimension {
+        case .total: return []
+        case .proxy: return activity.statisticsDigest.byProxy
+        case .source: return activity.statisticsDigest.bySource
+        case .application: return activity.statisticsDigest.byApp
+        }
+    }
+
+    private var activeDimensionKey: String {
+        if dimensionEntries.contains(where: { $0.key == selectedKey }) { return selectedKey }
+        return dimensionEntries.first?.key ?? ""
+    }
+
+    private var controls: some View {
+        HStack(spacing: 10) {
+            Text(L10n.t("Throughput"))
+                .font(.headline)
+            Picker("", selection: $granularity) {
+                Text(L10n.t("1 second")).tag(StatisticsTimeline.Granularity.oneSecond)
+                Text(L10n.t("5 seconds")).tag(StatisticsTimeline.Granularity.fiveSeconds)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 150)
+            Picker("", selection: $dimension) {
+                ForEach(StatisticsChartDimension.allCases, id: \.self) { item in
+                    Text(dimensionTitle(item)).tag(item)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 130)
+            if dimension != .total, !dimensionEntries.isEmpty {
+                Picker("", selection: Binding(get: { activeDimensionKey }, set: { selectedKey = $0 })) {
+                    ForEach(dimensionEntries, id: \.key) { entry in
+                        Text(entry.label).tag(entry.key)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 180)
+            }
+            Spacer()
+            Button(L10n.t("Reset Chart")) {
+                viewModel.resetStatisticsTimeline()
+            }
+            Button(L10n.t("Export CSV")) {
+                export(.csv)
+            }
+            Button(L10n.t("Export JSON")) {
+                export(.json)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var overviewBar: some View {
+        let overview = activity.statisticsDigest.overview
+        return HStack(spacing: 18) {
+            overviewItem(L10n.t("Connections"), "\(overview.totalConnections)")
+            overviewItem(L10n.t("Sent"), TrafficFormat.bytes(overview.totalBytesUp))
+            overviewItem(L10n.t("Received"), TrafficFormat.bytes(overview.totalBytesDown))
+            overviewItem(L10n.t("Live Connections"), "\(overview.activeFlows)")
+            if let peak = window.peak {
+                let time = Self.peakClock.string(from: Date(timeIntervalSince1970: peak.at))
+                overviewItem(L10n.t("Peak"), "\(ThroughputFormat.rate(peak.bytesPerSecond)) @ \(time)")
+            }
+            Spacer()
+        }
+    }
+
+    private func overviewItem(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.callout.monospacedDigit())
+        }
+    }
+
+    private var chartCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(L10n.t("Throughput"))
+                    .font(.headline)
+                Spacer()
+                Text("\(L10n.t("Sent")) / \(L10n.t("Received"))")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            ThroughputChartView(window: window, dimension: dimension, key: activeDimensionKey)
+                .frame(height: 150)
+        }
+        .padding(8)
+        .background(Color(NSColor.controlBackgroundColor))
+        .cornerRadius(6)
+    }
+
+    private var alertsSection: some View {
+        let alerts = activity.statisticsDigest.alerts
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(L10n.t("Alerts"))
+                .font(.headline)
+            if alerts.isEmpty {
+                Text(L10n.t("No alerts"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(Array(alerts.enumerated()), id: \.offset) { _, alert in
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                        Text(alertText(alert))
+                            .font(.callout)
+                    }
+                    .help(alert.details.joined(separator: ", "))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func alertText(_ alert: StatisticsDigest.Alert) -> String {
+        switch alert.kind {
+        case .proxyUnavailable: return L10n.t("Proxy unavailable")
+        case .upstreamWaiting: return L10n.t("Waiting for the upstream")
+        case .extensionProblem: return L10n.t("The extension reported a problem")
+        case .chainUnhealthy: return L10n.f("Unhealthy chains: %@", "\(alert.count)")
+        case .highIdleConnections: return L10n.f("Idle connections: %@", "\(alert.count)")
+        }
+    }
+
+    private var rankingsSection: some View {
+        let digest = activity.statisticsDigest
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                   GridItem(.flexible(), spacing: 10)],
+                         alignment: .leading, spacing: 10) {
+            RankingCard(title: L10n.t("Top Proxies"), entries: digest.byProxy, showsHits: false)
+            RankingCard(title: L10n.t("Top Sources"), entries: digest.bySource, showsHits: false)
+            RankingCard(title: L10n.t("Top Applications"), entries: digest.byApp, showsHits: false)
+            RankingCard(title: L10n.t("Top Rules"), entries: digest.byRule, showsHits: true)
+        }
+    }
+
+    // The file is redacted by default: the view model builds it and the save
+    // panel only chooses where it goes. The write is one atomic write, so a
+    // reader never sees half a file.
+    private func export(_ format: StatisticsExport.Format) {
+        guard let data = viewModel.exportStatisticsData(format: format, granularity: granularity) else { return }
+        let panel = NSSavePanel()
+        panel.title = L10n.t("Export Statistics")
+        let stamp = Self.fileClock.string(from: Date())
+        panel.nameFieldStringValue = "proxiroute-statistics-\(stamp).\(format.fileExtension)"
+        if format == .json {
+            panel.allowedContentTypes = [.json]
+        } else if let csvType = UTType(filenameExtension: "csv") {
+            panel.allowedContentTypes = [csvType]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+// The throughput over the window, drawn with a Canvas: no new dependency,
+// and the paths are only the points of the window. The blue line is what
+// was sent, the green line is what was received, and the orange dashed line
+// marks the busiest bucket.
+struct ThroughputChartView: View {
+    // the language of the app: the strings are read through it, so a change of
+    // the language redraws the window
+    @ObservedObject private var loc = LocalizationManager.shared
+    let window: StatisticsTimeline.Window
+    let dimension: StatisticsChartDimension
+    let key: String
+
+    private func bytes(at point: StatisticsTimeline.Point) -> StatisticsTimeline.Bytes {
+        switch dimension {
+        case .total:
+            return StatisticsTimeline.Bytes(up: point.up, down: point.down)
+        case .proxy:
+            return point.byProxy[key] ?? StatisticsTimeline.Bytes()
+        case .source:
+            return point.bySource[key] ?? StatisticsTimeline.Bytes()
+        case .application:
+            return point.byApp[key] ?? StatisticsTimeline.Bytes()
+        }
+    }
+
+    private var hasTraffic: Bool {
+        return window.points.contains { bytes(at: $0).total > 0 }
+    }
+
+    private var peak: (at: Double, rate: Double)? {
+        var best: (at: Double, rate: Double)? = nil
+        for point in window.points {
+            let value = bytes(at: point)
+            guard value.total > 0 else { continue }
+            let rate = Double(value.total) / max(point.seconds, 0.001)
+            if best == nil || rate > (best?.rate ?? 0) {
+                best = (point.at, rate)
+            }
+        }
+        return best
+    }
+
+    var body: some View {
+        Group {
+            if !hasTraffic {
+                Text(L10n.t("Waiting for traffic samples"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    Canvas { context, size in
+                        let points = window.points
+                        guard points.count > 1 else { return }
+                        let leftInset: CGFloat = 6
+                        let rightInset: CGFloat = 6
+                        let topInset: CGFloat = 22
+                        let bottomInset: CGFloat = 6
+                        let plotWidth = max(1, size.width - leftInset - rightInset)
+                        let plotHeight = max(1, size.height - topInset - bottomInset)
+                        let seconds = max(points.first?.seconds ?? 1, 0.001)
+
+                        var maxRate = 0.0
+                        for point in points {
+                            let value = bytes(at: point)
+                            maxRate = max(maxRate, Double(value.total) / seconds)
+                        }
+                        let ceiling = max(maxRate, 1)
+
+                        for step in 0...3 {
+                            let y = topInset + plotHeight * CGFloat(step) / 3
+                            var grid = Path()
+                            grid.move(to: CGPoint(x: leftInset, y: y))
+                            grid.addLine(to: CGPoint(x: leftInset + plotWidth, y: y))
+                            context.stroke(grid, with: .color(Color.secondary.opacity(0.18)), lineWidth: 1)
+                        }
+
+                        func line(forUp up: Bool) -> Path {
+                            var path = Path()
+                            for (index, point) in points.enumerated() {
+                                let value = bytes(at: point)
+                                let rate = Double(up ? value.up : value.down) / seconds
+                                let x = leftInset + plotWidth * CGFloat(index) / CGFloat(max(points.count - 1, 1))
+                                let y = topInset + plotHeight - plotHeight * CGFloat(min(max(rate, 0) / ceiling, 1))
+                                if index == 0 {
+                                    path.move(to: CGPoint(x: x, y: y))
+                                } else {
+                                    path.addLine(to: CGPoint(x: x, y: y))
+                                }
+                            }
+                            return path
+                        }
+
+                        context.stroke(line(forUp: true), with: .color(Color.blue), lineWidth: 1.5)
+                        context.stroke(line(forUp: false), with: .color(Color.green), lineWidth: 1.5)
+
+                        if let peak, let index = points.firstIndex(where: { $0.at == peak.at }) {
+                            let x = leftInset + plotWidth * CGFloat(index) / CGFloat(max(points.count - 1, 1))
+                            var marker = Path()
+                            marker.move(to: CGPoint(x: x, y: topInset))
+                            marker.addLine(to: CGPoint(x: x, y: topInset + plotHeight))
+                            context.stroke(marker, with: .color(Color.orange),
+                                           style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        }
+                    }
+                    if let peak {
+                        Text(L10n.f("Peak: %@", ThroughputFormat.rate(peak.rate)))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .padding(4)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One card of the rankings: the busiest five at first, and the whole list
+// when the person opens it.
+struct RankingCard: View {
+    // the language of the app: the strings are read through it, so a change of
+    // the language redraws the window
+    @ObservedObject private var loc = LocalizationManager.shared
+    let title: String
+    let entries: [StatisticsDigest.Entry]
+    let showsHits: Bool
+    @State private var expanded = false
+
+    private var visible: [StatisticsDigest.Entry] {
+        return expanded ? entries : Array(entries.prefix(5))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.headline)
+                Spacer()
+                if entries.count > 5 {
+                    Button(expanded ? L10n.t("Show less") : L10n.t("Show all")) {
+                        expanded.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundColor(.blue)
+                }
+            }
+            if entries.isEmpty {
+                Text(L10n.t("No data yet"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(Array(visible.enumerated()), id: \.offset) { _, entry in
+                    HStack(spacing: 6) {
+                        Text(entry.label)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if showsHits {
+                            Text(L10n.f("%@ hits", "\(entry.hits)"))
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        } else {
+                            Text(TrafficFormat.bytes(entry.totalBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .help(L10n.f("%@ connections, sent %@, received %@",
+                                 "\(entry.connections)",
+                                 TrafficFormat.bytes(entry.bytesUp),
+                                 TrafficFormat.bytes(entry.bytesDown)))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color(NSColor.controlBackgroundColor))
+        .cornerRadius(6)
+    }
+}
+
 // The numbers in the tables, the way the system writes them.
 enum TrafficFormat {
     // One formatter, used by every cell of every table.
@@ -538,19 +1090,149 @@ struct LiveConnectionsView: View {
     var emptyTitle = L10n.t("No active connections")
     var emptyHint = L10n.t("Connections that are proxied show up here")
     @State private var selection: UInt64?
+    // WP06: the search, the filters and the order of the table. The rules
+    // themselves are in LiveConnectionFilter and are checked on their own.
+    @State private var searchText = ""
+    @State private var applicationFilter = ""
+    @State private var proxyFilter = ""
+    @State private var stateFilter: LiveConnectionFilter.State = .all
+    @State private var sort: LiveConnectionFilter.Sort = .defaultOrder
+    @State private var ascending = false
 
     var body: some View {
         Group {
             if flows.isEmpty {
                 emptyState
             } else {
-                table
+                VStack(spacing: 0) {
+                    filterBar
+                    Divider()
+                    if visibleFlows.isEmpty {
+                        filteredEmptyState
+                    } else {
+                        table(visibleFlows)
+                    }
+                }
             }
         }
     }
 
-    private var table: some View {
-        Table(flows, selection: $selection) {
+    // The rows of the table as the filter sees them. A flow of a client or
+    // of a terminal has no program: the column says "unknown" the same way
+    // the table always did.
+    private var allRows: [LiveConnectionFilter.Row] {
+        return flows.map { flow in
+            LiveConnectionFilter.Row(id: flow.id,
+                                     process: flow.process.isEmpty ? "unknown" : flow.process,
+                                     destination: flow.destination,
+                                     port: flow.port,
+                                     proxy: flow.proxy,
+                                     protocolName: flow.protocolName,
+                                     bytesUp: flow.bytesUp,
+                                     bytesDown: flow.bytesDown,
+                                     idle: flow.idle,
+                                     connections: flow.connections)
+        }
+    }
+
+    private var query: LiveConnectionFilter.Query {
+        return LiveConnectionFilter.Query(search: searchText,
+                                           application: applicationFilter,
+                                           destination: "",
+                                           proxy: proxyFilter,
+                                           state: stateFilter,
+                                           sort: sort,
+                                           ascending: ascending)
+    }
+
+    private var visibleRows: [LiveConnectionFilter.Row] {
+        return LiveConnectionFilter.filter(allRows, query: query)
+    }
+
+    private var visibleFlows: [ProxiRouteViewModel.LiveFlow] {
+        let byId = Dictionary(uniqueKeysWithValues: flows.map { ($0.id, $0) })
+        return visibleRows.compactMap { byId[$0.id] }
+    }
+
+    private var applicationOptions: [String] {
+        return Array(Set(allRows.map { $0.process })).sorted()
+    }
+
+    private var proxyOptions: [String] {
+        return Array(Set(allRows.map { $0.proxy })).sorted()
+    }
+
+    private var hasActiveFilters: Bool {
+        return !searchText.isEmpty || !applicationFilter.isEmpty || !proxyFilter.isEmpty || stateFilter != .all
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+            TextField(L10n.t("Search connections..."), text: $searchText)
+                .textFieldStyle(.plain)
+                .frame(minWidth: 120, maxWidth: 200)
+            Picker("", selection: $applicationFilter) {
+                Text(L10n.t("All Applications")).tag("")
+                ForEach(applicationOptions, id: \.self) { name in
+                    Text(name).tag(name)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 150)
+            Picker("", selection: $proxyFilter) {
+                Text(L10n.t("All Proxies")).tag("")
+                ForEach(proxyOptions, id: \.self) { proxy in
+                    Text(proxy).tag(proxy)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 160)
+            Picker("", selection: $stateFilter) {
+                Text(L10n.t("All States")).tag(LiveConnectionFilter.State.all)
+                Text(L10n.t("Active")).tag(LiveConnectionFilter.State.active)
+                Text(L10n.t("Idle")).tag(LiveConnectionFilter.State.idle)
+            }
+            .labelsHidden()
+            .frame(maxWidth: 110)
+            Picker("", selection: $sort) {
+                Text(L10n.t("Default Order")).tag(LiveConnectionFilter.Sort.defaultOrder)
+                Text(L10n.t("Application")).tag(LiveConnectionFilter.Sort.application)
+                Text(L10n.t("Destination")).tag(LiveConnectionFilter.Sort.destination)
+                Text(L10n.t("Proxy")).tag(LiveConnectionFilter.Sort.proxy)
+                Text(L10n.t("Sent")).tag(LiveConnectionFilter.Sort.sent)
+                Text(L10n.t("Received")).tag(LiveConnectionFilter.Sort.received)
+                Text(L10n.t("Total")).tag(LiveConnectionFilter.Sort.total)
+                Text(L10n.t("Idle")).tag(LiveConnectionFilter.Sort.idle)
+                Text(L10n.t("Connections")).tag(LiveConnectionFilter.Sort.connections)
+            }
+            .labelsHidden()
+            .frame(maxWidth: 130)
+            Button {
+                ascending.toggle()
+            } label: {
+                Image(systemName: ascending ? "arrow.up" : "arrow.down")
+            }
+            .buttonStyle(.plain)
+            .help(ascending ? L10n.t("Ascending") : L10n.t("Descending"))
+            Spacer()
+            if hasActiveFilters {
+                Button(L10n.t("Clear Filters")) {
+                    searchText = ""
+                    applicationFilter = ""
+                    proxyFilter = ""
+                    stateFilter = .all
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(NSColor.controlBackgroundColor))
+    }
+
+    private func table(_ rows: [ProxiRouteViewModel.LiveFlow]) -> some View {
+        Table(rows, selection: $selection) {
             TableColumn(L10n.t("Application")) { flow in
                 Text(flow.process.isEmpty ? "unknown" : flow.process)
             }
@@ -594,11 +1276,18 @@ struct LiveConnectionsView: View {
 
             TableColumn(L10n.t("Idle")) { flow in
                 Text(TrafficFormat.duration(flow.idle))
-                    .foregroundColor(flow.idle >= 30 ? .orange : .primary)
+                    .foregroundColor(flow.idle >= LiveConnectionFilter.idleThreshold ? .orange : .primary)
             }
             .width(60)
         }
         .contextMenu {
+            Button(L10n.t("Copy Details")) {
+                if let flow = selectedFlow { copyDetails(flow) }
+            }
+            .disabled(selectedFlow == nil)
+
+            Divider()
+
             Button(L10n.t("Terminate connection")) {
                 if let id = selection { onKill(id) }
             }
@@ -609,6 +1298,41 @@ struct LiveConnectionsView: View {
             }
             .disabled(selectedProcess == nil || !canTerminate)
         }
+    }
+
+    // The details of a row as one text, for the clipboard. The lines are the
+    // columns of the table and the words the app already has.
+    private func copyDetails(_ flow: ProxiRouteViewModel.LiveFlow) {
+        var lines: [String] = []
+        lines.append("\(L10n.t("Application")): \(flow.process.isEmpty ? "unknown" : flow.process)")
+        lines.append("\(L10n.t("Destination")): \(flow.port > 0 ? "\(flow.destination):\(flow.port)" : flow.destination)")
+        lines.append("\(L10n.t("Proto")): \(flow.protocolName)")
+        lines.append("\(L10n.t("Connections")): \(flow.connections)")
+        lines.append("\(L10n.t("Proxy")): \(flow.proxy)")
+        lines.append("\(L10n.t("Sent")): \(TrafficFormat.bytes(flow.bytesUp))")
+        lines.append("\(L10n.t("Received")): \(TrafficFormat.bytes(flow.bytesDown))")
+        lines.append("\(L10n.t("Idle")): \(TrafficFormat.duration(flow.idle))")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        selection = nil
+    }
+
+    private var filteredEmptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.system(size: 36))
+                .foregroundColor(.gray)
+            Text(L10n.t("No connections match the filters"))
+                .font(.callout)
+                .foregroundColor(.secondary)
+            Button(L10n.t("Clear Filters")) {
+                searchText = ""
+                applicationFilter = ""
+                proxyFilter = ""
+                stateFilter = .all
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyState: some View {
@@ -628,9 +1352,14 @@ struct LiveConnectionsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var selectedProcess: String? {
+    private var selectedFlow: ProxiRouteViewModel.LiveFlow? {
         guard let id = selection else { return nil }
-        return flows.first(where: { $0.id == id })?.process
+        return visibleFlows.first(where: { $0.id == id })
+    }
+
+    private var selectedProcess: String? {
+        guard let flow = selectedFlow, !flow.process.isEmpty else { return nil }
+        return flow.process
     }
 }
 

@@ -51,8 +51,38 @@ enum RuleListIdentity {
         let ruleProtocol = rule["protocol"] as? String ?? (rule["ruleProtocol"] as? String ?? "BOTH")
         let action = rule["action"] as? String ?? (rule["ruleAction"] as? String ?? "DIRECT")
         let enabled = rule["enabled"] as? Bool ?? true
-        return [processNames, targetHosts, targetPorts, ruleProtocol, action,
-                enabled ? "on" : "off"].joined(separator: "\u{1}")
+        var pieces = [processNames, targetHosts, targetPorts, ruleProtocol, action,
+                      enabled ? "on" : "off"]
+        // WP08: the client conditions of a rule are part of the rule. A rule
+        // without them writes the same line as before.
+        if let clientMatch = clientMatch(of: rule["clientMatch"]) {
+            pieces.append(clientMatch)
+        }
+        // WP13a: the outbound interface of a rule is part of it the same way.
+        // A rule without one writes the same line as before.
+        if let outboundInterface = RuleInterface.name(rule["outboundInterface"] as? String) {
+            pieces.append("i:" + outboundInterface)
+        }
+        return pieces.joined(separator: "\u{1}")
+    }
+
+    /// The client conditions of a rule in one piece, or nothing when the rule
+    /// has none. The keys of the object do not matter; the order of the
+    /// entries does, the same as the order of the hosts of a rule.
+    private static func clientMatch(of value: Any?) -> String? {
+        guard let dict = value as? [String: Any] else { return nil }
+        func list(_ any: Any?) -> [String] {
+            if let strings = any as? [String] { return strings }
+            if let items = any as? [Any] { return items.compactMap { $0 as? String } }
+            return []
+        }
+        let addresses = list(dict["addresses"])
+        let subnets = list(dict["subnets"])
+        let macs = list(dict["macs"])
+        if addresses.isEmpty && subnets.isEmpty && macs.isEmpty { return nil }
+        return "m:" + [addresses.joined(separator: ","),
+                       subnets.joined(separator: ","),
+                       macs.joined(separator: ",")].joined(separator: "|")
     }
 
     /// The number that the text is made into.

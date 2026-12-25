@@ -30,6 +30,27 @@ enum GatewayRulesPlan {
         let cardSubnet: String
         // the address the app is waiting on, when somebody is waiting
         let appAddress: String?
+        // WP14: the ipv6 address the armed rules point at and the ipv6
+        // address the card has now. Both are nil when neither family was
+        // there when the rules were made - the old shape of the facts.
+        let armedAddressV6: String?
+        let cardAddressV6: String?
+
+        init(armedAddress: String,
+             armedSubnet: String,
+             cardAddresses: [String],
+             cardSubnet: String,
+             appAddress: String?,
+             armedAddressV6: String? = nil,
+             cardAddressV6: String? = nil) {
+            self.armedAddress = armedAddress
+            self.armedSubnet = armedSubnet
+            self.cardAddresses = cardAddresses
+            self.cardSubnet = cardSubnet
+            self.appAddress = appAddress
+            self.armedAddressV6 = armedAddressV6
+            self.cardAddressV6 = cardAddressV6
+        }
     }
 
     // What is to be done.
@@ -50,13 +71,15 @@ enum GatewayRulesPlan {
         let subnet = facts.cardSubnet.isEmpty ? facts.armedSubnet : facts.cardSubnet
 
         // The address the rules point at is still an address of the card, and
-        // the network of the clients is the same: the rules are still right,
-        // and they are put back as they are.
-        if facts.cardAddresses.contains(facts.armedAddress), facts.armedSubnet == subnet {
+        // the network of the clients is the same, and the ipv6 address of
+        // the card is the same: the rules are still right, and they are put
+        // back as they are.
+        let sameV6 = facts.armedAddressV6 == facts.cardAddressV6
+        if facts.cardAddresses.contains(facts.armedAddress), facts.armedSubnet == subnet, sameV6 {
             return .theArmedRules
         }
-        // The address is still right, the network of the clients is not: the
-        // clients are on another network now, and the rules have to say so.
+        // The address is still right, the network of the clients is not (or
+        // the ipv6 address of the card changed): the rules have to say so.
         if facts.cardAddresses.contains(facts.armedAddress) {
             return .rulesFor(address: facts.armedAddress, subnet: subnet)
         }

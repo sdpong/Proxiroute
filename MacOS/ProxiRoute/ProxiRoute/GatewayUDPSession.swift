@@ -20,7 +20,9 @@ import Darwin
 final class GatewayUDPSession {
 
     // Where the datagrams of the client come from, and the key of the flow.
-    let clientAddress: sockaddr_in
+    // WP14: the address is the storage of either family, so that a flow of an
+    // ipv6 client is a flow like any other.
+    let clientAddress: sockaddr_storage
     let key: String
 
     // The answer goes back to the client.
@@ -33,14 +35,14 @@ final class GatewayUDPSession {
     // and the answer goes out only when the start of the gateway that took
     // the datagram in is still the one that runs. A socket that is closed
     // and given to somebody else is not a socket to answer from.
-    private let sender: (Data, sockaddr_in) -> Void
+    private let sender: (Data, sockaddr_storage) -> Void
 
     // The way out of the flow.
     private var upstreamSocket: Int32 = -1
     // the connection that holds the association of the proxy open
     private var controlSocket: Int32 = -1
     // where the datagrams have to go, when they go through a proxy
-    private var relayAddress = sockaddr_in()
+    private var relayAddress = sockaddr_storage()
     // the headers that say which destination a datagram of the association is
     // for
     //
@@ -202,7 +204,7 @@ final class GatewayUDPSession {
 
     // MARK: - the making
 
-    init(clientAddress: sockaddr_in, sender: @escaping (Data, sockaddr_in) -> Void,
+    init(clientAddress: sockaddr_storage, sender: @escaping (Data, sockaddr_storage) -> Void,
          planner: @escaping (String, Int, Data?) -> Plan?) {
         self.clientAddress = clientAddress
         self.key = GatewayUDPSession.key(for: clientAddress)
@@ -226,9 +228,25 @@ final class GatewayUDPSession {
     // The address and the port of the client are what tell one flow from
     // another: a client that sends from one port to many places is one flow,
     // and a client that sends from many ports is many flows.
+    //
+    // WP14: the ipv6 key keeps the address in brackets, so that the colons
+    // of the address and the colon before the port cannot be read as the
+    // same key as a v4 address with another port.
     static func key(for address: sockaddr_in) -> String {
+        return key(for: GatewayDataPlane.storage(of: address))
+    }
+
+    static func key(for address: sockaddr_in6) -> String {
+        return key(for: GatewayDataPlane.storage(of: address))
+    }
+
+    static func key(for address: sockaddr_storage) -> String {
         let host = GatewayDataPlane.text(of: address)
-        return "\(host):\(Int(UInt16(bigEndian: address.sin_port)))"
+        let port = GatewayDataPlane.port(of: address)
+        if host.contains(":") {
+            return "[\(host)]:\(port)"
+        }
+        return "\(host):\(port)"
     }
 
     // MARK: - the life of the flow
@@ -435,7 +453,7 @@ final class GatewayUDPSession {
     // the app say where they go now.
     private func open() -> Bool {
         let host = GatewayDataPlane.text(of: clientAddress)
-        let port = Int(UInt16(bigEndian: clientAddress.sin_port))
+        let port = GatewayDataPlane.port(of: clientAddress)
         // the question that is waiting: a query for a name says which name it
         // is for, and that is what the dns of this app decides on
         let question = pending.first
@@ -620,12 +638,12 @@ final class GatewayUDPSession {
             var datagram = headers[index]
             datagram.append(payload)
             var to = relayAddress
+            let length = socklen_t(to.ss_len)
             datagram.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 _ = withUnsafePointer(to: &to) { pointer in
                     pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                        Darwin.sendto(upstreamSocket, base, raw.count, 0, generic,
-                                      socklen_t(MemoryLayout<sockaddr_in>.size))
+                        Darwin.sendto(upstreamSocket, base, raw.count, 0, generic, length)
                     }
                 }
             }
@@ -706,8 +724,7 @@ final class GatewayUDPSession {
             // the client is told the address of this machine, and the name
             // it asked for is remembered with the addresses it really stood
             // for.
-            if let given = GatewayDNS.addressGivenToClients,
-               let rewritten = DNSParser.rewriteAddresses(payload, to: given) {
+            if let rewritten = GatewayDNS.rewriteAnswer(payload) {
                 payload = rewritten
             }
         }
@@ -739,34 +756,35 @@ final class GatewayUDPSession {
     // The address of a place, as the sockets say it.
     //
     // The proxy may say the relay by name and not by number, and a name that
-    // is not looked up would be the address of nobody.
-    static func address(host: String, port: Int) -> sockaddr_in {
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = in_port_t(UInt16(clamping: port)).bigEndian
-
+    // is not looked up would be the address of nobody. WP14: the relay may
+    // be an ipv6 address, and then the address is of the ipv6 family.
+    static func address(host: String, port: Int) -> sockaddr_storage {
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_DGRAM
         hints.ai_flags = AI_NUMERICSERV
         var result: UnsafeMutablePointer<addrinfo>?
         if getaddrinfo(host, String(port), &hints, &result) == 0, let first = result {
+            defer { freeaddrinfo(result) }
             var candidate: UnsafeMutablePointer<addrinfo>? = first
             while let entry = candidate {
-                if entry.pointee.ai_addr.pointee.sa_family == sa_family_t(AF_INET) {
-                    var storage = entry.pointee.ai_addr.pointee
-                    withUnsafeMutablePointer(to: &storage) { pointer in
-                        pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { generic in
-                            address.sin_addr = generic.pointee.sin_addr
-                        }
+                if let address = entry.pointee.ai_addr {
+                    if address.pointee.sa_family == sa_family_t(AF_INET) {
+                        let value = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee
+                        return GatewayDataPlane.storage(of: value)
                     }
-                    break
+                    if address.pointee.sa_family == sa_family_t(AF_INET6) {
+                        let value = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee
+                        return GatewayDataPlane.storage(of: value)
+                    }
                 }
                 candidate = entry.pointee.ai_next
             }
-            freeaddrinfo(result)
         }
-        return address
+        var fallback = sockaddr_in()
+        fallback.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        fallback.sin_family = sa_family_t(AF_INET)
+        fallback.sin_port = in_port_t(UInt16(clamping: port)).bigEndian
+        return GatewayDataPlane.storage(of: fallback)
     }
 }

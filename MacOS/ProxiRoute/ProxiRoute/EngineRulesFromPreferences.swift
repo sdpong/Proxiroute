@@ -32,7 +32,9 @@ enum EngineRulesFromPreferences {
                               hosts: hosts, ports: ports,
                               hasProgram: namesOneProgram(written: programs, names: programNames),
                               enabled: dict["enabled"] as? Bool ?? true,
-                              protocolMode: dict["protocol"] as? String ?? "BOTH")
+                              protocolMode: dict["protocol"] as? String ?? "BOTH",
+                              clientMatch: RuleClientMatchCodec.match(from: dict["clientMatch"]),
+                              outboundInterface: RuleInterface.name(dict["outboundInterface"] as? String))
         }
     }
 
@@ -145,5 +147,57 @@ enum EngineRulesFromPreferences {
     static func theRules(in defaults: UserDefaults, key: String) -> [EngineRule]? {
         guard let dicts = defaults.object(forKey: key) as? [[String: Any]] else { return nil }
         return rules(of: dicts)
+    }
+}
+
+// WP08: the client conditions of a rule in the shape of the preferences and
+// of the message.
+//
+// The profile contract names the keys addresses, subnets and macs. A missing
+// or empty object means that the rule is about every client. The same keys
+// are read here and written back by the rules window and by the payload that
+// goes to the extension, so that all three readers agree on the shape.
+enum RuleClientMatchCodec {
+
+    // The client conditions out of a dictionary, or nothing when there are
+    // none. The entries of the three lists are kept as written; the matching
+    // normalizes them.
+    static func match(from raw: Any?) -> ProfileSchema.RuleClientMatch? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        let addresses = list(dict["addresses"])
+        let subnets = list(dict["subnets"])
+        let macs = list(dict["macs"])
+        let match = ProfileSchema.RuleClientMatch(addresses: addresses, subnets: subnets, macs: macs)
+        return match.isEmpty ? nil : match
+    }
+
+    // The client conditions as a dictionary, or nothing when there are none.
+    static func dictionary(_ match: ProfileSchema.RuleClientMatch?) -> [String: Any]? {
+        guard let match, !match.isEmpty else { return nil }
+        return ["addresses": match.addresses, "subnets": match.subnets, "macs": match.macs]
+    }
+
+    // The entries of a text field: separated by commas, semicolons or lines.
+    static func parseList(_ text: String) -> [String] {
+        return text.components(separatedBy: CharacterSet(charactersIn: ",;\n\r"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    // The text of a list of entries, one per line.
+    static func text(_ values: [String]) -> String {
+        return values.joined(separator: "\n")
+    }
+
+    private static func list(_ raw: Any?) -> [String] {
+        if let strings = raw as? [String] {
+            return strings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        if let items = raw as? [Any] {
+            return items.compactMap { $0 as? String }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        return []
     }
 }

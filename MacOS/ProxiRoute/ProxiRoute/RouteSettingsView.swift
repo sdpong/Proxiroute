@@ -165,6 +165,10 @@ struct RouteSettingsSections: View {
         } header: {
             Text(L10n.t("UDP and DNS"))
         }
+
+        GatewayAccessPolicySection(viewModel: viewModel)
+
+        GatewayClientPolicySection(viewModel: viewModel)
     }
 
     // The kinds of the interfaces that are of use right now. The loopback is
@@ -182,6 +186,159 @@ struct RouteSettingsSections: View {
         case "wifi": return L10n.t("Wi-Fi")
         case "ethernet": return L10n.t("Wired")
         default: return L10n.t("Other")
+        }
+    }
+}
+
+// WP05: who may use the gateway.
+//
+// The policy is a setting of this machine and it is saved with its own
+// button: the routing options of the form are saved by the button of the
+// card, and a policy that was typed but not saved must not be taken for a
+// policy that is in force.
+struct GatewayAccessPolicySection: View {
+    @ObservedObject private var loc = LocalizationManager.shared
+    @ObservedObject var viewModel: ProxiRouteViewModel
+
+    @State private var policy: GatewayAccessControl
+    @State private var trustedText: String
+    @State private var deniedText: String
+
+    init(viewModel: ProxiRouteViewModel) {
+        self.viewModel = viewModel
+        let loaded = GatewayAccessPolicyStore.load()
+        _policy = State(initialValue: loaded)
+        _trustedText = State(initialValue: GatewayAccessPolicyStore.formatClientList(loaded.trustedClients))
+        _deniedText = State(initialValue: GatewayAccessPolicyStore.formatClientList(loaded.deniedClients))
+    }
+
+    // The policy as it was typed.
+    private var candidate: GatewayAccessControl {
+        var next = policy
+        next.trustedClients = GatewayAccessPolicyStore.parseClientList(trustedText)
+        next.deniedClients = GatewayAccessPolicyStore.parseClientList(deniedText)
+        return next
+    }
+
+    private var errors: [String] {
+        return candidate.validationErrors()
+    }
+
+    var body: some View {
+        Section {
+            Toggle(L10n.t("Only Allowed Clients May Use the Gateway"), isOn: $policy.enabled)
+
+            Picker(L10n.t("Default Policy"), selection: $policy.defaultPolicy) {
+                Text(L10n.t("Allow")).tag(AccessDefaultPolicy.allow)
+                Text(L10n.t("Deny")).tag(AccessDefaultPolicy.deny)
+            }
+            .pickerStyle(.segmented)
+
+            Text(L10n.t("Allowed Clients"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextEditor(text: $trustedText)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 56, maxHeight: 90)
+
+            Text(L10n.t("Denied Clients"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextEditor(text: $deniedText)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 56, maxHeight: 90)
+
+            Text(L10n.t("One IPv4 CIDR per line, or separated by commas. For example: 192.168.1.10 or 192.168.1.0/24."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(L10n.t("Denied clients always win over allowed clients. The gateway only accepts IPv4 addresses."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle(L10n.t("Log Denied Clients"), isOn: $policy.auditDenied)
+            Toggle(L10n.t("Log Allowed Clients"), isOn: $policy.auditAllowed)
+
+            if !errors.isEmpty {
+                Text(L10n.f("The access policy is not valid: %@", errors.joined(separator: "; ")))
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.t("Save")) {
+                    let next = candidate
+                    guard next.validationErrors().isEmpty else { return }
+                    viewModel.gateway.updateAccessPolicy(next)
+                    policy = next
+                    trustedText = GatewayAccessPolicyStore.formatClientList(next.trustedClients)
+                    deniedText = GatewayAccessPolicyStore.formatClientList(next.deniedClients)
+                }
+                .disabled(!errors.isEmpty)
+            }
+        } header: {
+            Text(L10n.t("Access Control"))
+        }
+    }
+}
+
+// WP08: the limits and the labels of the clients of the gateway.
+//
+// Both are settings of this machine and are saved with the button of their
+// own, the same way the access policy is: a limit that was typed but not
+// saved must not be taken for a limit in force.
+struct GatewayClientPolicySection: View {
+    @ObservedObject private var loc = LocalizationManager.shared
+    @ObservedObject var viewModel: ProxiRouteViewModel
+
+    @State private var limitsText: String
+    @State private var namesText: String
+
+    init(viewModel: ProxiRouteViewModel) {
+        self.viewModel = viewModel
+        _limitsText = State(initialValue: GatewayClientLimitsStore.formatLimits(GatewayClientLimitsStore.load()))
+        _namesText = State(initialValue: GatewayClientNamesStore.format(GatewayClientNamesStore.load()))
+    }
+
+    var body: some View {
+        Section {
+            Text(L10n.t("Client Limits"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextEditor(text: $limitsText)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 56, maxHeight: 90)
+            Text(L10n.t("One client per line: an IP address or CIDR and the maximum number of connections, for example 192.168.1.10 20. The limit applies to the TCP connections and the UDP flows of that client."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(L10n.t("Client Labels"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextEditor(text: $namesText)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 56, maxHeight: 90)
+            Text(L10n.t("One client per line: an IP address and a label, for example 192.168.1.10 Phone. The label is only shown next to the address."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button(L10n.t("Save")) {
+                    viewModel.gateway.updateClientLimits(GatewayClientLimitsStore.parseLimits(limitsText))
+                    viewModel.gateway.updateClientNames(GatewayClientNamesStore.parse(namesText))
+                    limitsText = GatewayClientLimitsStore.formatLimits(GatewayClientLimitsStore.load())
+                    namesText = GatewayClientNamesStore.format(GatewayClientNamesStore.load())
+                }
+            }
+        } header: {
+            Text(L10n.t("Clients and Limits"))
         }
     }
 }

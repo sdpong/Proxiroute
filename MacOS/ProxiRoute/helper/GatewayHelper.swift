@@ -38,6 +38,9 @@ final class GatewayHelper {
     private var redirectPort: Int?
     // The address the redirected traffic is taken in on.
     private var redirectAddress: String?
+    // WP14: the ipv6 address the traffic of the ipv6 clients is taken in on,
+    // when the app waits on one.
+    private var redirectAddressV6: String?
 
     // The lock that guards the state of the gateway.
     //
@@ -89,8 +92,10 @@ final class GatewayHelper {
     // in, so the files are watched as well.
     private var pfFileWatch = PfFileWatch()
 
-    // The version of the helper, which is in every answer.
-    static let version = "1"
+    // The version of the helper, which is in every answer. It is the same
+    // number as GatewayProtocol.version: version 2 speaks the access
+    // control language of the gateway.
+    static let version = "2"
 
     // MARK: - the life of the helper
 
@@ -599,9 +604,19 @@ final class GatewayHelper {
         let currentInterface = interface
         let currentPort = redirectPort
         let currentAddress = redirectAddress
+        let currentAddressV6 = redirectAddressV6
+        let armedPolicy = armedRules?.accessPolicy
         stateLock.unlock()
 
         var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
+        answer.redirectAddressV6 = currentAddressV6
+        answer.supportsIPv6 = true
+        // WP05: the helper says that it enforces the access policy and which
+        // policy its armed rules carry. The app does not take an old helper's
+        // silence for a policy that is in force.
+        answer.accessControlVersion = GatewayProtocol.accessControlVersion
+        answer.supportsAccessControl = true
+        answer.accessPolicyFingerprint = GatewayProtocol.accessPolicyFingerprint(armedPolicy)
         answer.gatewayEnabled = enabled
         answer.filterEnabled = GatewayFilter.filterEnabled()
         answer.forwardingEnabled = GatewayFilter.forwardingEnabled()
@@ -612,7 +627,8 @@ final class GatewayHelper {
         // The question is only asked when the gateway is on: a gateway that is
         // off has no rules to be in place, and the filter is asked nothing.
         if enabled, let address = currentAddress, let port = currentPort {
-            let inPlace = GatewayFilter.rulesInPlace(address: address, port: port)
+            let inPlace = GatewayFilter.rulesInPlace(address: address, port: port,
+                                                     addressV6: currentAddressV6)
             answer.rulesInPlace = inPlace
 
             // The watch sees this answer too.
@@ -637,6 +653,19 @@ final class GatewayHelper {
     private func enable(_ request: GatewayProtocol.Request) -> GatewayProtocol.Response {
         stateLock.lock()
         defer { stateLock.unlock() }
+
+        // WP05: the policy of the clients is checked before anything of the
+        // machine is touched. An invalid policy is refused whole: a policy
+        // with a broken address in it would leave the filter with a rule it
+        // cannot read, or worse, with no rule at all.
+        let accessPolicy = request.accessPolicy
+        if let policy = accessPolicy {
+            let errors = policy.validationErrors()
+            if !errors.isEmpty {
+                return GatewayProtocol.Response.failure(
+                    message: "The access control policy is not valid: \(errors.joined(separator: "; "))")
+            }
+        }
 
         guard let interface = request.interface, !interface.isEmpty else {
             return GatewayProtocol.Response.failure(message: "No interface was named for the gateway.")
@@ -680,6 +709,27 @@ final class GatewayHelper {
             redirectAddress = network.address
         }
 
+        // WP14: the ipv6 address the traffic of the ipv6 clients is taken in
+        // on. The app names it when it waits on one; without a name the
+        // address of the card is used. When nobody waits on it, no ipv6
+        // translation rule is written and the rules below drop the ipv6
+        // traffic of the clients rather than let it straight out.
+        var redirectAddressV6: String? = nil
+        if let named = request.redirectAddressV6, !named.isEmpty {
+            guard named == "::1" || ownAddresses.contains(named) else {
+                return GatewayProtocol.Response.failure(
+                    message: "The address \(named) is not an address of this machine.")
+            }
+            redirectAddressV6 = named
+        } else if let named = network.addressV6 {
+            redirectAddressV6 = named
+        }
+        if let candidate = redirectAddressV6,
+           isListening(address: candidate, port: port) == false {
+            log("Nobody is listening on \(candidate):\(port), so the ipv6 traffic of the clients is dropped.")
+            redirectAddressV6 = nil
+        }
+
         // Somebody has to be waiting on the port the traffic is redirected
         // to.
         //
@@ -717,7 +767,7 @@ final class GatewayHelper {
         // twice.
         var seen = Set<String>()
         let proxyAddresses = (request.proxyHosts ?? []).filter { host in
-            guard GatewayNetwork.number(host) != nil else { return false }
+            guard GatewayNetwork.isAddress(host) else { return false }
             return seen.insert(host).inserted
         }
 
@@ -726,13 +776,17 @@ final class GatewayHelper {
                                          subnet: network.subnet,
                                          redirectPort: port,
                                          ownAddresses: ownAddresses,
-                                         proxyAddresses: proxyAddresses)
+                                         proxyAddresses: proxyAddresses,
+                                         addressV6: redirectAddressV6,
+                                         subnetV6: network.subnetV6,
+                                         accessPolicy: accessPolicy)
         switch GatewayFilter.enable(rules: rules) {
         case .success(let message):
             gatewayEnabled = true
             self.interface = interface
             redirectPort = port
             self.redirectAddress = redirectAddress
+            self.redirectAddressV6 = redirectAddressV6
             // the rules are kept: the machine may take them back, and the
             // helper has to be able to put them there again on its own
             armedRules = rules
@@ -771,6 +825,11 @@ final class GatewayHelper {
             answer.interface = interface
             answer.redirectPort = port
             answer.redirectAddress = redirectAddress
+            answer.redirectAddressV6 = redirectAddressV6
+            answer.supportsIPv6 = true
+            answer.accessControlVersion = GatewayProtocol.accessControlVersion
+            answer.supportsAccessControl = true
+            answer.accessPolicyFingerprint = GatewayProtocol.accessPolicyFingerprint(accessPolicy)
             return answer
         case .failure(let failure):
             // The gateway could not be turned on.
@@ -823,6 +882,8 @@ final class GatewayHelper {
             answer.interface = interface
             answer.redirectPort = port
             answer.redirectAddress = redirectAddress
+            answer.redirectAddressV6 = redirectAddressV6
+            answer.supportsIPv6 = true
             return answer
         }
     }
@@ -843,6 +904,7 @@ final class GatewayHelper {
         lines.append("The gateway could not be turned on: \(failure.reason)")
         lines.append("the interface was \(interface), the address was \(address), the network of the clients was \(subnet)")
         lines.append("the card has now: \(GatewayNetwork.addresses(ofInterface: interface).joined(separator: ", "))")
+        lines.append("the ipv6 address of the card is now: \(GatewayNetwork.ipv6Address(ofInterface: interface) ?? "none")")
         lines.append("the filter is on: \(GatewayFilter.filterEnabled()), the forwarding is on: \(GatewayFilter.forwardingEnabled())")
         lines.append(GatewayFilter.rulesFileState())
         if !putBack.isEmpty {
@@ -877,6 +939,7 @@ final class GatewayHelper {
             interface = nil
             redirectPort = nil
             redirectAddress = nil
+            redirectAddressV6 = nil
             // there are no rules to put back now: the gateway is off
             armedRules = nil
             rulesKeeper = RulesKeeper()
@@ -902,14 +965,16 @@ final class GatewayHelper {
             return GatewayProtocol.Response.failure(message: "That question does not say which connection it is about.")
         }
 
-        guard let client = GatewayNetwork.number(clientAddress),
-              let destination = GatewayNetwork.number(destinationAddress),
-              clientPort > 0, clientPort < 65536,
+        let isClientV6 = GatewayNetwork.isIPv6Address(clientAddress)
+        let isDestinationV6 = GatewayNetwork.isIPv6Address(destinationAddress)
+        guard clientPort > 0, clientPort < 65536,
               destinationPort > 0, destinationPort < 65536 else {
             return GatewayProtocol.Response.failure(message: "That question does not say a place this kernel knows.")
         }
+        guard isClientV6 == isDestinationV6 else {
+            return GatewayProtocol.Response.failure(message: "That question names the two ends in two different families.")
+        }
 
-        var result = proxiroute_natlook_result()
         // the ports go in the way the kernel wants them: the order of the
         // network, the same order the answer comes back in
         //
@@ -930,6 +995,47 @@ final class GatewayHelper {
             protocolVariant = 0
         }
 
+        var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
+        answer.clientAddress = clientAddress
+
+        if isClientV6 {
+            // WP14: the state of an ipv6 connection is looked up with the
+            // ipv6 family. The answer is the same place the traffic was
+            // going before the filter redirected it.
+            guard let clientBytes = GatewayNetwork.ipv6Bytes(clientAddress),
+                  let destinationBytes = GatewayNetwork.ipv6Bytes(destinationAddress) else {
+                return GatewayProtocol.Response.failure(message: "That question does not say a place this kernel knows.")
+            }
+            var result = proxiroute_natlook_result_v6()
+            let rc = clientBytes.withUnsafeBufferPointer { clientPointer in
+                destinationBytes.withUnsafeBufferPointer { destinationPointer in
+                    proxiroute_natlook_v6(clientPointer.baseAddress,
+                                          UInt16(clientPort).bigEndian,
+                                          destinationPointer.baseAddress,
+                                          UInt16(destinationPort).bigEndian,
+                                          protocolNumber,
+                                          protocolVariant,
+                                          &result)
+                }
+            }
+            if rc != 0 {
+                let reason = String(cString: strerror(errno))
+                return GatewayProtocol.Response.failure(message: "The kernel did not say where this connection was going: \(reason)")
+            }
+            let bytes = withUnsafeBytes(of: &result.address) { Array($0) }
+            guard let original = GatewayNetwork.ipv6Text(bytes), result.port != 0 else {
+                return GatewayProtocol.Response.failure(message: "The kernel did not say where this connection was going.")
+            }
+            answer.originalAddress = original
+            answer.originalPort = Int(UInt16(bigEndian: result.port))
+            return answer
+        }
+
+        guard let client = GatewayNetwork.number(clientAddress),
+              let destination = GatewayNetwork.number(destinationAddress) else {
+            return GatewayProtocol.Response.failure(message: "That question does not say a place this kernel knows.")
+        }
+        var result = proxiroute_natlook_result()
         let rc = proxiroute_natlook(client,
                                     UInt16(clientPort).bigEndian,
                                     destination,
@@ -948,8 +1054,6 @@ final class GatewayHelper {
             return GatewayProtocol.Response.failure(message: "The kernel did not say where this connection was going.")
         }
 
-        var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
-        answer.clientAddress = clientAddress
         answer.originalAddress = GatewayNetwork.text(result.address)
         answer.originalPort = Int(UInt16(bigEndian: result.port))
         return answer
@@ -1267,6 +1371,7 @@ final class GatewayHelper {
         let armed = armedRules
         stateLock.unlock()
         guard let armed else { return }
+        let armedV6 = armed.addressV6
 
         // Which rules are put back.
         //
@@ -1286,6 +1391,8 @@ final class GatewayHelper {
             rules = armed
             what = "the rules the gateway was turned on with"
         case .rulesFor(let newAddress, let subnet):
+            let cardV6 = GatewayNetwork.ipv6Address(ofInterface: armed.interface) ?? armedV6
+            let subnetV6 = GatewayNetwork.info(interface: armed.interface)?.subnetV6 ?? armed.subnetV6
             rules = GatewayFilter.Rules(interface: armed.interface,
                                         address: newAddress,
                                         subnet: subnet,
@@ -1294,7 +1401,15 @@ final class GatewayHelper {
                                         // read again: the machine may have
                                         // been given another one
                                         ownAddresses: GatewayNetwork.addresses(),
-                                        proxyAddresses: armed.proxyAddresses)
+                                        proxyAddresses: armed.proxyAddresses,
+                                        addressV6: cardV6,
+                                        subnetV6: subnetV6,
+                                        // the access policy is kept with the
+                                        // rules: the watchdog puts the rules
+                                        // back on its own, and a gateway that
+                                        // came back without its policy would
+                                        // take in the clients it must refuse
+                                        accessPolicy: armed.accessPolicy)
             what = "rules made again for \(newAddress)"
         case .nothing(let reason):
             log("The rules of the gateway were not put back: \(reason).")
@@ -1309,11 +1424,13 @@ final class GatewayHelper {
             stateLock.lock()
             armedRules = rules
             redirectAddress = rules.address
+            redirectAddressV6 = rules.addressV6
             stateLock.unlock()
             // The question is asked again at once: a question that still says
             // that the rules are gone after they have just been put there by
             // this very helper is a question that cannot be believed.
-            let afterwards = GatewayFilter.rulesInPlace(address: rules.address, port: port)
+            let afterwards = GatewayFilter.rulesInPlace(address: rules.address, port: port,
+                                                        addressV6: rules.addressV6)
             stateLock.lock()
             rulesKeeper.noteTheRulesWerePutBack(rulesInPlaceAfterwards: afterwards, now: Date())
             stateLock.unlock()
@@ -1337,7 +1454,9 @@ final class GatewayHelper {
             armedSubnet: armed?.subnet ?? "",
             cardAddresses: cardAddresses,
             cardSubnet: cardSubnet,
-            appAddress: appAddress)
+            appAddress: appAddress,
+            armedAddressV6: armed?.addressV6,
+            cardAddressV6: card.isEmpty ? nil : GatewayNetwork.ipv6Address(ofInterface: card))
     }
 
     // Where is the app waiting for the traffic of the network?
@@ -1622,7 +1741,11 @@ final class GatewayHelper {
     // second of its own, and an answer that does not come in a second is the
     // answer "nobody is there".
     private func answers(address: String, port: Int) -> Bool? {
-        guard let number = GatewayNetwork.number(address) else { return nil }
+        let isV6 = GatewayNetwork.isIPv6Address(address)
+        guard let number = GatewayNetwork.number(address) else {
+            guard isV6, let bytes = GatewayNetwork.ipv6Bytes(address) else { return nil }
+            return answersV6(bytes: bytes, port: port)
+        }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
@@ -1645,6 +1768,38 @@ final class GatewayHelper {
         }
         if started == 0 { return true }
         // the connection is on its way: it is waited for, but not for ever
+        guard errno == EINPROGRESS || errno == EALREADY else { return false }
+
+        var waiting = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&waiting, 1, 1000) > 0 else { return false }
+        var failure: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) == 0 else { return nil }
+        return failure == 0
+    }
+
+    // Does somebody answer on an ipv6 address and the port? The same way as
+    // above, on a socket of the ipv6 family.
+    private func answersV6(bytes: [UInt8], port: Int) -> Bool? {
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return nil }
+
+        var local = sockaddr_in6()
+        local.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        local.sin6_family = sa_family_t(AF_INET6)
+        local.sin6_port = in_port_t(UInt16(port)).bigEndian
+        withUnsafeMutableBytes(of: &local.sin6_addr) { raw in
+            for index in 0..<min(16, bytes.count) { raw[index] = bytes[index] }
+        }
+        let started = withUnsafePointer(to: &local) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                Darwin.connect(fd, generic, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        if started == 0 { return true }
         guard errno == EINPROGRESS || errno == EALREADY else { return false }
 
         var waiting = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)

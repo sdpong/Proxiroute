@@ -164,3 +164,55 @@ int proxiroute_natlook(uint32_t client_address, uint16_t client_port,
 
     return 0;
 }
+
+/*
+ * Where was this ipv6 connection going?
+ */
+int proxiroute_natlook_v6(const uint8_t client_address[16], uint16_t client_port,
+                          const uint8_t destination_address[16], uint16_t destination_port,
+                          int protocol_number, int protocol_variant,
+                          struct proxiroute_natlook_result_v6 *result) {
+    if (result == NULL || client_address == NULL || destination_address == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    memset(result->address, 0, sizeof(result->address));
+    result->port = 0;
+
+    int fd = open_filter_device();
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct pfioc_natlook request;
+    memset(&request, 0, sizeof(request));
+
+    /* the address of the filter is 128 bits wide for both families */
+    memcpy(&request.saddr.pfa.v6addr, client_address, 16);
+    memcpy(&request.daddr.pfa.v6addr, destination_address, 16);
+
+    /* the ports are in the order of the network, the same order the answer
+     * comes back in */
+    request.sxport.port = client_port;
+    request.dxport.port = destination_port;
+
+    request.af = AF_INET6;
+    request.proto = (uint8_t)protocol_number;
+    request.proto_variant = (uint8_t)protocol_variant;
+    request.direction = (uint8_t)PROXIROUTE_PF_OUT;
+
+    int rc = ioctl(fd, DIOCNATLOOK_APPLE, &request);
+    int saved_errno = errno;
+    close(fd);
+
+    if (rc != 0) {
+        errno = saved_errno;
+        return -1;
+    }
+
+    memcpy(result->address, &request.rdaddr.pfa.v6addr, 16);
+    result->port = request.rdxport.port;
+
+    return 0;
+}

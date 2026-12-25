@@ -45,7 +45,16 @@ struct ProxySettingsView: View {
             ProxyConfigEditorView(viewModel: viewModel, existing: config)
         }
         .sheet(item: $checkingConfig) { config in
-            ProxyCheckerView(config: config)
+            ProxyCheckerView(config: config, askCredentials: { request, completion in
+                viewModel.askForProxyCredentials(request, completion: completion)
+            })
+        }
+        // WP10b: the interactive prompt when a proxy needs credentials that
+        // are not stored.
+        .sheet(item: $viewModel.pendingProxyAuthPrompt) { request in
+            ProxyAuthPromptView(request: request) { result in
+                viewModel.resolveProxyAuthPrompt(result)
+            }
         }
     }
 
@@ -112,13 +121,21 @@ struct ProxySettingsView: View {
                 .width(min: 180, ideal: 220, max: .infinity)
 
                 TableColumn(L10n.t("Auth")) { config in
-                    if config.username != nil {
-                        Image(systemName: "lock.fill").foregroundColor(.secondary)
+                    if config.username != nil || config.auth != nil {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill").foregroundColor(.secondary)
+                            if let auth = config.auth {
+                                Text(auth.method.rawValue)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .help(config.authLabel ?? "")
                     } else {
                         Text("-").foregroundColor(.secondary)
                     }
                 }
-                .width(40)
+                .width(80)
 
                 TableColumn(L10n.t("Test")) { config in
                     Button(action: { checkingConfig = config }) {
@@ -188,9 +205,15 @@ struct ProxyConfigEditorView: View {
     @State private var password = ""
     @State private var sendDomain = true
     @State private var sendAppId = false
+    @State private var tlsServerName = ""
+    @State private var tlsPinnedText = ""
+    @State private var authMethod = "basic"
+    @State private var authLabelText = ""
+    @State private var authURL = ""
     @State private var validationError = ""
 
-    private let proxyTypes = ["http", "socks5", "socks4"]
+    private let proxyTypes = ["http", "https", "socks5", "socks4"]
+    private let authMethods = ["none", "basic", "digest", "ntlm", "kerberos", "externalURL"]
     private var isSaveDisabled: Bool {
         proxyHost.isEmpty || proxyPort.isEmpty || !validationError.isEmpty
     }
@@ -226,6 +249,29 @@ struct ProxyConfigEditorView: View {
                     }
                     .padding(.vertical, 8)
 
+                    if proxyType == "https" {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(L10n.t("Server Name (SNI)")).fontWeight(.medium)
+                            TextField(L10n.t("Optional, defaults to the proxy host name"), text: $tlsServerName)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: tlsServerName) { _ in validateInputs() }
+                        }
+                        .padding(.vertical, 8)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(L10n.t("Pinned Certificate SHA-256")).fontWeight(.medium)
+                            TextEditor(text: $tlsPinnedText)
+                                .font(.system(.body, design: .monospaced))
+                                .frame(height: 64)
+                                .border(Color(NSColor.separatorColor))
+                                .onChange(of: tlsPinnedText) { _ in validateInputs() }
+                            Text(L10n.t("Optional. Leave empty to trust the system certificate store. Enter SHA-256 fingerprints (64 hex characters each), separated by commas or new lines, to also pin the proxy certificate. The system trust is always verified."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    }
+
                     formTextField(label: L10n.t("Proxy IP/Domain"), placeholder: "127.0.0.1 or proxy.example.com", text: $proxyHost, required: true)
                         .onChange(of: proxyHost) { _ in validateInputs() }
                     formTextField(label: L10n.t("Proxy Port"), placeholder: "1080", text: $proxyPort, required: true)
@@ -237,6 +283,36 @@ struct ProxyConfigEditorView: View {
                             .textFieldStyle(.roundedBorder)
                     }
                     .padding(.vertical, 8)
+
+                    // WP10b: the authentication method, the label of this
+                    // proxy and the authentication URL template.
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.t("Authentication Method")).fontWeight(.medium)
+                        Picker(L10n.t("Authentication Method"), selection: $authMethod) {
+                            ForEach(authMethods, id: \.self) { method in
+                                Text(method).tag(method)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .onChange(of: authMethod) { _ in validateInputs() }
+                    }
+                    .padding(.vertical, 8)
+
+                    formTextField(label: L10n.t("Custom Authentication Label"), placeholder: L10n.t("Optional, shown in prompts and diagnostics"), text: $authLabelText)
+                        .onChange(of: authLabelText) { _ in validateInputs() }
+
+                    if authMethod == "externalURL" {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(L10n.t("Authentication URL (HTTPS template)")).fontWeight(.medium)
+                            TextField("https://proxy.example.com/auth?user={username}&token={token}", text: $authURL)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: authURL) { _ in validateInputs() }
+                            Text(L10n.t("Use {username}, {password} or {token} as placeholders. The values are filled from the credential store at run time and are never saved in the profile."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle(L10n.t("Let proxy resolve DNS (send hostname)"), isOn: $sendDomain)
@@ -298,9 +374,26 @@ struct ProxyConfigEditorView: View {
                 password = e.password ?? ""
                 sendDomain = e.sendDomain
                 sendAppId = e.sendAppId
+                tlsServerName = e.tls?.serverName ?? ""
+                tlsPinnedText = (e.tls?.pinnedCertificateSHA256 ?? []).joined(separator: "\n")
+                authMethod = e.auth?.method.rawValue ?? "basic"
+                authLabelText = e.authLabel ?? ""
+                authURL = e.auth?.authenticationURL ?? ""
             }
             validateInputs()
         }
+    }
+
+    // The authentication shape the editor saves. An old proxy that keeps the
+    // default stays nil, so its old Basic behavior does not change.
+    private func builtAuth() -> ProfileSchema.ProxyAuth? {
+        guard let method = ProfileSchema.ProxyAuth.Method(rawValue: authMethod) else { return nil }
+        let url = authURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = authLabelText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if existing?.auth == nil && method == .basic && url.isEmpty && label.isEmpty {
+            return nil
+        }
+        return ProfileSchema.ProxyAuth(method: method, authenticationURL: url.isEmpty ? nil : url)
     }
 
     @ViewBuilder
@@ -339,11 +432,63 @@ struct ProxyConfigEditorView: View {
                 return
             }
         }
+        if proxyType == "https" {
+            let serverName = tlsServerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !serverName.isEmpty && serverName.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+                validationError = L10n.t("Invalid server name")
+                return
+            }
+            if ProxyConfigEditorView.pinnedFingerprints(from: tlsPinnedText) == nil {
+                validationError = L10n.t("Each certificate fingerprint must be 64 hexadecimal characters (SHA-256).")
+                return
+            }
+        }
+        // WP10b: the authentication settings of the proxy.
+        if let problem = ProxyAuthPolicy.labelProblem(authLabelText) {
+            validationError = L10n.f("The authentication label is invalid: %@", problem)
+            return
+        }
+        if authMethod == "externalURL" {
+            if let problem = ProxyAuthTokenTemplate.validationError(authURL) {
+                validationError = L10n.f("The authentication URL is invalid: %@", problem)
+                return
+            }
+        }
+        if !ProxyAuthPolicy.validationErrors(auth: builtAuth(),
+                                             authLabel: authLabelText,
+                                             proxyType: proxyType).isEmpty {
+            validationError = L10n.t("The proxy authentication settings are invalid for this proxy type.")
+            return
+        }
         validationError = ""
+    }
+
+    // The fingerprints the person typed, split on commas and new lines. Returns
+    // nil when an entry is not a SHA-256 fingerprint, so the save can be stopped.
+    static func pinnedFingerprints(from text: String) -> [String]? {
+        var out: [String] = []
+        let pieces = text.components(separatedBy: CharacterSet(charactersIn: ",;\n\r"))
+        for raw in pieces {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let normalized = ProxyTLS.normalizeFingerprint(trimmed) else { return nil }
+            out.append(normalized)
+        }
+        return out
     }
 
     private func save() {
         guard let port = Int(proxyPort) else { return }
+        var tls: ProfileSchema.ProxyTLS?
+        if proxyType == "https" {
+            let serverName = tlsServerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pinned = ProxyConfigEditorView.pinnedFingerprints(from: tlsPinnedText) ?? []
+            if !serverName.isEmpty || !pinned.isEmpty {
+                tls = ProfileSchema.ProxyTLS(serverName: serverName.isEmpty ? nil : serverName,
+                                             trust: pinned.isEmpty ? .system : .pinned,
+                                             pinnedCertificateSHA256: pinned)
+            }
+        }
         let config = ProxiRouteViewModel.ProxyConfig(
             id: existing?.id ?? UUID().uuidString,
             name: configName.trimmingCharacters(in: .whitespaces),
@@ -352,13 +497,61 @@ struct ProxyConfigEditorView: View {
             port: port,
             username: username.isEmpty ? nil : username,
             password: password.isEmpty ? nil : password,
+            credentialRef: existing?.credentialRef,
             sendDomain: sendDomain,
-            sendAppId: sendAppId
+            sendAppId: sendAppId,
+            tls: tls,
+            auth: builtAuth(),
+            authLabel: ProxyAuthPolicy.normalizedLabel(authLabelText)
         )
         if existing != nil {
             viewModel.updateProxyConfig(config)
         } else {
             viewModel.addProxyConfig(config)
         }
+    }
+}
+
+// WP10b: the sheet of an interactive proxy authentication. It asks for the
+// credentials of a proxy that needs them and hands the answer back to the
+// prompt bridge; it never saves them.
+struct ProxyAuthPromptView: View {
+    @ObservedObject private var loc = LocalizationManager.shared
+    let request: ProxyAuthPromptRequest
+    let onAnswer: (ProxyAuthPromptResult) -> Void
+    @State private var username = ""
+    @State private var secret = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.t("Proxy Authentication Required"))
+                .font(.title3)
+                .fontWeight(.semibold)
+            Text(L10n.f("Enter credentials for proxy %@", request.authLabel ?? request.proxyId))
+                .font(.body)
+            Text(request.reason)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextField(L10n.t("Username"), text: $username)
+                .textFieldStyle(.roundedBorder)
+            SecureField(request.method == .externalURL ? L10n.t("Token") : L10n.t("Password"), text: $secret)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button(L10n.t("Cancel")) {
+                    onAnswer(ProxyAuthPromptResult(cancelled: true))
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(L10n.t("OK")) {
+                    onAnswer(ProxyAuthPromptResult(username: username,
+                                                   password: request.method == .externalURL ? nil : secret,
+                                                   token: request.method == .externalURL ? secret : nil,
+                                                   cancelled: false))
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 420)
     }
 }

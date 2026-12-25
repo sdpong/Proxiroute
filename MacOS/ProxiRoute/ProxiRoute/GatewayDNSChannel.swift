@@ -206,10 +206,22 @@ enum GatewayDNSChannel {
         return list.compactMap { raw -> (host: String, port: Int)? in
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return nil }
-            // an ipv6 literal has colons of its own, so only split on the last one
+            // WP14: an ipv6 literal may be written in brackets with a port
+            // of its own: [2001:db8::1]:5353. Without the brackets the colons
+            // belong to the address, and the port is the port of dns.
+            if trimmed.hasPrefix("[") {
+                guard let close = trimmed.firstIndex(of: "]") else { return nil }
+                let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+                guard !host.isEmpty else { return nil }
+                let rest = trimmed[trimmed.index(after: close)...]
+                if rest.isEmpty { return (host, 53) }
+                guard rest.hasPrefix(":"), let port = Int(rest.dropFirst()), port > 0 else { return nil }
+                return (host, port)
+            }
+            // an ipv4 address or a name may carry a port after one colon
             if let colon = trimmed.lastIndex(of: ":"), trimmed.filter({ $0 == ":" }).count == 1 {
                 let host = String(trimmed[trimmed.startIndex..<colon])
-                guard let port = Int(trimmed[trimmed.index(after: colon)...]), port > 0 else { return nil }
+                guard !host.isEmpty, let port = Int(trimmed[trimmed.index(after: colon)...]), port > 0 else { return nil }
                 return (host, port)
             }
             return (trimmed, 53)

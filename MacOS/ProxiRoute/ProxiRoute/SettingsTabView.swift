@@ -23,6 +23,9 @@ struct SettingsTabView: View {
     // extension on every key stroke.
     @State private var route = RouteSettings.load()
     @State private var localProxy = LocalProxySettings.load()
+    // WP02: the password of the server authentication is typed here, goes to
+    // the Keychain and is never kept in the settings.
+    @State private var serverPassword = ""
 
     var body: some View {
         ScrollView {
@@ -395,10 +398,20 @@ struct SettingsTabView: View {
 
     private var serverCard: some View {
         SettingsCard(icon: "server.rack", title: L10n.t("Proxy Server")) {
-            LocalProxyServerForm(settings: $localProxy, viewModel: viewModel)
+            LocalProxyServerForm(settings: $localProxy, viewModel: viewModel, password: $serverPassword)
             SettingsCardFooter {
                 Button(L10n.t("Save")) {
-                    viewModel.updateLocalProxySettings(localProxy)
+                    var updated = localProxy
+                    if updated.accessControl.authentication.mode == .usernamePassword, !serverPassword.isEmpty {
+                        guard LocalProxyAccess.applyPassword(
+                            serverPassword,
+                            to: &updated.accessControl.authentication,
+                            store: KeychainCredentialStore.shared,
+                            label: "Proxy Server") else { return }
+                    }
+                    localProxy = updated
+                    serverPassword = ""
+                    viewModel.updateLocalProxySettings(updated)
                 }
                 .keyboardShortcut(.defaultAction)
             }

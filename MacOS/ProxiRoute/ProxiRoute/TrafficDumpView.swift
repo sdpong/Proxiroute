@@ -1,0 +1,310 @@
+import SwiftUI
+import AppKit
+import Combine
+
+// WP12: the traffic dump card.
+//
+// Off every time the page is opened: nothing is remembered between runs and
+// nothing starts on its own. The window only speaks to the extension over the
+// provider channel; when the channel is not open (an ad-hoc signed build, or
+// a tunnel that is down) the controls say so and are disabled. Nothing here
+// uploads a file or sends traffic anywhere: the export is written where the
+// person chooses, through TrafficDumpExport.write (atomic, 0600).
+struct TrafficDumpView: View {
+    @ObservedObject var viewModel: ProxiRouteViewModel
+    @ObservedObject private var loc = LocalizationManager.shared
+
+    @State private var settings = TrafficDumpSettings()
+    @State private var status: [String: Any] = [:]
+    @State private var note = ""
+    @State private var capturing = false
+    @State private var exporting = false
+
+    // canTerminateFlows is set with the channel: true when the handshake was
+    // answered, false when the channel is closed or another build answered.
+    private var channelOpen: Bool { viewModel.canTerminateFlows }
+
+    var body: some View {
+        SettingsCard(icon: "waveform.badge.magnifyingglass", title: L10n.t("Traffic Dump")) {
+            Form {
+                Section {
+                    if !channelOpen {
+                        Text(L10n.t("The provider channel is not available in this build. The traffic dump needs the channel to talk to the extension and is disabled until the tunnel is up and the channel answers."))
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Toggle(L10n.t("Enable traffic dump"), isOn: $settings.enabled)
+                        .disabled(!channelOpen || capturing)
+                    Toggle(L10n.t("Capture payload bytes (header only when off)"), isOn: $settings.capturePayload)
+                        .disabled(!channelOpen || capturing || !settings.enabled)
+                    if settings.capturePayload {
+                        Stepper(L10n.f("Payload prefix: %@ bytes", "\(settings.payloadPrefixBytes)"),
+                                value: $settings.payloadPrefixBytes,
+                                in: TrafficDumpSettings.minPayloadPrefixBytes...TrafficDumpSettings.maxPayloadPrefixBytes,
+                                step: 16)
+                            .disabled(!channelOpen || capturing || !settings.enabled)
+                    }
+                    Toggle(L10n.t("Redact host names and addresses in the JSONL export"), isOn: $settings.redactHosts)
+                        .disabled(!channelOpen || capturing || !settings.enabled)
+                } footer: {
+                    Text(L10n.t("The dump is kept in memory only and is never uploaded. Header-only mode records no payload bytes at all; payload capture keeps only the first bytes of each chunk. The JSONL metadata is redacted by default: host names and addresses become stable tokens."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Section {
+                    TextField(L10n.t("Application or bundle id (optional)"), text: optionalFilterBinding(\.process))
+                    TextField(L10n.t("Host or address (optional)"), text: optionalFilterBinding(\.host))
+                    TextField(L10n.t("Port or range (optional)"), text: optionalFilterBinding(\.port))
+                    Picker(L10n.t("Protocol"), selection: transportBinding) {
+                        Text(L10n.t("TCP and UDP")).tag("BOTH")
+                        Text("TCP").tag("TCP")
+                        Text("UDP").tag("UDP")
+                    }
+                } header: {
+                    Text(L10n.t("Filter"))
+                } footer: {
+                    Text(L10n.t("Empty means every flow. Applications and hosts take comma separated patterns, port takes single ports or ranges such as 80,443,8000-9000. The source address and the rule id can be set through the settings payload."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .disabled(!channelOpen || capturing)
+
+                Section {
+                    Stepper(L10n.f("Maximum bytes: %@", "\(settings.maxBytes)"),
+                            value: $settings.maxBytes,
+                            in: TrafficDumpSettings.minMaxBytes...TrafficDumpSettings.maxMaxBytes,
+                            step: 262_144)
+                    Stepper(L10n.f("Maximum packets: %@", "\(settings.maxPackets)"),
+                            value: $settings.maxPackets,
+                            in: TrafficDumpSettings.minMaxPackets...TrafficDumpSettings.maxMaxPackets,
+                            step: 100)
+                    Stepper(L10n.f("Maximum duration: %@ s", "\(Int(settings.maxDuration))"),
+                            value: $settings.maxDuration,
+                            in: TrafficDumpSettings.minMaxDuration...TrafficDumpSettings.maxMaxDuration,
+                            step: 5)
+                } header: {
+                    Text(L10n.t("Limits"))
+                } footer: {
+                    Text(L10n.t("The dump stops by itself when a limit is reached and says it was truncated."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .disabled(!channelOpen || capturing)
+
+                Section {
+                    HStack {
+                        Button(L10n.t("Start")) { startDump() }
+                            .disabled(!channelOpen || capturing)
+                        Button(L10n.t("Stop")) { stopDump() }
+                            .disabled(!channelOpen || (!capturing && status.isEmpty))
+                        Button(L10n.t("Clear")) { clearDump() }
+                            .disabled(!channelOpen)
+                        Button(L10n.t("Refresh Status")) { refreshStatus() }
+                            .disabled(!channelOpen)
+                    }
+                    HStack {
+                        Button(L10n.t("Export PCAP...")) { export(format: TrafficDumpWire.formatPcap) }
+                            .disabled(!channelOpen || exporting || packetCount == 0)
+                        Button(L10n.t("Export JSONL...")) { export(format: TrafficDumpWire.formatJSONL) }
+                            .disabled(!channelOpen || exporting || packetCount == 0)
+                    }
+                    Text(statusLine)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !note.isEmpty {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } header: {
+                    Text(L10n.t("Capture"))
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity)
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            if capturing && channelOpen {
+                refreshStatus()
+            }
+        }
+    }
+
+    // MARK: - bindings
+
+    private func optionalFilterBinding(_ keyPath: WritableKeyPath<TrafficDumpFilter, String?>) -> Binding<String> {
+        Binding(
+            get: { settings.filter[keyPath: keyPath] ?? "" },
+            set: { settings.filter[keyPath: keyPath] = $0.isEmpty ? nil : $0 }
+        )
+    }
+
+    private var transportBinding: Binding<String> {
+        Binding(
+            get: { settings.filter.transport ?? "BOTH" },
+            set: { settings.filter.transport = $0 == "BOTH" ? nil : $0 }
+        )
+    }
+
+    // MARK: - what the window shows
+
+    private var packetCount: Int {
+        (status["capturedPackets"] as? NSNumber)?.intValue ?? 0
+    }
+
+    private var statusLine: String {
+        guard !status.isEmpty else { return L10n.t("No dump has been started.") }
+        let bytes = (status["capturedBytes"] as? NSNumber)?.intValue ?? 0
+        let dropped = (status["droppedPackets"] as? NSNumber)?.intValue ?? 0
+        let truncated = status["truncated"] as? Bool ?? false
+        let active = status["active"] as? Bool ?? false
+        let running = active ? L10n.t("capturing") : L10n.t("stopped")
+        let truncation = truncated ? L10n.t("truncated") : L10n.t("not truncated")
+        return L10n.f("Status: %@, %@ packet(s), %@ byte(s), %@ dropped, %@",
+                      running, "\(packetCount)", "\(bytes)", "\(dropped)", truncation)
+    }
+
+    private func applyStatus(_ response: [String: Any]) {
+        status = response
+        capturing = response["active"] as? Bool ?? false
+    }
+
+    // MARK: - the messages
+
+    private func startDump() {
+        guard channelOpen else {
+            note = L10n.t("The provider channel is not available.")
+            return
+        }
+        guard let settingsObject = TrafficDumpWire.encodeSettings(settings) else {
+            note = L10n.t("The settings could not be encoded.")
+            return
+        }
+        let message: [String: Any] = ["action": TrafficDumpWire.startMessage, "settings": settingsObject]
+        viewModel.sendTrafficDumpMessage(message) { response in
+            guard let response = response, response["status"] as? String == "ok" else {
+                self.note = L10n.t("The dump could not be started.")
+                return
+            }
+            self.note = ""
+            self.applyStatus(response)
+        }
+    }
+
+    private func stopDump() {
+        send(["action": TrafficDumpWire.stopMessage], fallback: L10n.t("The dump could not be stopped."))
+    }
+
+    private func clearDump() {
+        viewModel.sendTrafficDumpMessage(["action": TrafficDumpWire.clearMessage]) { response in
+            guard let response = response, response["status"] as? String == "ok" else {
+                self.note = L10n.t("The dump could not be cleared.")
+                return
+            }
+            self.note = ""
+            self.applyStatus(response)
+        }
+    }
+
+    private func refreshStatus() {
+        guard channelOpen else { return }
+        let message: [String: Any] = ["action": TrafficDumpWire.getMessage, "format": TrafficDumpWire.formatMeta]
+        viewModel.sendTrafficDumpMessage(message) { response in
+            guard let response = response, response["status"] as? String == "ok" else { return }
+            self.applyStatus(response)
+        }
+    }
+
+    private func send(_ message: [String: Any], fallback: String) {
+        guard channelOpen else {
+            note = L10n.t("The provider channel is not available.")
+            return
+        }
+        viewModel.sendTrafficDumpMessage(message) { response in
+            guard let response = response, response["status"] as? String == "ok" else {
+                self.note = fallback
+                return
+            }
+            self.note = ""
+            self.applyStatus(response)
+        }
+    }
+
+    // MARK: - the export
+
+    private func export(format: String) {
+        guard channelOpen else {
+            note = L10n.t("The provider channel is not available.")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = format == TrafficDumpWire.formatPcap ? L10n.t("Export PCAP...") : L10n.t("Export JSONL...")
+        panel.nameFieldStringValue = format == TrafficDumpWire.formatPcap
+            ? "ProxiRoute-Traffic.pcap" : "ProxiRoute-Traffic.jsonl"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        exporting = true
+        note = L10n.t("Preparing the export...")
+        fetchChunk(format: format, offset: 0, accumulated: Data(), chunks: 0) { data in
+            self.exporting = false
+            guard let data = data else { return }
+            do {
+                try TrafficDumpExport.write(data, to: url)
+                self.note = L10n.t("The traffic dump was saved.")
+            } catch {
+                self.note = L10n.f("The traffic dump could not be saved: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    // Asks for one chunk at a time. The extension answers raw bytes as base64;
+    // the decoded bytes are appended and the next offset is asked for until
+    // the answer says done.
+    private func fetchChunk(format: String,
+                            offset: Int,
+                            accumulated: Data,
+                            chunks: Int,
+                            finish: @escaping (Data?) -> Void) {
+        guard chunks < 20_000 else {
+            note = L10n.t("The export was too large.")
+            finish(nil)
+            return
+        }
+        let message: [String: Any] = [
+            "action": TrafficDumpWire.getMessage,
+            "format": format,
+            "offset": offset,
+            "limit": TrafficDumpWire.defaultChunkBytes
+        ]
+        viewModel.sendTrafficDumpMessage(message) { response in
+            guard let response = response, response["status"] as? String == "ok",
+                  let encoded = response["dataBase64"] as? String,
+                  let piece = Data(base64Encoded: encoded) else {
+                self.note = L10n.t("The traffic dump could not be read from the extension.")
+                finish(nil)
+                return
+            }
+            self.applyStatus(response)
+            var all = accumulated
+            all.append(piece)
+            if response["done"] as? Bool ?? false {
+                finish(all)
+                return
+            }
+            guard !piece.isEmpty else {
+                self.note = L10n.t("The traffic dump could not be read from the extension.")
+                finish(nil)
+                return
+            }
+            self.fetchChunk(format: format, offset: offset + piece.count,
+                            accumulated: all, chunks: chunks + 1, finish: finish)
+        }
+    }
+}

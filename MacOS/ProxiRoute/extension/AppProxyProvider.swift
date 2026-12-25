@@ -9,42 +9,74 @@ enum RuleProtocol: String, Codable {
 
 struct ProxyRule: Codable {
     var ruleId: UInt32
+    // WP04b: the stable id of the rule (the `ruleID` of the payload). It is
+    // what the hits of the rule are counted by, so it survives an edit, a
+    // reorder and the replacing of the whole list. It is optional: a payload
+    // written before the field existed has none, and the rule is then known
+    // by its position number as `ext:<ruleId>`.
+    let ruleID: String?
     let processNames: String
     let targetHosts: String
     let targetPorts: String
     let ruleProtocol: RuleProtocol
     let action: String  // "DIRECT", "BLOCK", or a proxy config UUID
     var enabled: Bool
+    // WP08: the client conditions of the rule. The traffic of this extension
+    // is the traffic of this machine, which has no client identity, so the
+    // conditions do not apply here; they are carried so that the identity of
+    // the list and the shape of the rule stay the same on both sides.
+    let clientMatch: ProfileSchema.RuleClientMatch?
+    // WP13a: the interface the traffic of this rule has to leave through.
+    // Empty means the rule does not choose one, and the global option (or
+    // the system route) decides.
+    let outboundInterface: String
 
     enum CodingKeys: String, CodingKey {
         case ruleId
+        case ruleID
         case processNames
         case targetHosts
         case targetPorts
         case ruleProtocol
         case action = "ruleAction"
         case enabled
+        case clientMatch
+        case outboundInterface
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.ruleId = try container.decodeIfPresent(UInt32.self, forKey: .ruleId) ?? 0
+        self.ruleID = try container.decodeIfPresent(String.self, forKey: .ruleID)
         self.processNames = try container.decode(String.self, forKey: .processNames)
         self.targetHosts = try container.decode(String.self, forKey: .targetHosts)
         self.targetPorts = try container.decode(String.self, forKey: .targetPorts)
         self.ruleProtocol = try container.decode(RuleProtocol.self, forKey: .ruleProtocol)
         self.action = try container.decode(String.self, forKey: .action)
         self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.clientMatch = try container.decodeIfPresent(ProfileSchema.RuleClientMatch.self, forKey: .clientMatch)
+        self.outboundInterface = RuleInterface.name(try container.decodeIfPresent(String.self, forKey: .outboundInterface)) ?? ""
     }
 
-    init(ruleId: UInt32, processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: RuleProtocol, action: String, enabled: Bool) {
+    init(ruleId: UInt32, processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: RuleProtocol, action: String, enabled: Bool, ruleID: String? = nil, clientMatch: ProfileSchema.RuleClientMatch? = nil, outboundInterface: String = "") {
         self.ruleId = ruleId
+        self.ruleID = ruleID
         self.processNames = processNames
         self.targetHosts = targetHosts
         self.targetPorts = targetPorts
         self.ruleProtocol = ruleProtocol
         self.action = action
         self.enabled = enabled
+        self.clientMatch = clientMatch
+        self.outboundInterface = RuleInterface.name(outboundInterface) ?? ""
+    }
+
+    // The key a hit of this rule is counted by. The stable id is the rule's
+    // own; an old rule without one falls back to its number, prefixed so that
+    // it cannot collide with a real id.
+    var stableRuleID: String {
+        if let id = ruleID, !id.isEmpty { return id }
+        return "ext:\(ruleId)"
     }
     
     func matchesProcess(bundleId: String, processName: String?) -> Bool {
@@ -405,18 +437,44 @@ class AppProxyProvider: NETransparentProxyProvider {
     // only the modern connection can be told that. Without an interface the
     // old wrapper is used, which is the connection the extension has always
     // made: changing it would change the behaviour of every existing setup.
-    private func makeUpstreamConnection(host: String, port: String) -> UpstreamConnection {
+    private func makeUpstreamConnection(host: String, port: String, tls: ProfileSchema.ProxyTLS? = nil,
+                                        outboundInterface: String? = nil) -> UpstreamConnection? {
         let options = currentRouteOptions()
-        if !options.outboundInterface.isEmpty {
-            let interface = InterfaceWatcher.shared.interface(named: options.outboundInterface)
-                ?? InterfaceWatcher.shared.interface(ofKind: options.outboundInterface)
-            if let interface = interface {
-                return BoundUpstreamConnection(host: host, port: port, interface: interface, queue: connectionQueue)
+        // WP13a: the rule's interface wins when it names one, and the global
+        // Outgoing Interface option answers when the rule names none.
+        let choice = RuleInterface.choice(rule: outboundInterface, global: options.outboundInterface)
+        var interface: NWInterface? = nil
+        if let wanted = choice.name {
+            interface = InterfaceWatcher.shared.interface(named: wanted)
+                ?? InterfaceWatcher.shared.interface(ofKind: wanted)
+            if interface == nil {
+                if choice.fromRule {
+                    // A rule that names an interface does not quietly leave
+                    // through another one: the connection is refused and the
+                    // reason is written once for that interface. Only the
+                    // name of the interface goes into the line.
+                    warnOnce(RuleInterface.missingKey(wanted), RuleInterface.missingMessage(wanted))
+                    return nil
+                }
+                // the interface of the global option is gone (the cable was
+                // pulled, the network changed). the traffic still has to go
+                // somewhere, so the system decides - the old behavior.
+                warnOnce("interface:\(wanted)",
+                         "The interface \(wanted) is not there, the system picks the way out")
             }
-            // the interface is gone (the cable was pulled, the network changed).
-            // the traffic still has to go somewhere, so the system decides.
-            warnOnce("interface:\(options.outboundInterface)",
-                     "The interface \(options.outboundInterface) is not there, the system picks the way out")
+        }
+        if let tls = tls {
+            // WP10a: an https proxy always uses the modern connection with
+            // NWProtocolTLS and our verify block, even without an interface:
+            // the old wrapper cannot verify the certificate or pin it.
+            let onFailure: (String) -> Void = { [weak self] message in
+                self?.log(message, level: "ERROR")
+            }
+            return BoundUpstreamConnection(host: host, port: port, interface: interface,
+                                           queue: connectionQueue, tls: tls, onTLSFailure: onFailure)
+        }
+        if let interface = interface {
+            return BoundUpstreamConnection(host: host, port: port, interface: interface, queue: connectionQueue)
         }
         return createTCPConnection(to: NWHostEndpoint(hostname: host, port: port), enableTLS: false, tlsParameters: nil, delegate: nil)
     }
@@ -587,6 +645,18 @@ class AppProxyProvider: NETransparentProxyProvider {
         // server that routes by application can do it. off by default: a proxy
         // server that does not know about it ignores what is sent.
         let sendAppId: Bool
+        // WP10a: the TLS shape of an https proxy (serverName?, trust, pins).
+        let tls: ProfileSchema.ProxyTLS?
+        // WP10b: the authentication method of the proxy and what is wrong with
+        // it for this data path (nil when it can be used).
+        let auth: ProfileSchema.ProxyAuth?
+        let authProblem: String?
+
+        // An https proxy is always TLS: without a saved TLS object the system
+        // trust is still verified for the host of the proxy.
+        var tlsConfig: ProfileSchema.ProxyTLS? {
+            type.lowercased() == "https" ? (tls ?? ProfileSchema.ProxyTLS()) : nil
+        }
     }
     // one hop of a chain, with the decision of whether the application id is
     // sent to it. it is a decision of its own because a proxy server that
@@ -603,6 +673,10 @@ class AppProxyProvider: NETransparentProxyProvider {
     private var hasSocks5Proxy = false
     // a chain is a list of proxy ids, walked through in order
     private var storedChains: [String: [String]] = [:]
+    // the policy of every chain; a chain without one is walked in order
+    private var storedChainPolicies: [String: ChainPolicy] = [:]
+    // the rotation and the stickiness of the chains that balance
+    private let chainPolicyState = ChainPolicyState()
     private let proxyLock = NSLock()
 
     // The switches that sit above the rules: the global mode, the interface
@@ -630,6 +704,8 @@ class AppProxyProvider: NETransparentProxyProvider {
     private var chainHealth: [String: ChainHealth.State] = [:]
     // when each hop was probed the last time
     private var chainHealthProbedAt: [String: Date] = [:]
+    // how long the last probe of each hop took, in milliseconds
+    private var chainHealthLatency: [String: Double] = [:]
     private let chainHealthLock = NSLock()
     // the timer that probes the hops
     private var chainHealthTimer: DispatchSourceTimer?
@@ -768,6 +844,12 @@ class AppProxyProvider: NETransparentProxyProvider {
         udpSweepTimer?.cancel()
         udpSweepTimer = nil
         stopFlowReportTimer()
+        // WP04b: the hits of this tunnel are over with it, and the session of
+        // the next one starts a count of its own.
+        ruleHits.reset()
+        // WP12: a dump does not outlive the tunnel, and its packets are freed.
+        trafficDump.clear()
+        DNSRelayStore.shared.withdraw()
         chainHealthTimer?.cancel()
         chainHealthTimer = nil
         sweepHandshakes(all: true)
@@ -1019,6 +1101,10 @@ class AppProxyProvider: NETransparentProxyProvider {
     private var tcpFlowIds: [ObjectIdentifier: UInt64] = [:]
     // proxy connection -> what to show for it
     private var flowDescriptors: [ObjectIdentifier: FlowDescriptor] = [:]
+    // WP12: proxy connection -> the flow metadata the dump records. Kept
+    // apart from FlowDescriptor because that one is taken away when the live
+    // flow registers. Written once per flow, read only while capturing.
+    private var trafficDumpContexts: [ObjectIdentifier: TrafficDumpContext] = [:]
     private let liveMapLock = NSLock()
 
     private func setFlowDescriptor(_ descriptor: FlowDescriptor, for connection: UpstreamConnection) {
@@ -1030,6 +1116,32 @@ class AppProxyProvider: NETransparentProxyProvider {
     private func takeFlowDescriptor(for connection: UpstreamConnection) -> FlowDescriptor? {
         liveMapLock.lock(); defer { liveMapLock.unlock() }
         return flowDescriptors.removeValue(forKey: ObjectIdentifier(connection))
+    }
+
+    // WP12: the flow metadata of the dump, by proxy connection.
+    private func setTrafficDumpContext(_ context: TrafficDumpContext, for connection: UpstreamConnection) {
+        liveMapLock.lock()
+        trafficDumpContexts[ObjectIdentifier(connection)] = context
+        liveMapLock.unlock()
+    }
+
+    private func takeTrafficDumpContext(for connection: UpstreamConnection) -> TrafficDumpContext? {
+        liveMapLock.lock(); defer { liveMapLock.unlock() }
+        return trafficDumpContexts.removeValue(forKey: ObjectIdentifier(connection))
+    }
+
+    private func trafficDumpContext(for connection: UpstreamConnection) -> TrafficDumpContext? {
+        liveMapLock.lock(); defer { liveMapLock.unlock() }
+        return trafficDumpContexts[ObjectIdentifier(connection)]
+    }
+
+    // Called by the TCP relay only after trafficDump.isCapturing was found
+    // true. While the dump is off this is never reached.
+    private func captureTrafficDump(_ connection: UpstreamConnection,
+                                    direction: TrafficDumpDirection,
+                                    payload: Data) {
+        guard let context = trafficDumpContext(for: connection) else { return }
+        trafficDump.record(context, direction: direction, payload: payload)
     }
 
     private func setTCPFlowId(_ id: UInt64, for connection: UpstreamConnection) {
@@ -1230,10 +1342,10 @@ class AppProxyProvider: NETransparentProxyProvider {
     private func startChainHealthTimer() {
         chainHealthTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        // the timer wakes up every minute and asks which hops are due. the hops
-        // themselves are probed every ten minutes, so a chain that was just set
-        // up is not left waiting for the first answer
-        timer.schedule(deadline: .now() + 15, repeating: 60, leeway: .seconds(10))
+        // the timer wakes up often and asks which hops are due. the interval of
+        // a chain is set in its policy, so the wake up is shorter than the
+        // shortest interval a chain is likely to ask for.
+        timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
             self?.probeChainHops()
         }
@@ -1265,11 +1377,22 @@ class AppProxyProvider: NETransparentProxyProvider {
     private func probeChainHops() {
         let hops = chainHops()
         guard !hops.isEmpty else { return }
+        proxyLock.lock()
+        let chains = storedChains
+        let policies = storedChainPolicies
+        proxyLock.unlock()
+        let settings = ChainHealth.probeSettings(chains: chains, policies: policies)
         chainHealthLock.lock()
         let lastProbe = chainHealthProbedAt
         chainHealthLock.unlock()
-        for hop in ChainHealth.due(hops, lastProbe: lastProbe, now: Date()) {
-            probeChainHop(hop)
+        let now = Date()
+        for hop in hops {
+            // a chain without a policy keeps the existing ten minutes and
+            // eight seconds; a chain that sets its own is asked on its clock
+            let setting = settings[hop.id] ?? ChainHealth.ProbeSettings(interval: ChainPolicy.defaultProbeInterval,
+                                                                        timeout: ChainPolicy.defaultProbeTimeout)
+            guard !ChainHealth.due([hop], lastProbe: lastProbe, now: now, interval: setting.interval).isEmpty else { continue }
+            probeChainHop(hop, timeout: setting.timeout)
         }
     }
 
@@ -1279,28 +1402,35 @@ class AppProxyProvider: NETransparentProxyProvider {
     // connection belongs to something that is listening. A socks5 proxy is asked
     // one step further, because a port that is open but nothing behind it is not
     // a proxy that works.
-    private func probeChainHop(_ hop: ChainHealth.Hop) {
-        ChainHealthProbe.probe(hop) { [weak self] alive in
-            self?.recordChainHealth(of: hop, alive: alive)
+    private func probeChainHop(_ hop: ChainHealth.Hop, timeout: TimeInterval) {
+        ChainHealthProbe.probe(hop, timeout: timeout) { [weak self] alive, latencyMs in
+            self?.recordChainHealth(of: hop, alive: alive, latencyMs: latencyMs)
         }
     }
 
     // The answer of a probe is remembered, and a change is written to the log:
     // a hop that stops answering is skipped, and one that answers again is put
     // back into its chain.
-    private func recordChainHealth(of hop: ChainHealth.Hop, alive: Bool) {
+    private func recordChainHealth(of hop: ChainHealth.Hop, alive: Bool, latencyMs: Double?) {
         let state = ChainHealth.state(alive: alive)
         chainHealthLock.lock()
         let previous = chainHealth[hop.id] ?? .unknown
         chainHealth[hop.id] = state
         chainHealthProbedAt[hop.id] = Date()
+        if let latencyMs {
+            chainHealthLatency[hop.id] = latencyMs
+        } else {
+            chainHealthLatency.removeValue(forKey: hop.id)
+        }
         chainHealthLock.unlock()
 
         let label = hop.safeLabel
+        // the time the probe took goes at the end of the line, when it is known
+        let took = latencyMs.map { String(format: ", %.0f ms", $0) } ?? ""
         // the state is written every time a hop is probed, so the app knows it
         // even when it was not there when the state changed
         if previous == state {
-            diag(alive ? "Chain health: \(label) answers" : "Chain health: \(label) does not answer",
+            diag(alive ? "Chain health: \(label) answers\(took)" : "Chain health: \(label) does not answer\(took)",
                  level: alive ? .notice : .warning)
             return
         }
@@ -1309,12 +1439,12 @@ class AppProxyProvider: NETransparentProxyProvider {
             // a hop that was never probed was never out of its chain, so there
             // is nothing to say about it coming back
             if previous == .unknown {
-                diag("Chain health: \(label) answers")
+                diag("Chain health: \(label) answers\(took)")
             } else {
-                diag("Chain health: \(label) answers, it is back in its chain")
+                diag("Chain health: \(label) answers, it is back in its chain\(took)")
             }
         } else {
-            diag("Chain health: \(label) does not answer, it is skipped until it does", level: .warning)
+            diag("Chain health: \(label) does not answer, it is skipped until it does\(took)", level: .warning)
         }
     }
 
@@ -1326,27 +1456,26 @@ class AppProxyProvider: NETransparentProxyProvider {
         guard !hops.isEmpty else { return }
         chainHealthLock.lock()
         let state = chainHealth
+        let latency = chainHealthLatency
         chainHealthLock.unlock()
         for hop in hops {
+            let took = latency[hop.id].map { String(format: ", %.0f ms", $0) } ?? ""
             switch state[hop.id] ?? .unknown {
             case .healthy:
-                diag("Chain health: \(hop.safeLabel) answers")
+                diag("Chain health: \(hop.safeLabel) answers\(took)")
             case .unreachable:
-                diag("Chain health: \(hop.safeLabel) does not answer", level: .warning)
+                diag("Chain health: \(hop.safeLabel) does not answer\(took)", level: .warning)
             case .unknown:
                 diag("Chain health: \(hop.safeLabel) has not been probed yet", level: .info)
             }
         }
     }
 
-    // The hops a chain walks through, minus the ones that are known to be down.
-    private func usableChainHops(_ hops: [ChainHop]) -> [ChainHop] {
+    // The health of the hops, as the chain decision reads it.
+    private func chainHealthSnapshot() -> [String: ChainHealth.State] {
         chainHealthLock.lock()
-        let state = chainHealth
-        chainHealthLock.unlock()
-        let probeHops = hops.map { ChainHealth.Hop(id: $0.id, host: $0.config.host, port: $0.config.port, type: $0.config.type) }
-        let usableIds = Set(ChainHealth.usable(probeHops, state: state).map { $0.id })
-        return hops.filter { usableIds.contains($0.id) }
+        defer { chainHealthLock.unlock() }
+        return chainHealth
     }
 
     private func closeRelay(_ flow: NEAppProxyTCPFlow, _ connection: UpstreamConnection, error: Error? = nil) {
@@ -1358,6 +1487,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         // and whatever was remembered about it goes with it, so a later connection that happens to
         // reuse the same address does not inherit the wrong process or destination
         _ = takeFlowDescriptor(for: connection)
+        // WP12: the dump metadata of the flow goes with it as well.
+        _ = takeTrafficDumpContext(for: connection)
     }
     
     // The traffic of the open flows goes to the unified log, so the app can show it without the
@@ -1561,9 +1692,28 @@ class AppProxyProvider: NETransparentProxyProvider {
             self.reportOpenFlows(flows)
             self.reportLiveFlows(flows, writeEveryFlow: round % 10 == 0)
             self.reportProxyTotals(flows)
+            self.reportRuleHits()
         }
         timer.resume()
         flowReportTimer = timer
+    }
+
+    // The fallback for the rule hits on a build that has no provider channel:
+    // a `RuleHits <json>` line once a second at most, and only when a rule
+    // was hit since the last line. The collector holds the interval and the
+    // batch limit of the contract, and the JSON is made without its lock.
+    private func reportRuleHits() {
+        guard let line = ruleHits.takeLogLine() else { return }
+        ProviderDiagnostics.note(line, level: .info)
+    }
+
+    // Counts one hit of one flow. Called once for a TCP flow and once for a
+    // UDP flow, after the rule has decided the action; never in the relay.
+    private func recordRuleHit(_ rule: ProxyRule?, process: String?, host: String?,
+                               port: Int?, transport: String) {
+        guard let rule = rule else { return }
+        ruleHits.record(ruleID: rule.stableRuleID, process: process, host: host,
+                        port: port, transport: transport, source: .local)
     }
 
     private func stopFlowReportTimer() {
@@ -1587,6 +1737,17 @@ class AppProxyProvider: NETransparentProxyProvider {
     // how many flows arrived, for the log
     private var flowCounter = 0
 
+    // WP04b: the hits of the rules, counted once for every flow after the
+    // rule has decided what happens to it. The collector takes its own lock
+    // for the table and nothing else; the line of the log is made by the
+    // report timer and not on the way of a flow.
+    private let ruleHits = RuleHitCollector()
+
+    // WP12: the traffic dump. Off until the app sends startTrafficDump, and
+    // cleared when the tunnel stops. The hot paths of the relay read
+    // `trafficDump.isCapturing` once and do nothing else while it is false.
+    private let trafficDump = TrafficDumpRuntime()
+
     private func applyProxyConfigs(_ configs: [[String: Any]], chains: [[String: Any]]) {
         proxyLock.lock()
         let previousConfigs = storedProxyConfigs
@@ -1604,17 +1765,47 @@ class AppProxyProvider: NETransparentProxyProvider {
                 // an app that doesn't send the key keeps the old behavior (ip)
                 sendDomain: configDict["sendDomainToProxy"] as? Bool ?? false,
                 // an app that doesn't send the key keeps the old behavior (nothing is sent)
-                sendAppId: configDict["sendAppIdToProxy"] as? Bool ?? false
+                sendAppId: configDict["sendAppIdToProxy"] as? Bool ?? false,
+                // WP10a: the TLS shape of an https proxy, if the app sent one
+                tls: ProxyTLSWire.read(configDict["tls"]),
+                // WP10b: the authentication method of the proxy, if the app sent one
+                auth: ProxyAuthWire.read(configDict["auth"]),
+                authProblem: ProxyAuthWire.problem(configDict["auth"])
             )
         }
+        let previousChains = storedChains
+        let previousPolicies = storedChainPolicies
         // the chains come with the proxies: a chain is nothing but an ordered
-        // list of proxy ids
+        // list of proxy ids, with the policy that says how they are chosen
         storedChains = [:]
+        storedChainPolicies = [:]
+        var policyProblems: [(chainId: String, problem: String)] = []
         for chainDict in chains {
             guard let chainId = chainDict["id"] as? String else { continue }
             let proxies = chainDict["proxies"] as? [String] ?? []
             guard !proxies.isEmpty else { continue }
             storedChains[chainId] = proxies
+            let read = ChainPolicyWire.read(chainDict["policy"])
+            storedChainPolicies[chainId] = read.policy
+            if let problem = read.problem {
+                policyProblems.append((chainId, problem))
+            }
+        }
+        // the chains whose hops or policy changed: what was remembered about
+        // them, and the health of their hops, belongs to the old shape
+        var changedChains = Set<String>()
+        for (chainId, proxies) in storedChains {
+            if previousChains[chainId] != proxies || previousPolicies[chainId] != storedChainPolicies[chainId] {
+                changedChains.insert(chainId)
+            }
+        }
+        for chainId in previousChains.keys where storedChains[chainId] == nil {
+            changedChains.insert(chainId)
+        }
+        var resetHops: [String] = []
+        for chainId in changedChains {
+            resetHops.append(contentsOf: previousChains[chainId] ?? [])
+            resetHops.append(contentsOf: storedChains[chainId] ?? [])
         }
         let configCount = storedProxyConfigs.count
         let chainCount = storedChains.count
@@ -1629,11 +1820,28 @@ class AppProxyProvider: NETransparentProxyProvider {
         // the dns proxy provider cannot be sent a message, so the list is
         // written where it can be read back
         publishRelayList()
-        if !moved.isEmpty {
+        // a policy that could not be read is said out loud, and the chain runs
+        // as the ordered chain
+        for problem in policyProblems {
+            warnOnce("chain-policy:\(problem.chainId):\(problem.problem)",
+                     "Chain \(problem.chainId): \(problem.problem)")
+        }
+        // a chain whose hops or policy changed starts with a clean rotation,
+        // no sticky keys and no health from before
+        for chainId in changedChains {
+            chainPolicyState.reset(chainId: chainId)
+        }
+        if !moved.isEmpty || !resetHops.isEmpty {
             chainHealthLock.lock()
             for id in moved {
                 chainHealth.removeValue(forKey: id)
                 chainHealthProbedAt.removeValue(forKey: id)
+                chainHealthLatency.removeValue(forKey: id)
+            }
+            for id in resetHops {
+                chainHealth.removeValue(forKey: id)
+                chainHealthProbedAt.removeValue(forKey: id)
+                chainHealthLatency.removeValue(forKey: id)
             }
             chainHealthLock.unlock()
         }
@@ -1680,7 +1888,8 @@ class AppProxyProvider: NETransparentProxyProvider {
         var moved: [String] = []
         for (id, config) in storedProxyConfigs {
             guard let old = previous[id] else { continue }
-            if old.host != config.host || old.port != config.port || old.type.lowercased() != config.type.lowercased() {
+            if old.host != config.host || old.port != config.port || old.type.lowercased() != config.type.lowercased()
+                || old.tls != config.tls {
                 moved.append(id)
             }
         }
@@ -1888,6 +2097,40 @@ class AppProxyProvider: NETransparentProxyProvider {
         // every message that arrives is written down. when the app says the rules were
         // not applied, this line is the one that says whether the message came in at all.
         ProviderDiagnostics.note("Message: \(action)", level: .info)
+
+        // WP04b: the rule hits over the provider channel. The answer of the
+        // question is one batch, the same shape as the line of the log; a
+        // reset clears the table and starts a new session.
+        if action == RuleTelemetry.Wire.getMessage {
+            completionHandler?(ruleHits.batchData())
+            return
+        }
+        if action == RuleTelemetry.Wire.resetMessage {
+            ruleHits.reset()
+            completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "ok"]))
+            return
+        }
+
+        // WP12: the traffic dump over the provider channel. The settings are
+        // not written to the log (they are user traffic choices, not a line
+        // of diagnostics), and the answers carry metadata and, for the export,
+        // one base64 chunk at a time.
+        if action == TrafficDumpWire.startMessage {
+            completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.startResponse(message["settings"])))
+            return
+        }
+        if action == TrafficDumpWire.stopMessage {
+            completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.stopResponse()))
+            return
+        }
+        if action == TrafficDumpWire.clearMessage {
+            completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.clearResponse()))
+            return
+        }
+        if action == TrafficDumpWire.getMessage {
+            completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.getResponse(message)))
+            return
+        }
 
         switch action {
         case "getInfo":
@@ -2115,6 +2358,8 @@ class AppProxyProvider: NETransparentProxyProvider {
             runningTableAppliedAt = nil
             runningTableSource = "?"
             rulesLock.unlock()
+            // the rules the hits belonged to are gone with the table
+            ruleHits.reset()
             publishRelayList()
             let response: [String: Any] = ["status": "ok", "cleared": count]
             completionHandler?(try? JSONSerialization.data(withJSONObject: response))
@@ -2265,6 +2510,12 @@ class AppProxyProvider: NETransparentProxyProvider {
         // names the proxy is what stops it.
         let action = matchedRule?.action ?? globalAction
         let decidingRuleId = matchedRule?.ruleId
+        // WP04b: the rule matched and the action is decided. This is one TCP
+        // flow, so it is one hit: the relay of the flow below never counts
+        // again. The host is the name that made the rule match, and the name
+        // of the destination when no name did.
+        recordRuleHit(matchedRule, process: displayName, host: matchedName ?? logDest,
+                      port: Int(portNum), transport: "TCP")
         // Whether the rule names the programs it is for. It decides what the
         // proxy server is told about the traffic. Traffic that no rule names
         // is ProxiRoute's own.
@@ -2297,6 +2548,11 @@ class AppProxyProvider: NETransparentProxyProvider {
                 let chainIds = ChainAction.isChain(action)
                     ? ChainPlan.proxyIds(forAction: action, chains: storedChains)
                     : []
+                // the policy of the chain: a chain without one is walked in order
+                let chainKey = ChainAction.chainId(from: action) ?? ""
+                let chainPolicy = ChainAction.isChain(action)
+                    ? (storedChainPolicies[chainKey] ?? ChainPolicy())
+                    : ChainPolicy()
                 let hops = chainIds.compactMap { id -> ChainHop? in
                     guard let config = storedProxyConfigs[id] else { return nil }
                     return ChainHop(id: id, config: config, sendAppId: config.sendAppId)
@@ -2358,17 +2614,53 @@ class AppProxyProvider: NETransparentProxyProvider {
                         sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct", rule: decidingRuleId)
                         return false
                     }
-                    // a hop that the probe found down is skipped, the rest of the
-                    // chain is walked through as it is
-                    let walk = usableChainHops(hops)
-                    if walk.count != hops.count {
-                        let skipped = hops.filter { hop in !walk.contains { $0.id == hop.id } }
-                            .map { proxyIdLabel($0.id) }
-                            .joined(separator: ", ")
-                        diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: .warning)
+                    // the policy says how the hops are chosen: the ordered chain
+                    // walks what is healthy, failover takes the first healthy
+                    // one, load balancing takes its turn, and the fallback
+                    // decides when every hop is unreachable
+                    var stickyKey: String? = nil
+                    switch chainPolicy.sticky {
+                    case .none:
+                        stickyKey = nil
+                    case .process:
+                        stickyKey = processPath.isEmpty ? displayName : processPath
+                    case .destination:
+                        stickyKey = "\(destination):\(portNum)"
+                    }
+                    let choice = chainPolicyState.route(chainId: chainKey,
+                                                        hops: chainIds,
+                                                        policy: chainPolicy,
+                                                        health: chainHealthSnapshot(),
+                                                        stickyKey: stickyKey)
+                    let walk: [ChainHop]
+                    switch choice {
+                    case .direct:
+                        diag("Chain \(action): every proxy is unreachable, the traffic goes direct", level: .warning)
+                        sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct", rule: decidingRuleId)
+                        return false
+                    case .fail:
+                        diag("Chain \(action): every proxy is unreachable, the connection is refused", level: .error)
+                        sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "BLOCK", rule: decidingRuleId)
+                        flow.closeReadWithError(FlowFailure.proxyUnreachable)
+                        flow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                        return true
+                    case .hops(let chosenIds):
+                        walk = chosenIds.compactMap { id in hops.first { $0.id == id } }
+                    }
+                    if chainPolicy.strategy == .chain {
+                        // a hop that the probe found down is skipped, the rest of
+                        // the chain is walked through as it is
+                        if walk.count != hops.count {
+                            let skipped = hops.filter { hop in !walk.contains { $0.id == hop.id } }
+                                .map { proxyIdLabel($0.id) }
+                                .joined(separator: ", ")
+                            diag("Chain \(action): \(skipped) does not answer, the chain is walked without it", level: .warning)
+                        }
+                    } else if let picked = walk.first, picked.id != hops.first?.id {
+                        diag("Chain \(action): \(proxyIdLabel(picked.id)) is the choice of the policy")
                     }
                     sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: chainLabel(walk), rule: decidingRuleId)
-                    proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: walk, appIdentity: appIdentity, matchedName: matchedName)
+                    proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: walk, appIdentity: appIdentity, matchedName: matchedName, bundleId: processPath, ruleID: matchedRule?.stableRuleID, outboundInterface: RuleInterface.name(matchedRule?.outboundInterface))
                     return true
                 }
 
@@ -2380,7 +2672,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     return false
                 }
                 sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: proxyIdLabel(action), rule: decidingRuleId)
-                proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: [ChainHop(id: action, config: config, sendAppId: config.sendAppId)], appIdentity: appIdentity, matchedName: matchedName)
+                proxyTCPFlow(flow, destination: destination, displayDestination: logDest, port: portNum, process: displayName, hops: [ChainHop(id: action, config: config, sendAppId: config.sendAppId)], appIdentity: appIdentity, matchedName: matchedName, bundleId: processPath, ruleID: matchedRule?.stableRuleID, outboundInterface: RuleInterface.name(matchedRule?.outboundInterface))
                 return true
             }
         } else {
@@ -2491,6 +2783,11 @@ class AppProxyProvider: NETransparentProxyProvider {
         // the proxy server itself out of the tunnel.
         let action = matchedRule?.action ?? globalAction
         let decidingRuleId = matchedRule?.ruleId
+        // WP04b: the rule matched and the action is decided. A UDP flow is one
+        // socket of an application, so it is one hit whatever number of
+        // datagrams it carries; the destination is only known at the first
+        // datagram, so the host and the port are left out here.
+        recordRuleHit(matchedRule, process: displayName, host: nil, port: nil, transport: "UDP")
         // a rule that names the udp is a rule about the udp; a rule that names
         // the tcp of this program is used for the udp as well. the log says
         // which of the two it was, so a user who asks why the quic of a
@@ -2556,7 +2853,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                     return false
                 }
                 guard socks5Config.type.lowercased() == "socks5" else {
-                    warnOnce("udp-http:\(action)", "UDP can't go through an HTTP proxy, UDP traffic for that rule is going direct")
+                    warnOnce("udp-http:\(action)", "UDP can't go through an HTTP or HTTPS proxy, UDP traffic for that rule is going direct")
                     return false
                 }
                 flow.open(withLocalEndpoint: nil) { [weak self] error in
@@ -2578,7 +2875,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                                                directIfLocal: directIfLocal,
                                                ruleId: decidingRuleId, ruleIsFallback: udpRuleIsFallback,
                                                blockQUIC: blockQUIC,
-                                               appIdentity: socks5Config.sendAppId ? ProxyAppIdentity.payload(bundleId: processPath, processName: processName, ruleHasProcessFilter: ruleHasProcessFilter, proxyBridgeBundleId: AppProxyProvider.proxyBridgeBundleId) : nil)
+                                               appIdentity: socks5Config.sendAppId ? ProxyAppIdentity.payload(bundleId: processPath, processName: processName, ruleHasProcessFilter: ruleHasProcessFilter, proxyBridgeBundleId: AppProxyProvider.proxyBridgeBundleId) : nil,
+                                               outboundInterface: RuleInterface.name(matchedRule?.outboundInterface))
                 }
                 return true
             }
@@ -2630,8 +2928,10 @@ class AppProxyProvider: NETransparentProxyProvider {
                                        ruleIsFallback: Bool = false,
                                        blockQUIC: Bool = false,
                                        appIdentity: ProxyAppIdentity.Payload? = nil,
-                                       allowAppIdRetry: Bool = true) {
-        let key = udpPoolKey(programKey: programKey, socksHost: socksHost, socksPort: socksPort, username: username)
+                                       allowAppIdRetry: Bool = true,
+                                       outboundInterface: String? = nil) {
+        let key = udpPoolKey(programKey: programKey, socksHost: socksHost, socksPort: socksPort,
+                             username: username, outboundInterface: outboundInterface)
         let client = UDPClient(flow: clientFlow, displayName: displayName, programKey: programKey)
         client.directIfLocal = directIfLocal
         // the proxy that carries this socket
@@ -2672,12 +2972,18 @@ class AppProxyProvider: NETransparentProxyProvider {
         guard needsHandshake else { return }
         self.startUDPHandshake(key: key, socksHost: socksHost, socksPort: socksPort, proxyLabel: proxyLabel,
                                username: username, password: password, appIdentity: appIdentity,
-                               allowAppIdRetry: allowAppIdRetry)
+                               allowAppIdRetry: allowAppIdRetry, outboundInterface: outboundInterface)
     }
 
     // The key of the pool: one program and one proxy share one association.
-    private func udpPoolKey(programKey: String, socksHost: String, socksPort: Int, username: String?) -> String {
-        return "\(programKey)|\(socksHost):\(socksPort)|\(username ?? "")"
+    // A rule that names an interface gets an association of its own, so the
+    // handshake that leaves through one interface is not reused by a rule
+    // that leaves through another.
+    private func udpPoolKey(programKey: String, socksHost: String, socksPort: Int, username: String?,
+                            outboundInterface: String? = nil) -> String {
+        let base = "\(programKey)|\(socksHost):\(socksPort)|\(username ?? "")"
+        guard let named = RuleInterface.name(outboundInterface) else { return base }
+        return base + "|\(named)"
     }
 
     // A socket joins the association and starts to be read.
@@ -2698,8 +3004,16 @@ class AppProxyProvider: NETransparentProxyProvider {
                                    username: String?,
                                    password: String?,
                                    appIdentity: ProxyAppIdentity.Payload?,
-                                   allowAppIdRetry: Bool) {
-        let tcpConnection = makeUpstreamConnection(host: socksHost, port: String(socksPort))
+                                   allowAppIdRetry: Bool,
+                                   outboundInterface: String? = nil) {
+        guard let tcpConnection = makeUpstreamConnection(host: socksHost, port: String(socksPort),
+                                                         outboundInterface: outboundInterface) else {
+            // WP13a: the interface named by the rule is not there. The line
+            // about it was written once by makeUpstreamConnection; every
+            // socket that waited for this association is closed.
+            self.failUDPPending(key: key)
+            return
+        }
         udpLock.lock()
         udpPending[key]?.controlConnection = tcpConnection
         udpLock.unlock()
@@ -2753,14 +3067,14 @@ class AppProxyProvider: NETransparentProxyProvider {
                         // is given up first: the sweep would otherwise time it out and
                         // close the flow the new handshake needs
                         self?.abandonConnection(tcpConnection)
-                        self?.startUDPHandshake(key: key, socksHost: socksHost, socksPort: socksPort, proxyLabel: proxyLabel, username: username, password: password, appIdentity: nil, allowAppIdRetry: false)
+                        self?.startUDPHandshake(key: key, socksHost: socksHost, socksPort: socksPort, proxyLabel: proxyLabel, username: username, password: password, appIdentity: nil, allowAppIdRetry: false, outboundInterface: outboundInterface)
                     } : nil)
                 default:
                     // the server does not want the authentication the id needs, so the
                     // handshake is tried again without the id
                     if appIdentity != nil, allowAppIdRetry {
                         self.abandonConnection(tcpConnection)
-                        self.startUDPHandshake(key: key, socksHost: socksHost, socksPort: socksPort, proxyLabel: proxyLabel, username: username, password: password, appIdentity: nil, allowAppIdRetry: false)
+                        self.startUDPHandshake(key: key, socksHost: socksHost, socksPort: socksPort, proxyLabel: proxyLabel, username: username, password: password, appIdentity: nil, allowAppIdRetry: false, outboundInterface: outboundInterface)
                     } else {
                         self.failUDPHandshake(key: key, tcpConnection, "SOCKS5 UDP no acceptable auth method")
                     }
@@ -3216,6 +3530,15 @@ class AppProxyProvider: NETransparentProxyProvider {
             }
             guard let data = data, !data.isEmpty else { return }
             client.touch()
+            // WP12: one boolean check while the dump is off.
+            if self.trafficDump.isCapturing {
+                let dumpContext = TrafficDumpContext(process: client.displayName,
+                                                     bundleId: client.programKey,
+                                                     destinationHost: key.host,
+                                                     destinationPort: key.port,
+                                                     transport: .udp)
+                self.trafficDump.record(dumpContext, direction: .inbound, payload: data)
+            }
             // The names of a dns answer that went out directly are remembered
             // here as well.
             //
@@ -3296,6 +3619,17 @@ class AppProxyProvider: NETransparentProxyProvider {
                     self.logQUICStopped(process: client.displayName, destination: destHost, rule: client.ruleId)
                     self.teardownUDPClient(client)
                     return
+                }
+
+                // WP12: one boolean check while the dump is off. Both the
+                // proxied and the direct datagrams pass here.
+                if self.trafficDump.isCapturing {
+                    let dumpContext = TrafficDumpContext(process: client.displayName,
+                                                         bundleId: client.programKey,
+                                                         destinationHost: destHost,
+                                                         destinationPort: destPort,
+                                                         transport: .udp)
+                    self.trafficDump.record(dumpContext, direction: .outbound, payload: datagrams[i])
                 }
 
                 // The traffic that the proxy cannot reach goes out directly.
@@ -3443,6 +3777,16 @@ class AppProxyProvider: NETransparentProxyProvider {
                 for client in sockets {
                     client.touch()
 
+                    // WP12: one boolean check while the dump is off.
+                    if self.trafficDump.isCapturing {
+                        let dumpContext = TrafficDumpContext(process: client.displayName,
+                                                             bundleId: client.programKey,
+                                                             destinationHost: destHost,
+                                                             destinationPort: destPort,
+                                                             transport: .udp)
+                        self.trafficDump.record(dumpContext, direction: .inbound, payload: payload)
+                    }
+
                     let id = ObjectIdentifier(client.flow)
                     var batch = batches[id] ?? (client: client, payloads: [], endpoints: [])
                     batch.payloads.append(payload)
@@ -3576,21 +3920,41 @@ class AppProxyProvider: NETransparentProxyProvider {
     // A proxy server that refuses the authentication it was offered makes the
     // whole chain walk again without the id: the walk uses one connection, so
     // a hop that is in the middle of it cannot be asked again on its own.
-    private func proxyTCPFlow(_ flow: NEAppProxyTCPFlow, destination originalDestination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], appIdentity: ProxyAppIdentity.Payload?, matchedName: String? = nil, allowAppIdRetry: Bool = true) {
+    private func proxyTCPFlow(_ flow: NEAppProxyTCPFlow, destination originalDestination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], appIdentity: ProxyAppIdentity.Payload?, matchedName: String? = nil, bundleId: String = "", ruleID: String? = nil, allowAppIdRetry: Bool = true, outboundInterface: String? = nil) {
         guard let first = hops.first else {
             log("A chain has no proxy in it", level: "ERROR")
             flow.closeReadWithError(FlowFailure.refused)
             flow.closeWriteWithError(FlowFailure.refused)
             return
         }
-        let proxyConnection = makeUpstreamConnection(host: first.config.host, port: String(first.config.port))
+        guard let proxyConnection = makeUpstreamConnection(host: first.config.host, port: String(first.config.port),
+                                                           tls: first.config.tlsConfig,
+                                                           outboundInterface: outboundInterface) else {
+            // WP13a: the interface named by the rule is not there. The line
+            // about it was written once by makeUpstreamConnection, and the
+            // flow is closed with an error so the application knows it did
+            // not connect.
+            flow.closeReadWithError(FlowFailure.refused)
+            flow.closeWriteWithError(FlowFailure.refused)
+            return
+        }
         armHandshakeTimeout(flow: flow, connection: proxyConnection)
         // remember what this flow is, so the relay can register it as a live connection later
         setFlowDescriptor(FlowDescriptor(process: process, destination: displayDestination, port: port, proxy: chainLabel(hops)), for: proxyConnection)
+        // WP12: the flow metadata the dump records while it is on. The
+        // address is kept beside the display name only when the two differ.
+        setTrafficDumpContext(TrafficDumpContext(
+            process: process,
+            bundleId: bundleId,
+            destinationHost: displayDestination,
+            destinationIP: originalDestination == displayDestination ? nil : originalDestination,
+            destinationPort: port,
+            transport: .tcp,
+            ruleID: ruleID), for: proxyConnection)
         // the proxy server does not want the authentication the id needs, so the walk
         // starts again without it. it happens once: the second refusal ends the flow.
         let onAuthRefused: ((UpstreamConnection) -> Void)? = allowAppIdRetry ? { [weak self] connection in
-            self?.retryChainWithoutAppId(flow, connection: connection, destination: originalDestination, displayDestination: displayDestination, port: port, process: process, hops: hops, matchedName: matchedName)
+            self?.retryChainWithoutAppId(flow, connection: connection, destination: originalDestination, displayDestination: displayDestination, port: port, process: process, hops: hops, matchedName: matchedName, bundleId: bundleId, ruleID: ruleID, outboundInterface: outboundInterface)
         } : nil
         connectHop(flow: flow, proxyConnection: proxyConnection, hops: hops, index: 0, destination: originalDestination, port: port, appIdentity: appIdentity, matchedName: matchedName, onAuthRefused: onAuthRefused)
     }
@@ -3599,12 +3963,12 @@ class AppProxyProvider: NETransparentProxyProvider {
     //
     // The connection that was refused is given up, but the flow stays open: the new
     // walk needs it, and it uses a connection of its own.
-    private func retryChainWithoutAppId(_ flow: NEAppProxyTCPFlow, connection: UpstreamConnection, destination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], matchedName: String? = nil) {
+    private func retryChainWithoutAppId(_ flow: NEAppProxyTCPFlow, connection: UpstreamConnection, destination: String, displayDestination: String, port: UInt16, process: String, hops: [ChainHop], matchedName: String? = nil, bundleId: String = "", ruleID: String? = nil, outboundInterface: String? = nil) {
         abandonConnection(connection)
         let withoutId = hops.map { hop in
             ChainHop(id: hop.id, config: hop.config, sendAppId: false)
         }
-        proxyTCPFlow(flow, destination: destination, displayDestination: displayDestination, port: port, process: process, hops: withoutId, appIdentity: nil, matchedName: matchedName, allowAppIdRetry: false)
+        proxyTCPFlow(flow, destination: destination, displayDestination: displayDestination, port: port, process: process, hops: withoutId, appIdentity: nil, matchedName: matchedName, bundleId: bundleId, ruleID: ruleID, allowAppIdRetry: false, outboundInterface: outboundInterface)
     }
 
     // The connection is given up, but the flow it belongs to stays open.
@@ -3678,13 +4042,38 @@ class AppProxyProvider: NETransparentProxyProvider {
         // and the flow knows which application it belongs to
         let identity = hop.sendAppId ? appIdentity : nil
 
+        // WP10b: a method the extension data path cannot perform, or a bad
+        // authentication shape, is refused here. It is never downgraded to
+        // Basic without saying so.
+        if let authProblem = config.authProblem {
+            log("\(proxyIdLabel(hop.id)): \(authProblem)", level: "ERROR")
+            closeRelay(flow, proxyConnection, error: FlowFailure.refused)
+            return
+        }
+
+        // WP10b: an explicit `none` method never offers the stored credentials.
+        let sendsCredentials = config.auth?.method != ProfileSchema.ProxyAuth.Method.none
+        let socksUsername = sendsCredentials ? config.username : nil
+        let socksPassword = sendsCredentials ? config.password : nil
+
         switch config.type.lowercased() {
         case "socks5":
-            handleSOCKS5Proxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: config.username, password: config.password, appIdentity: identity, onAuthRefused: onAuthRefused, onEstablished: onEstablished)
+            handleSOCKS5Proxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: socksUsername, password: socksPassword, appIdentity: identity, onAuthRefused: onAuthRefused, onEstablished: onEstablished)
         case "socks4":
-            handleSOCKS4Proxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: config.username, appIdentity: identity, onAuthRefused: onAuthRefused, onEstablished: onEstablished)
+            handleSOCKS4Proxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: socksUsername, appIdentity: identity, onAuthRefused: onAuthRefused, onEstablished: onEstablished)
         case "http":
-            handleHTTPProxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: config.username, password: config.password, appIdentity: identity, onEstablished: onEstablished)
+            handleHTTPProxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: config.username, password: config.password, appIdentity: identity, auth: config.auth, proxyId: hop.id, onEstablished: onEstablished)
+        case "https":
+            // The TLS session belongs to the first connection. An https proxy
+            // as the last hop of a multi-hop chain would need TLS inside the
+            // tunnel of another proxy, which this connection cannot upgrade
+            // to; it is refused instead of sending the CONNECT in clear.
+            guard index == 0, hops.count == 1 else {
+                log("HTTPS proxy \(proxyIdLabel(hop.id)) cannot be the last hop of a chain: TLS inside another proxy's tunnel is not supported, the connection is refused", level: "ERROR")
+                closeRelay(flow, proxyConnection, error: FlowFailure.refused)
+                return
+            }
+            handleHTTPProxy(clientFlow: flow, proxyConnection: proxyConnection, destination: targetHost, port: targetPort, username: config.username, password: config.password, appIdentity: identity, auth: config.auth, proxyId: hop.id, onEstablished: onEstablished)
         default:
             log("unsupported proxy type: \(config.type)", level: "ERROR")
             flow.closeReadWithError(FlowFailure.refused)
@@ -3919,13 +4308,16 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
     }
     
-    private func handleHTTPProxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: UpstreamConnection, destination: String, port: UInt16, username: String?, password: String?, appIdentity: ProxyAppIdentity.Payload?, onEstablished: ((Data?) -> Void)? = nil) {
+    private func handleHTTPProxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: UpstreamConnection, destination: String, port: UInt16, username: String?, password: String?, appIdentity: ProxyAppIdentity.Payload?, auth: ProfileSchema.ProxyAuth? = nil, proxyId: String = "", onEstablished: ((Data?) -> Void)? = nil) {
         // ipv6 literals must be bracketed in the request line and Host header
         let host = IPv6Address(destination) != nil ? "[\(destination)]" : destination
         var request = "CONNECT \(host):\(port) HTTP/1.1\r\n"
         request += "Host: \(host):\(port)\r\n"
 
-        if let username = username, let password = password {
+        // WP10b: an explicit `none` sends no credentials; a nil (old profile)
+        // or `basic` keeps the old Basic behavior.
+        let sendsBasic = auth?.method != ProfileSchema.ProxyAuth.Method.none
+        if sendsBasic, let username = username, let password = password {
             let credentials = "\(username):\(password)"
             if let credData = credentials.data(using: .utf8) {
                 let base64Creds = credData.base64EncodedString()
@@ -3966,7 +4358,14 @@ class AppProxyProvider: NETransparentProxyProvider {
                         self.relayData(clientFlow: clientFlow, proxyConnection: proxyConnection, initialData: leftover)
                     }
                 } else {
-                    self.log("HTTP CONNECT failed: \(detail)", level: "ERROR")
+                    // WP10b: a 401/407 is diagnosable and names the proxy by
+                    // its id, never by its address or by a credential.
+                    if status == 407 || status == 401 {
+                        let methodName = auth?.method.rawValue ?? "basic"
+                        self.log("HTTP CONNECT authentication failed for \(self.proxyIdLabel(proxyId)): \(methodName) method (\(detail))", level: "ERROR")
+                    } else {
+                        self.log("HTTP CONNECT failed: \(detail)", level: "ERROR")
+                    }
                     self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.http(status))
                 }
             }
@@ -3988,6 +4387,10 @@ class AppProxyProvider: NETransparentProxyProvider {
             // bytes the proxy sent right behind its reply are the start of the
             // server's data, deliver them before the normal relay takes over
             if let initial = initialData, !initial.isEmpty {
+                // WP12: one boolean check while the dump is off.
+                if self?.trafficDump.isCapturing == true {
+                    self?.captureTrafficDump(proxyConnection, direction: .inbound, payload: initial)
+                }
                 clientFlow.write(initial) { [weak self] error in
                     if let error = error {
                         self?.log("Client write error: \(error.localizedDescription)", level: "ERROR")
@@ -4028,6 +4431,12 @@ class AppProxyProvider: NETransparentProxyProvider {
                 return
             }
 
+            // WP12: one boolean check while the dump is off; the payload is
+            // not read or copied unless the dump asked for it.
+            if self?.trafficDump.isCapturing == true {
+                self?.captureTrafficDump(proxyConnection, direction: .outbound, payload: data)
+            }
+
             proxyConnection.write(data) { error in
                 if let error = error {
                     self?.log("Proxy write error: \(error.localizedDescription)", level: "ERROR")
@@ -4054,6 +4463,11 @@ class AppProxyProvider: NETransparentProxyProvider {
             guard let data = data, !data.isEmpty else {
                 self?.closeRelay(clientFlow, proxyConnection)
                 return
+            }
+            
+            // WP12: one boolean check while the dump is off.
+            if self?.trafficDump.isCapturing == true {
+                self?.captureTrafficDump(proxyConnection, direction: .inbound, payload: data)
             }
             
             clientFlow.write(data) { error in

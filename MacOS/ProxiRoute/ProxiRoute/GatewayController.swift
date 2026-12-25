@@ -156,6 +156,13 @@ final class GatewayController: ObservableObject {
     // extension reads them.
     var routeOptions = GatewayRouting.Options()
 
+    // WP05: who may use this machine as a gateway.
+    //
+    // It is a setting of the machine and not of a profile, and it is kept
+    // in a place of its own: the routing options keep their shape and the
+    // policy goes with the rules of the filter and with the plane.
+    private(set) var accessPolicy = GatewayAccessPolicyStore.load()
+
     // The proxies that the helper has taken in.
     //
     // The filter of the machine has to leave the traffic to those proxies
@@ -231,6 +238,10 @@ final class GatewayController: ObservableObject {
         // went: a question that was answered by the network and a question
         // that was answered by the app have to be told apart.
         GatewayDNSChannel.logHandler = dataPlane.logHandler
+        // WP08: the connection limits of the clients of the gateway. They
+        // are a setting of the machine and are read when the gateway is made,
+        // the same way the access policy is.
+        dataPlane.updateClientLimits(GatewayClientLimitsStore.load())
         // A datagram that goes out in plain text is said as well: the names
         // of the terminals must not leave the machine in plain text, and a
         // person in front of the app has to see it when one does.
@@ -343,6 +354,78 @@ final class GatewayController: ObservableObject {
         GatewayDNSChannel.apply(policy: policy, proxies: committedProxies)
     }
 
+    // WP05: the access policy of the gateway changed.
+    //
+    // An invalid policy is refused and the policy in force stays as it is.
+    // A policy that denies a client needs a helper that can enforce it: a
+    // helper that does not say that it can is refused with words that say
+    // what to do, and the old policy stays. When the gateway is on and the
+    // program is carrying the traffic, the rules of the filter are put in
+    // place again with the new policy; the policy of the second line in the
+    // app goes in at once as well.
+    func updateAccessPolicy(_ policy: GatewayAccessControl) {
+        let errors = policy.validationErrors()
+        guard errors.isEmpty else {
+            let reason = errors.joined(separator: "; ")
+            status = L10n.f("The access control policy is not valid: %@", reason)
+            log("The access control policy of the gateway is not valid: \(reason)", level: "ERROR")
+            return
+        }
+        if GatewayProtocol.policyNeedsEnforcement(policy) {
+            let answer = GatewayHelperClient.status()
+            guard answer.ok, GatewayProtocol.helperSupportsAccessControl(answer.response) else {
+                status = L10n.t("The helper that is on this machine cannot enforce the access control policy. Update the helper before turning the gateway on with a policy that denies clients.")
+                log("The access control policy of the gateway was not changed: the helper cannot enforce it", level: "ERROR")
+                return
+            }
+        }
+        let changed = policy != accessPolicy
+        accessPolicy = policy
+        GatewayAccessPolicyStore.save(policy)
+        dataPlane.updateAccessPolicy(policy)
+        guard isEnabled else { return }
+        guard localGatewayIsUp else {
+            apply()
+            return
+        }
+        guard changed else { return }
+        // A change of the policy is put in place at once and not on the
+        // next round of the throttle: a person who turned a client away
+        // expects the next connection to be turned away.
+        lastReapply = Date.distantPast
+        rulesDistrustedUntil = Date.distantPast
+        if !reapplyRules() && GatewayProtocol.policyNeedsEnforcement(policy) {
+            // The policy could not be put in place. A gateway that keeps
+            // carrying the traffic of the clients without the policy of now
+            // is worse than a gateway that is off.
+            log("The access control policy could not be put in place; the gateway is turned off", level: "ERROR")
+            isEnabled = false
+        }
+    }
+
+    // WP08: the connection limits of the clients of the gateway changed.
+    //
+    // A limit is a setting of the machine and not of a profile, and it goes
+    // in at once: the plane checks it on every connection and every new flow
+    // of datagrams. The connections that are already open keep the place
+    // they took, and the next connection of a client that is over its limit
+    // is turned away.
+    func updateClientLimits(_ limits: [GatewayClientLimit]) {
+        GatewayClientLimitsStore.save(limits)
+        dataPlane.updateClientLimits(limits)
+        log("The client limits of the gateway were saved", level: "INFO")
+    }
+
+    // WP08: the labels of the clients of the gateway changed.
+    //
+    // A label is shown next to the address of the client and is read where
+    // the address is shown and when a client is turned away by its limit; no
+    // traffic goes by it, so nothing of the gateway has to be started again.
+    func updateClientNames(_ names: [String: String]) {
+        GatewayClientNamesStore.save(names)
+        log("The client labels of the gateway were saved", level: "INFO")
+    }
+
     // The rules of the app changed, and the gateway mode is on.
     //
     // The traffic of the terminals of the network goes by the rules of the app,
@@ -445,6 +528,35 @@ final class GatewayController: ObservableObject {
             return
         }
 
+        // WP05: the access policy is checked before anything of the machine
+        // is touched. A policy that is not valid is refused whole, and a
+        // policy that denies a client is only asked for when the helper says
+        // that it can enforce it: an old helper ignores the field it does
+        // not know, and that silence must not be taken for a policy in force.
+        let policyErrors = accessPolicy.validationErrors()
+        guard policyErrors.isEmpty else {
+            let message = L10n.f("The access control policy is not valid: %@", policyErrors.joined(separator: "; "))
+            log("The gateway mode could not be turned on: the access control policy is not valid", level: "ERROR")
+            // The switch goes off first: its didSet calls stop(), and stop()
+            // writes its own status. The reason is written after it, so that
+            // the window says why the gateway did not come up.
+            isRunning = false
+            isEnabled = false
+            status = message
+            return
+        }
+        if GatewayProtocol.policyNeedsEnforcement(accessPolicy) {
+            let answer = GatewayHelperClient.status()
+            guard answer.ok, GatewayProtocol.helperSupportsAccessControl(answer.response) else {
+                let message = L10n.t("The helper that is on this machine cannot enforce the access control policy. Update the helper before turning the gateway on with a policy that denies clients.")
+                log("The gateway mode could not be turned on: the helper cannot enforce the access control policy", level: "ERROR")
+                isRunning = false
+                isEnabled = false
+                status = message
+                return
+            }
+        }
+
         let name = interface.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else {
             status = L10n.t("The gateway mode needs an interface: the network card the other terminals reach this machine through.")
@@ -503,6 +615,10 @@ final class GatewayController: ObservableObject {
         // table, and the filter of the machine does not know the new table
         // yet.
         dataPlane.stop()
+        // The policy of the clients goes in with the configuration: the
+        // second line of admission in the app has to know who may come in
+        // before the first connection is taken.
+        dataPlane.updateAccessPolicy(accessPolicy)
         // The clients are given the address they were given again: nobody
         // waits on that address any more, and a client that is given an
         // address where nobody waits has no internet at all.
@@ -627,7 +743,11 @@ final class GatewayController: ObservableObject {
             // It is said now, and not when the port was bound: a client that
             // is given the address of this machine while nobody waits on the
             // port has no internet at all.
-            GatewayDNS.giveAddressToClients(redirectAddress)
+            // WP14: the clients of both families are given the address the
+            // app waits on for their family. The ipv6 address is nil when
+            // the app does not wait on one, and then the ipv6 clients fall
+            // back to the ipv4 addresses they are given.
+            GatewayDNS.giveAddressesToClients(redirectAddress, dataPlane.boundAddressV6)
             status = L10n.f("The gateway mode is on: the traffic of the network comes in through %@.", name)
             // The address is said as well: the gateway is on an address of this
             // machine, and a person who wonders why the traffic of the clients
@@ -695,7 +815,32 @@ final class GatewayController: ObservableObject {
         // of the filter in the machine, and nobody knows it.
         theFilterMayStillHaveTheRules = true
         let result = GatewayHelperClient.enable(interface: name, redirectPort: GatewayDataPlane.redirectPort,
-                                                redirectAddress: redirectAddress, proxyHosts: proxyHosts)
+                                                redirectAddress: redirectAddress,
+                                                redirectAddressV6: dataPlane.boundAddressV6,
+                                                proxyHosts: proxyHosts,
+                                                accessPolicy: accessPolicy)
+        // WP14: the app waits on an ipv6 address of the card, and a helper
+        // that does not speak the ipv6 language would leave the ipv6 traffic
+        // of the clients outside the rules of the gateway. That silence must
+        // not be taken for a gateway that carries ipv6, so the gateway does
+        // not come up on such a helper.
+        if result.ok, let v6 = dataPlane.boundAddressV6, !v6.isEmpty,
+           result.response.supportsIPv6 != true {
+            let message = L10n.t("The helper that is on this machine cannot carry the ipv6 traffic of the clients. Update the helper before turning the gateway on with an ipv6 address.")
+            return GatewayHelperClient.Result(response: GatewayProtocol.Response.failure(message: message),
+                                              failure: message)
+        }
+        // WP05: a helper that says that it took the rules must also say that
+        // it armed them with the policy of now. A helper that does not say
+        // so has not enforced the policy, and the gateway does not come up
+        // on a promise that was not kept.
+        if result.ok,
+           GatewayProtocol.policyNeedsEnforcement(accessPolicy),
+           !GatewayProtocol.helperAppliesPolicy(result.response, policy: accessPolicy) {
+            let message = L10n.t("The helper answered but does not say that it applied the access control policy. The gateway did not come up.")
+            return GatewayHelperClient.Result(response: GatewayProtocol.Response.failure(message: message),
+                                              failure: message)
+        }
         return result
     }
 
@@ -940,6 +1085,19 @@ final class GatewayController: ObservableObject {
         // The helper is asked whether the rules are really in the filter, and
         // the rules are put in place again when they are not.
         let rulesOn = response.rulesInPlace ?? true
+        // WP05: the rules being in the filter is not enough: they have to be
+        // the rules of the policy of now. A helper that speaks the access
+        // control language says which policy its rules carry. A helper that
+        // does not speak it is only acceptable while the policy does not
+        // change who may come in.
+        let policyInPlace: Bool
+        if GatewayProtocol.policyNeedsEnforcement(accessPolicy) {
+            policyInPlace = GatewayProtocol.helperAppliesPolicy(response, policy: accessPolicy)
+        } else if GatewayProtocol.helperSupportsAccessControl(response) {
+            policyInPlace = response.accessPolicyFingerprint == GatewayProtocol.accessPolicyFingerprint(accessPolicy)
+        } else {
+            policyInPlace = true
+        }
         // The gateway is on when the traffic of the clients comes in through
         // the port of this machine, and that port has to be waited on, and
         // the rules of the filter have to point at it, and the filter and
@@ -956,6 +1114,7 @@ final class GatewayController: ObservableObject {
             && filterOn
             && forwardingOn
             && rulesOn
+            && policyInPlace
             && theRulesPointWhereTheProgramWaits(response)
         if enabled != isRunning {
             isRunning = enabled
@@ -990,7 +1149,7 @@ final class GatewayController: ObservableObject {
     // has no internet either.
     private func publishTheAddressToTheClients(_ address: String) {
         guard localGatewayIsUp, listeningAddress == address else { return }
-        GatewayDNS.giveAddressToClients(address)
+        GatewayDNS.giveAddressesToClients(address, dataPlane.boundAddressV6)
     }
 
     // Whether the rules of the filter point at the place the program waits on.
@@ -1185,26 +1344,27 @@ final class GatewayController: ObservableObject {
     // How long the answer of the filter is not believed after it has lied.
     static let rulesDistrustFor: TimeInterval = 1800
 
-    private func reapplyRules() {
+    @discardableResult
+    private func reapplyRules() -> Bool {
         let now = Date()
-        guard now.timeIntervalSince(lastReapply) > 10 else { return }
+        guard now.timeIntervalSince(lastReapply) > 10 else { return false }
         // the answer of the filter is not believed for now
-        guard now >= rulesDistrustedUntil else { return }
+        guard now >= rulesDistrustedUntil else { return false }
         lastReapply = now
 
         let name = interface.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return }
+        guard !name.isEmpty else { return false }
         // The rules of the filter are only put in place again when the
         // program that carries the traffic is really waiting on the address
         // they are going to point at: a filter that points at a port where
         // nobody waits sends the traffic of the clients nowhere.
-        guard localGatewayIsUp, let listening = listeningAddress else { return }
+        guard localGatewayIsUp, let listening = listeningAddress else { return false }
         // The address has to be an address of the card. An address that is
         // not there any more is not one the clients can reach, and the move
         // that follows the address of the machine is the one that has to
         // come first.
         let addressesOnCard = LocalAddresses.all().filter { $0.name == name }.map { $0.address }
-        guard addressesOnCard.contains(listening) else { return }
+        guard addressesOnCard.contains(listening) else { return false }
         let redirectAddress = listening
 
         // The rules of the filter are put in place again with the proxies that
@@ -1225,6 +1385,7 @@ final class GatewayController: ObservableObject {
             if !inPlace {
                 log("The filter does not say that the rules of the gateway are in it, although they have just been put in place. It is not asked again for a while.", level: "WARN")
             }
+            return true
         } else {
             log("The rules of the gateway could not be put in place again: \(result.message)", level: "ERROR")
             // The window says why the gateway is not there.
@@ -1234,6 +1395,7 @@ final class GatewayController: ObservableObject {
             // sees that the clients have no network, and the reason is in a
             // log that nobody reads.
             status = L10n.f("The gateway mode could not be turned on: %@", result.message)
+            return false
         }
     }
 

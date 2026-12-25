@@ -150,6 +150,14 @@ struct ProxyEndpoint: Equatable {
     let port: Int
     let username: String?
     let password: String?
+    // WP10a: the TLS shape of an https proxy. nil keeps the old shape of the
+    // http, socks5 and socks4 proxies unchanged.
+    var tls: ProfileSchema.ProxyTLS? = nil
+    // WP10b: the authentication method of the proxy. nil keeps the old Basic
+    // behavior of the http, socks5 and socks4 proxies.
+    var auth: ProfileSchema.ProxyAuth? = nil
+    // WP10b: a non-secret display label of the authentication.
+    var authLabel: String? = nil
 
     var label: String { "\(type.uppercased()) \(host):\(port)" }
 }
@@ -167,19 +175,30 @@ struct EngineRule: Equatable {
     let enabled: Bool
     // "TCP", "UDP" or "BOTH"
     let protocolMode: String
+    // WP08: the client conditions of a rule from the gateway or the proxy
+    // server (addresses, subnets, MACs). Nothing means every client.
+    let clientMatch: ProfileSchema.RuleClientMatch?
+    // WP13a: the interface the traffic of this rule has to leave through.
+    // Nothing means the rule does not choose one, and the global option (or
+    // the system route) decides.
+    let outboundInterface: String?
 
     init(action: String,
          hosts: [String] = [],
          ports: [String] = [],
          hasProgram: Bool = false,
          enabled: Bool = true,
-         protocolMode: String = "BOTH") {
+         protocolMode: String = "BOTH",
+         clientMatch: ProfileSchema.RuleClientMatch? = nil,
+         outboundInterface: String? = nil) {
         self.action = action
         self.hosts = hosts
         self.ports = ports
         self.hasProgram = hasProgram
         self.enabled = enabled
         self.protocolMode = protocolMode
+        self.clientMatch = clientMatch
+        self.outboundInterface = RuleInterface.name(outboundInterface)
     }
 
     // does the rule speak about this protocol
@@ -198,6 +217,41 @@ struct EngineRule: Equatable {
     // does the rule speak about this port
     func speaksAbout(port: Int) -> Bool {
         ports.isEmpty || ports.contains { EngineRule.port($0, matches: port) }
+    }
+
+    // does the rule speak about this client
+    //
+    // The traffic of this machine has no client identity: the rule is about
+    // the machine, and the client conditions do not apply to it. A client
+    // that has no MAC never matches a rule that names a MAC: a MAC is never
+    // taken for a program name or a host name.
+    func speaksAbout(clientAddress: String?, mac clientMAC: String? = nil) -> Bool {
+        guard let match = clientMatch, !match.isEmpty else { return true }
+        guard let clientAddress, !clientAddress.isEmpty else { return true }
+        if !match.addresses.isEmpty {
+            let client = AccessClientRule.normalizeCIDR(clientAddress)
+            let hit = match.addresses.contains { raw in
+                guard !raw.contains("/"),
+                      let rule = AccessClientRule(cidr: raw).normalized,
+                      let client else { return false }
+                return rule.cidr == client
+            }
+            if !hit { return false }
+        }
+        if !match.subnets.isEmpty {
+            let hit = match.subnets.contains { raw in
+                AccessClientRule(cidr: raw).matches(ip: clientAddress)
+            }
+            if !hit { return false }
+        }
+        if !match.macs.isEmpty {
+            guard let clientMAC, let client = AccessClientRule.normalizeMAC(clientMAC) else { return false }
+            let hit = match.macs.contains { raw in
+                AccessClientRule.normalizeMAC(raw) == client
+            }
+            if !hit { return false }
+        }
+        return true
     }
 
     // does the rule speak about this flow at all
@@ -314,11 +368,17 @@ struct RuleDecision: Equatable {
     let action: String?
     // why the traffic did not go where the rule said
     let note: String?
+    // WP13a: the interface the deciding rule named, when it named one.
+    // Nothing means the rule did not choose one; the caller then applies
+    // the global outbound interface if it has one.
+    let outboundInterface: String?
 
-    init(upstream: RuleUpstream, action: String? = nil, note: String? = nil) {
+    init(upstream: RuleUpstream, action: String? = nil, note: String? = nil,
+         outboundInterface: String? = nil) {
         self.upstream = upstream
         self.action = action
         self.note = note
+        self.outboundInterface = RuleInterface.name(outboundInterface)
     }
 }
 
@@ -346,33 +406,42 @@ enum ProxyRuleEngine {
     static func decide(rules: [EngineRule],
                        target: FlowTarget,
                        proxies: [ProxyEndpoint],
-                       chains: [String: [String]]) -> RuleDecision {
+                       chains: [String: [String]],
+                       clientAddress: String? = nil,
+                       clientMAC: String? = nil) -> RuleDecision {
         for rule in rules {
             guard rule.enabled else { continue }
             // a rule that names a program is about this machine, not about
             // a client
             if rule.hasProgram { continue }
+            guard rule.speaksAbout(clientAddress: clientAddress, mac: clientMAC) else { continue }
             guard rule.speaksAbout(target) else { continue }
 
             let action = rule.action
+            let interface = rule.outboundInterface
             if action == "DIRECT" {
-                return RuleDecision(upstream: .direct, action: action)
+                return RuleDecision(upstream: .direct, action: action,
+                                    outboundInterface: interface)
             }
             if action == "BLOCK" {
-                return RuleDecision(upstream: .blocked, action: action)
+                return RuleDecision(upstream: .blocked, action: action,
+                                    outboundInterface: interface)
             }
             if let chainId = chainId(from: action) {
                 return decideChain(chainId: chainId, action: action, target: target,
-                                   proxies: proxies, chains: chains)
+                                   proxies: proxies, chains: chains,
+                                   outboundInterface: interface)
             }
             if let endpoint = proxies.first(where: { $0.id == action }) {
-                return RuleDecision(upstream: .proxy(endpoint), action: action)
+                return RuleDecision(upstream: .proxy(endpoint), action: action,
+                                    outboundInterface: interface)
             }
             // the rule points at a proxy that is not in the list any more.
             // the traffic still goes out, but it says so instead of going
             // out quietly.
             return RuleDecision(upstream: .direct, action: action,
-                                note: "The proxy \(action) is not in the list, the traffic goes straight out")
+                                note: "The proxy \(action) is not in the list, the traffic goes straight out",
+                                outboundInterface: interface)
         }
         return RuleDecision(upstream: .direct)
     }
@@ -384,40 +453,47 @@ enum ProxyRuleEngine {
                                      action: String,
                                      target: FlowTarget,
                                      proxies: [ProxyEndpoint],
-                                     chains: [String: [String]]) -> RuleDecision {
+                                     chains: [String: [String]],
+                                     outboundInterface: String? = nil) -> RuleDecision {
         let ids = chains[chainId] ?? []
         if ids.isEmpty {
             return RuleDecision(upstream: .direct, action: action,
-                                note: "The chain \(action) has no proxy in it, the traffic goes straight out")
+                                note: "The chain \(action) has no proxy in it, the traffic goes straight out",
+                                outboundInterface: outboundInterface)
         }
         // udp cannot walk a chain: only a socks5 proxy can carry it, and a
         // chain of several proxies cannot be asked to carry a datagram
         if target.transport == .udp {
             return RuleDecision(upstream: .direct, action: action,
-                                note: "UDP cannot walk a chain, the traffic goes straight out")
+                                note: "UDP cannot walk a chain, the traffic goes straight out",
+                                outboundInterface: outboundInterface)
         }
         var hops: [ProxyEndpoint] = []
         for id in ids {
             guard let endpoint = proxies.first(where: { $0.id == id }) else {
                 return RuleDecision(upstream: .direct, action: action,
-                                    note: "A proxy of the chain \(action) is not in the list, the traffic goes straight out")
+                                    note: "A proxy of the chain \(action) is not in the list, the traffic goes straight out",
+                                    outboundInterface: outboundInterface)
             }
             hops.append(endpoint)
         }
         let problems = chainProblems(hops)
         if !problems.isEmpty {
             return RuleDecision(upstream: .direct, action: action,
-                                note: "The chain \(action) cannot work: \(problems.joined(separator: "; ")). The traffic goes straight out.")
+                                note: "The chain \(action) cannot work: \(problems.joined(separator: "; ")). The traffic goes straight out.",
+                                outboundInterface: outboundInterface)
         }
-        return RuleDecision(upstream: .chain(hops), action: action)
+        return RuleDecision(upstream: .chain(hops), action: action,
+                            outboundInterface: outboundInterface)
     }
 
     // What is wrong with a chain of these proxies.
     //
-    // The types are checked because an http proxy cannot be a hop in the
-    // middle: it opens a tunnel with a CONNECT, and the reply can leave
-    // bytes behind that the next handshake would read as its own answer.
-    // The extension checks the same things (ChainPlan in the extension).
+    // The types are checked because an http or https proxy cannot be a hop
+    // in the middle: it opens a tunnel with a CONNECT, and the reply can
+    // leave bytes behind that the next handshake would read as its own
+    // answer. The extension checks the same things (ChainPlan in the
+    // extension).
     static func chainProblems(_ hops: [ProxyEndpoint]) -> [String] {
         var out: [String] = []
         if hops.isEmpty {
@@ -430,13 +506,13 @@ enum ProxyRuleEngine {
                 out.append("proxy \(i + 1) of the chain does not exist")
                 continue
             }
-            if type != "socks5" && type != "socks4" && type != "http" {
-                out.append("proxy \(i + 1) of the chain has the type '\(type)', it must be socks5, socks4 or http")
+            if type != "socks5" && type != "socks4" && type != "http" && type != "https" {
+                out.append("proxy \(i + 1) of the chain has the type '\(type)', it must be socks5, socks4, http or https")
                 continue
             }
-            // only the last hop may be an http proxy
-            if type == "http" && i != hops.count - 1 {
-                out.append("proxy \(i + 1) of the chain is an http proxy, only the last proxy of a chain may be one")
+            // only the last hop may be an http or https proxy
+            if (type == "http" || type == "https") && i != hops.count - 1 {
+                out.append("proxy \(i + 1) of the chain is an http or https proxy, only the last proxy of a chain may be one")
             }
         }
         for i in 1..<hops.count where hops[i].id == hops[i - 1].id {

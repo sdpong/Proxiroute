@@ -132,17 +132,93 @@ enum ProxySocket {
     // MARK: - HTTP CONNECT
 
     static func httpConnect(_ fd: Int32, host: String, port: Int, username: String?, password: String?) -> (Bool, String) {
-        let target = host.contains(":") ? "[\(host)]" : host
-        var req = "CONNECT \(target):\(port) HTTP/1.1\r\nHost: \(target):\(port)\r\n"
-        if let u = username, let p = password {
-            let cred = Data("\(u):\(p)".utf8).base64EncodedString()
-            req += "Proxy-Authorization: Basic \(cred)\r\n"
-        }
-        req += "\r\n"
-        guard sendAll(fd, Array(req.utf8)) else { return (false, "write failed") }
+        let request = ProxyHTTPConnect.request(host: host, port: port, username: username, password: password)
+        guard sendAll(fd, Array(request)) else { return (false, "write failed") }
         let response = String(bytes: recvBytes(fd, 1024), encoding: .utf8) ?? ""
         let firstLine = response.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init) ?? "no response"
         return (response.contains(" 200"), firstLine)
+    }
+
+    // The CONNECT of an https proxy goes through the TLS session, not the
+    // socket directly.
+    static func httpConnect(_ connection: ProxyTLS.Connection, host: String, port: Int, username: String?, password: String?) -> (Bool, String) {
+        return connection.httpConnect(host: host, port: port, username: username, password: password)
+    }
+
+    // WP10b: the CONNECT with the configured proxy authentication (Basic,
+    // Digest, NTLM or Negotiate). A 407/401 runs the next round of the same
+    // method; it never falls back to another method. The reason of a failure
+    // is redacted before it is returned.
+    static func httpConnect(_ fd: Int32, host: String, port: Int, exchange: ProxyAuthExchange) -> (Bool, String) {
+        return httpConnectLoop(host: host, port: port, exchange: exchange,
+                               send: { sendAll(fd, Array($0)) },
+                               readHead: { recvHead(fd) })
+    }
+
+    static func httpConnect(_ connection: ProxyTLS.Connection, host: String, port: Int, exchange: ProxyAuthExchange) -> (Bool, String) {
+        return httpConnectLoop(host: host, port: port, exchange: exchange,
+                               send: { connection.write($0) },
+                               readHead: { connection.readUntil(Data("\r\n\r\n".utf8)) })
+    }
+
+    private static func httpConnectLoop(host: String, port: Int, exchange: ProxyAuthExchange,
+                                        send: (Data) -> Bool, readHead: () -> Data?) -> (Bool, String) {
+        var header: String?
+        do {
+            header = try exchange.initialHeader()
+        } catch let failure as ProxyAuthFailure {
+            return (false, exchange.redact(failure.message))
+        } catch {
+            return (false, "proxy authentication failed")
+        }
+        var rounds = 0
+        while rounds < 4 {
+            let request = ProxyHTTPConnect.request(host: host, port: port, username: nil,
+                                                   password: nil, authorization: header)
+            guard send(request) else { return (false, "write failed") }
+            guard let head = readHead(), let parsed = ProxyAuthHTTP.parseHead(head) else {
+                return (false, "no response")
+            }
+            if (200...299).contains(parsed.status) { return (true, parsed.statusLine) }
+            if parsed.status == 407 || parsed.status == 401 {
+                let diagnosis = exchange.diagnose(status: parsed.status,
+                                                  authenticateHeaders: parsed.challengeHeaders)
+                guard diagnosis.retryable else { return (false, diagnosis.redactedDescription) }
+                do {
+                    header = try exchange.nextHeader(authenticateHeaders: parsed.challengeHeaders,
+                                                     status: parsed.status)
+                } catch let failure as ProxyAuthFailure {
+                    return (false, exchange.redact(failure.message))
+                } catch {
+                    return (false, "proxy authentication failed")
+                }
+                rounds += 1
+                continue
+            }
+            return (false, parsed.statusLine)
+        }
+        return (false, "too many proxy authentication rounds")
+    }
+
+    // Reads one HTTP response head up to the empty line. The answer of a
+    // CONNECT proxy arrives before any tunnel bytes, so a bounded read is
+    // enough for the test of a proxy.
+    private static func recvHead(_ fd: Int32, limit: Int = 16384) -> Data? {
+        var out = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while out.count < limit {
+            let n = Darwin.recv(fd, &buffer, buffer.count, 0)
+            if n > 0 {
+                out.append(contentsOf: buffer[0..<n])
+                if out.range(of: Data("\r\n\r\n".utf8)) != nil { return out }
+            } else if n == 0 {
+                return out.isEmpty ? nil : out
+            } else {
+                if errno == EINTR { continue }
+                return out.isEmpty ? nil : out
+            }
+        }
+        return out
     }
 
     // MARK: - the answers

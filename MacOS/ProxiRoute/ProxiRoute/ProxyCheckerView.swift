@@ -11,9 +11,10 @@ struct ProxyCheckerView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model: ProxyCheckerModel
 
-    init(config: ProxiRouteViewModel.ProxyConfig) {
+    init(config: ProxiRouteViewModel.ProxyConfig,
+         askCredentials: ((ProxyAuthPromptRequest, @escaping (ProxyAuthPromptResult) -> Void) -> Void)? = nil) {
         self.config = config
-        _model = StateObject(wrappedValue: ProxyCheckerModel(config: config))
+        _model = StateObject(wrappedValue: ProxyCheckerModel(config: config, askCredentials: askCredentials))
     }
 
     var body: some View {
@@ -58,15 +59,26 @@ final class ProxyCheckerModel: ObservableObject {
     @Published var isRunning = false
 
     private let config: ProxiRouteViewModel.ProxyConfig
+    // WP10b: the non-blocking prompt of the window, asked only when the
+    // configured method needs credentials that are not stored.
+    private let askCredentials: ((ProxyAuthPromptRequest, @escaping (ProxyAuthPromptResult) -> Void) -> Void)?
+    private var authUsername: String?
+    private var authPassword: String?
 
-    init(config: ProxiRouteViewModel.ProxyConfig) {
+    init(config: ProxiRouteViewModel.ProxyConfig,
+         askCredentials: ((ProxyAuthPromptRequest, @escaping (ProxyAuthPromptResult) -> Void) -> Void)? = nil) {
         self.config = config
+        self.askCredentials = askCredentials
+        self.authUsername = config.username
+        self.authPassword = config.password
     }
 
     func run() {
         guard !isRunning else { return }
         isRunning = true
         log = ""
+        authUsername = config.username
+        authPassword = config.password
         let host = targetHost.trimmingCharacters(in: .whitespaces)
         let port = Int(targetPort) ?? 80
         DispatchQueue.global().async {
@@ -85,11 +97,34 @@ final class ProxyCheckerModel: ObservableObject {
         let proxyType = config.type.lowercased()
         let isSocks5 = proxyType == "socks5"
         let isSocks4 = proxyType == "socks4"
-        let hasAuth = config.username != nil && config.password != nil
+        let isHTTPS = proxyType == "https"
+
+        // WP10b: an interactive prompt when the configured method needs
+        // credentials that are not stored. The window is not blocked: this
+        // thread waits for the answer with a bounded timeout.
+        if let auth = config.auth, ProxyAuthPolicy.requiresStoredCredentials(auth.method),
+           (authUsername ?? "").isEmpty || (authPassword ?? "").isEmpty {
+            if let answer = promptForCredentials() {
+                if answer.cancelled {
+                    line("Authentication prompt cancelled.")
+                } else {
+                    authUsername = answer.username ?? authUsername
+                    authPassword = answer.secret ?? authPassword
+                }
+            }
+        }
+        let hasAuth = authUsername != nil && authPassword != nil
 
         line("Proxy:    \(proxyHost):\(proxyPort)")
         line("Protocol: \(config.type.uppercased())")
-        line("Auth:     \(hasAuth ? "yes" : "no")")
+        if isHTTPS {
+            let pinned = config.tls?.normalizedPinnedSHA256.count ?? 0
+            let trust = (config.tls?.trust ?? .system) == .pinned
+            line("TLS:      \(trust ? "pinned (\(pinned) fingerprint(s))" : "system trust")")
+        }
+        let methodName = config.auth?.method.rawValue ?? "basic"
+        let labelText = config.authLabel.map { " [\($0)]" } ?? ""
+        line("Auth:     \(methodName)\(labelText) (\(hasAuth ? "credentials stored" : "no stored credentials"))")
         line("Target:   \(targetHost):\(targetPort)")
         line("")
 
@@ -109,6 +144,7 @@ final class ProxyCheckerModel: ObservableObject {
         // Test 2 - go through the proxy to the target
         line("Test 2: Connection through the proxy server")
         var connected = false
+        var tlsConnection: ProxyTLS.Connection?
         if isSocks5 {
             if socks5Handshake(fd1, hasAuth: hasAuth) {
                 let (ok, reason) = socks5Connect(fd1, host: targetHost, port: targetPort)
@@ -121,6 +157,15 @@ final class ProxyCheckerModel: ObservableObject {
             let (ok, reason) = socks4Connect(fd1, host: targetHost, port: targetPort, username: config.username)
             connected = ok
             if !ok { line("  SOCKS4 CONNECT failed: \(reason)") }
+        } else if isHTTPS {
+            if let tls = ProxyTLS.connect(fd: fd1, host: proxyHost, tls: config.tls, timeout: 5, log: { self.line("  " + $0) }) {
+                tlsConnection = tls
+                let (ok, firstLine) = httpConnectTLS(tls, host: targetHost, port: targetPort)
+                connected = ok
+                if !ok { line("  HTTPS CONNECT failed: \(firstLine)") }
+            } else {
+                line("  TLS handshake or certificate verification failed")
+            }
         } else {
             let (ok, firstLine) = httpConnect(fd1, host: targetHost, port: targetPort)
             connected = ok
@@ -129,8 +174,27 @@ final class ProxyCheckerModel: ObservableObject {
 
         if connected {
             let request = "GET / HTTP/1.0\r\nHost: \(targetHost)\r\nConnection: close\r\n\r\n"
-            _ = sendAll(fd1, Array(request.utf8))
-            let response = String(bytes: recvBytes(fd1, 512), encoding: .utf8) ?? ""
+            let response: String
+            if let tls = tlsConnection {
+                _ = tls.write(Data(request.utf8))
+                var bytes = Data()
+                var reads = 0
+                readLoop: while bytes.count < 512 && reads < 8 {
+                    reads += 1
+                    switch tls.readSome(maxLength: 512) {
+                    case .data(let chunk):
+                        bytes.append(chunk)
+                    case .wouldBlock:
+                        continue
+                    case .closed:
+                        break readLoop
+                    }
+                }
+                response = String(data: bytes, encoding: .utf8) ?? ""
+            } else {
+                _ = sendAll(fd1, Array(request.utf8))
+                response = String(bytes: recvBytes(fd1, 512), encoding: .utf8) ?? ""
+            }
             let status = response.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init) ?? "no response"
             line("  Connection to \(targetHost):\(targetPort) established through the proxy")
             line("  Page loaded: \(status)")
@@ -138,6 +202,7 @@ final class ProxyCheckerModel: ObservableObject {
         } else {
             line("  Test 2 failed")
         }
+        tlsConnection?.close()
         Darwin.close(fd1)
         line("")
 
@@ -203,8 +268,26 @@ final class ProxyCheckerModel: ObservableObject {
 
     private func socks5Handshake(_ fd: Int32, hasAuth: Bool) -> Bool {
         return ProxySocket.socks5Handshake(fd,
-                                           username: hasAuth ? config.username : nil,
-                                           password: hasAuth ? config.password : nil)
+                                           username: hasAuth ? authUsername : nil,
+                                           password: hasAuth ? authPassword : nil)
+    }
+
+    // WP10b: asks the window for credentials that are not stored. The
+    // callback of the bridge answers on the main thread; this background
+    // thread waits for it with a bounded timeout.
+    private func promptForCredentials() -> ProxyAuthPromptResult? {
+        guard let ask = askCredentials, let auth = config.auth else { return nil }
+        let request = ProxyAuthPromptRequest(proxyId: config.id, authLabel: config.authLabel,
+                                             method: auth.method, realm: nil, status: 407,
+                                             reason: "the proxy needs credentials that are not stored")
+        let semaphore = DispatchSemaphore(value: 0)
+        var answer: ProxyAuthPromptResult?
+        ask(request) { result in
+            answer = result
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 120)
+        return answer
     }
 
     private func socks5Connect(_ fd: Int32, host: String, port: Int) -> (Bool, String) {
@@ -256,7 +339,17 @@ final class ProxyCheckerModel: ObservableObject {
     }
 
     private func httpConnect(_ fd: Int32, host: String, port: Int) -> (Bool, String) {
-        return ProxySocket.httpConnect(fd, host: host, port: port, username: config.username, password: config.password)
+        let exchange = ProxyAuthExchange(auth: config.auth, proxyId: config.id, host: config.host,
+                                         requestURI: "\(host):\(port)",
+                                         username: authUsername, password: authPassword)
+        return ProxySocket.httpConnect(fd, host: host, port: port, exchange: exchange)
+    }
+
+    private func httpConnectTLS(_ tls: ProxyTLS.Connection, host: String, port: Int) -> (Bool, String) {
+        let exchange = ProxyAuthExchange(auth: config.auth, proxyId: config.id, host: config.host,
+                                         requestURI: "\(host):\(port)",
+                                         username: authUsername, password: authPassword)
+        return ProxySocket.httpConnect(tls, host: host, port: port, exchange: exchange)
     }
 
     private func hex(_ b: UInt8) -> String { ProxySocket.hex(b) }

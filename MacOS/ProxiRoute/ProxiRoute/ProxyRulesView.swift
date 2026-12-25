@@ -25,6 +25,12 @@ struct RuleListBegan {
 
 struct ProxyRule: Identifiable, Codable {
     var localId: String
+    // WP04b: the stable id a stored rule carries ("id", or the legacy "Id"),
+    // when it has one of its own. The hits of a rule are looked up by this
+    // id, which is the same one RuleManager.rulePayload sends as `ruleID`;
+    // localId is the fallback. It is not encoded into an export, so an
+    // imported rule gets a fresh identity the way it gets a fresh localId.
+    var ruleID: String?
     var name: String
     let processNames: String
     let targetHosts: String
@@ -32,12 +38,27 @@ struct ProxyRule: Identifiable, Codable {
     let ruleProtocol: String
     let action: String
     var enabled: Bool
+    // WP08: the client conditions of a rule of the gateway or of the proxy
+    // server. Nothing means every client; the traffic of this machine
+    // ignores them.
+    let clientMatch: ProfileSchema.RuleClientMatch?
+    // WP13a: the interface the traffic of this rule leaves through. Empty
+    // means the rule does not choose one: the global Outgoing Interface
+    // setting, or the system route when that is empty too, decides.
+    var outboundInterface: String
 
     // localId is the stable gui side identity, ruleId in the extension is not stable
     var id: String { localId }
 
+    // The key the hits of this rule are counted by.
+    var hitKey: String {
+        if let ruleID, !ruleID.isEmpty { return ruleID }
+        return localId
+    }
+
     enum CodingKeys: String, CodingKey {
         case localId
+        case ruleID = "id"
         case name
         case processNames
         case targetHosts
@@ -45,11 +66,14 @@ struct ProxyRule: Identifiable, Codable {
         case ruleProtocol = "protocol"
         case action
         case enabled
+        case clientMatch
+        case outboundInterface
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.localId = try c.decodeIfPresent(String.self, forKey: .localId) ?? UUID().uuidString
+        self.ruleID = try c.decodeIfPresent(String.self, forKey: .ruleID)
         self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         self.processNames = try c.decode(String.self, forKey: .processNames)
         self.targetHosts = try c.decode(String.self, forKey: .targetHosts)
@@ -57,11 +81,13 @@ struct ProxyRule: Identifiable, Codable {
         self.ruleProtocol = try c.decode(String.self, forKey: .ruleProtocol)
         self.action = try c.decode(String.self, forKey: .action)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.clientMatch = try c.decodeIfPresent(ProfileSchema.RuleClientMatch.self, forKey: .clientMatch)
+        self.outboundInterface = try c.decodeIfPresent(String.self, forKey: .outboundInterface) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        // drop localId on export so imported rules get fresh ids
+        // drop localId and the stable id on export so imported rules get fresh ids
         try c.encode(name, forKey: .name)
         try c.encode(processNames, forKey: .processNames)
         try c.encode(targetHosts, forKey: .targetHosts)
@@ -69,10 +95,17 @@ struct ProxyRule: Identifiable, Codable {
         try c.encode(ruleProtocol, forKey: .ruleProtocol)
         try c.encode(action, forKey: .action)
         try c.encode(enabled, forKey: .enabled)
+        if let clientMatch, !clientMatch.isEmpty {
+            try c.encode(clientMatch, forKey: .clientMatch)
+        }
+        if !outboundInterface.isEmpty {
+            try c.encode(outboundInterface, forKey: .outboundInterface)
+        }
     }
 
-    init(localId: String = UUID().uuidString, name: String = "", processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: String, action: String, enabled: Bool) {
+    init(localId: String = UUID().uuidString, ruleID: String? = nil, name: String = "", processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: String, action: String, enabled: Bool, clientMatch: ProfileSchema.RuleClientMatch? = nil, outboundInterface: String = "") {
         self.localId = localId
+        self.ruleID = ruleID
         self.name = name
         self.processNames = processNames
         self.targetHosts = targetHosts
@@ -80,11 +113,19 @@ struct ProxyRule: Identifiable, Codable {
         self.ruleProtocol = ruleProtocol
         self.action = action
         self.enabled = enabled
+        self.clientMatch = clientMatch
+        self.outboundInterface = outboundInterface
     }
 
     // UserDefaults stores rules as plain dictionaries, these bridge to that
     init(dict: [String: Any]) {
-        self.localId = dict["localId"] as? String ?? UUID().uuidString
+        func nonEmpty(_ value: Any?) -> String? {
+            guard let text = value as? String, !text.isEmpty else { return nil }
+            return text
+        }
+        let rawID = nonEmpty(dict["id"]) ?? nonEmpty(dict["Id"])
+        self.localId = nonEmpty(dict["localId"]) ?? nonEmpty(dict["LocalId"]) ?? rawID ?? UUID().uuidString
+        self.ruleID = rawID
         self.name = dict["name"] as? String ?? ""
         self.processNames = dict["processNames"] as? String ?? ""
         self.targetHosts = dict["targetHosts"] as? String ?? ""
@@ -92,10 +133,12 @@ struct ProxyRule: Identifiable, Codable {
         self.ruleProtocol = dict["protocol"] as? String ?? "BOTH"
         self.action = dict["action"] as? String ?? "DIRECT"
         self.enabled = dict["enabled"] as? Bool ?? true
+        self.clientMatch = RuleClientMatchCodec.match(from: dict["clientMatch"])
+        self.outboundInterface = RuleInterface.name(dict["outboundInterface"] as? String) ?? ""
     }
 
     func toDict() -> [String: Any] {
-        return [
+        var out: [String: Any] = [
             "localId": localId,
             "name": name,
             "processNames": processNames,
@@ -105,6 +148,14 @@ struct ProxyRule: Identifiable, Codable {
             "action": action,
             "enabled": enabled
         ]
+        if let ruleID, !ruleID.isEmpty { out["id"] = ruleID }
+        if let clientMatch = RuleClientMatchCodec.dictionary(clientMatch) {
+            out["clientMatch"] = clientMatch
+        }
+        if let named = RuleInterface.name(outboundInterface) {
+            out["outboundInterface"] = named
+        }
+        return out
     }
 }
 
@@ -339,6 +390,8 @@ struct ProxyRulesView: View {
     private let numberWidth: CGFloat = 32
     private let portsWidth: CGFloat = 100
     private let protocolWidth: CGFloat = 64
+    // WP04b: the column of the hits of a rule (count, last hit, top app/host).
+    private let hitsWidth: CGFloat = 210
 
     // The smallest width the three columns of names can have.
     private let nameMinWidth: CGFloat = 90
@@ -349,6 +402,7 @@ struct ProxyRulesView: View {
     // when the window is too narrow.
     private let actionMinWidth: CGFloat = 110
     @State private var showAddRule = false
+    @State private var showRuleTester = false
     @State private var editingRule: ProxyRule?
     // a rule that was opened after a warning, and the warning itself
     @State private var pendingEdit: ProxyRule?
@@ -398,6 +452,28 @@ struct ProxyRulesView: View {
                     .padding(.vertical, 8)
                 }
                 
+                Button(action: { showRuleTester = true }) {
+                    HStack {
+                        Image(systemName: "checklist")
+                        Text(L10n.t("Rule Tester"))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+
+                // WP04b: clears the hit counts of the rules, in the window
+                // and in the extension when the provider channel answers.
+                Button(action: { viewModel.resetRuleHits() }) {
+                    HStack {
+                        Image(systemName: "xmark.circle")
+                        Text(L10n.t("Clear Hits"))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+                .disabled(viewModel.ruleHitSummary.rules.isEmpty)
+                .help(L10n.t("Clear the rule hit counts shown in this window. The hits are kept in memory only and are not part of a profile."))
+
                 Button(action: {
                     insertAfterRuleId = nil
                     snapshotWhenAdding = theListItBeginsIn()
@@ -500,6 +576,9 @@ struct ProxyRulesView: View {
             // a drag that began in the list of the profile before is over
             dragToken = UUID()
             loadRules()
+        }
+        .sheet(isPresented: $showRuleTester) {
+            RuleTesterView()
         }
         .sheet(isPresented: $showAddRule, onDismiss: {
             insertAfterRuleId = nil
@@ -797,6 +876,34 @@ struct ProxyRulesView: View {
         return (rules.firstIndex(where: { $0.id == rule.id }) ?? 0) + 1
     }
 
+    // WP04b: the hits of a rule, by its stable id.
+    private static let hitTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private func hitText(for rule: ProxyRule) -> String {
+        guard let summary = viewModel.ruleHitSummary.rules[rule.hitKey] else { return "—" }
+        var parts = ["\(summary.hits)"]
+        if let last = summary.lastHitAt {
+            parts.append(ProxyRulesView.hitTimeFormatter.string(from: Date(timeIntervalSince1970: last)))
+        }
+        if let top = summary.topProcess ?? summary.topHost { parts.append(top) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func hitHelp(for rule: ProxyRule) -> String {
+        guard let summary = viewModel.ruleHitSummary.rules[rule.hitKey] else {
+            return L10n.t("No hits recorded for this rule yet")
+        }
+        let last = summary.lastHitAt.map {
+            ProxyRulesView.hitTimeFormatter.string(from: Date(timeIntervalSince1970: $0))
+        } ?? "—"
+        return L10n.f("Rule hits: %@ · last hit %@ · top app %@ · top host %@",
+                      "\(summary.hits)", last, summary.topProcess ?? "—", summary.topHost ?? "—")
+    }
+
     // The widths of the three columns that share the room there is.
     struct ColumnWidths {
         let name: CGFloat
@@ -854,7 +961,7 @@ struct ProxyRulesView: View {
     // the three columns of names share what there is.
     private func columnWidths(total: CGFloat) -> ColumnWidths {
         let fixed = checkWidth + onWidth + buttonsWidth + numberWidth
-            + portsWidth + protocolWidth
+            + hitsWidth + portsWidth + protocolWidth
         let room = max(0, total - fixed)
         let wanted = nameWanted + bundleWanted + hostWanted
         if wanted + actionMinWidth <= room {
@@ -893,6 +1000,7 @@ struct ProxyRulesView: View {
                        resize: $hostWanted)
             headerCell(L10n.t("Target Ports"), width: portsWidth)
             headerCell(L10n.t("Protocol"), width: protocolWidth)
+            headerCell(L10n.t("Hits"), width: hitsWidth)
             headerCell(L10n.t("Action"), width: widths.action)
         }
         .font(.caption)
@@ -1041,12 +1149,21 @@ struct ProxyRulesView: View {
             cell(width: protocolWidth) {
                 Text(rule.ruleProtocol)
             }
+            cell(width: hitsWidth) {
+                Text(hitText(for: rule))
+                    .foregroundColor(viewModel.ruleHitSummary.rules[rule.hitKey] == nil ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(hitHelp(for: rule))
+            }
             cell(width: widths.action) {
-                Text(actionDisplayName(rule.action))
+                let named = RuleInterface.name(rule.outboundInterface)
+                Text(actionDisplayName(rule.action) + (named.map { " · \($0)" } ?? ""))
                     .foregroundColor(actionColor(rule.action))
                     .fontWeight(.semibold)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(named.map { L10n.f("Leaves through interface %@", $0) } ?? "")
             }
         }
         .frame(height: 24)
@@ -1445,6 +1562,12 @@ struct RuleEditorView: View {
     @State private var selectedAction: String
     @State private var showProcessPicker = false
     @State private var notice: RuleNotice?
+    // WP08: the client conditions of the rule, as they are typed
+    @State private var clientAddresses: String
+    @State private var clientSubnets: String
+    @State private var clientMACs: String
+    // WP13a: the outbound interface the rule names, as it is typed
+    @State private var outboundInterface: String
 
     private var isEditMode: Bool { existingRule != nil }
 
@@ -1479,6 +1602,10 @@ struct RuleEditorView: View {
         // default to first proxy config if there is one, otherwise direct
         let defaultAction = existingRule?.action ?? viewModel.proxyConfigs.first?.id ?? "DIRECT"
         _selectedAction = State(initialValue: defaultAction)
+        _clientAddresses = State(initialValue: RuleClientMatchCodec.text(existingRule?.clientMatch?.addresses ?? []))
+        _clientSubnets = State(initialValue: RuleClientMatchCodec.text(existingRule?.clientMatch?.subnets ?? []))
+        _clientMACs = State(initialValue: RuleClientMatchCodec.text(existingRule?.clientMatch?.macs ?? []))
+        _outboundInterface = State(initialValue: existingRule?.outboundInterface ?? "")
     }
 
     var body: some View {
@@ -1580,6 +1707,33 @@ struct RuleEditorView: View {
                         }
                     }
 
+                    // WP08: who the client of the gateway or of the proxy
+                    // server is. The traffic of this machine ignores these.
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.t("Client Conditions")).fontWeight(.medium)
+                        formField(
+                            label: L10n.t("Client IP addresses"),
+                            placeholder: L10n.t("Example: 192.168.1.10, 192.168.1.20"),
+                            text: $clientAddresses,
+                            hint: L10n.t("Optional; separate entries with commas. Leave empty to match every client.")
+                        )
+                        formField(
+                            label: L10n.t("Client subnets (CIDR)"),
+                            placeholder: L10n.t("Example: 192.168.1.0/24, 10.0.0.0/8"),
+                            text: $clientSubnets,
+                            hint: L10n.t("Optional; separate entries with commas. Leave empty to match every client.")
+                        )
+                        formField(
+                            label: L10n.t("Client MAC addresses"),
+                            placeholder: L10n.t("Example: aa:bb:cc:dd:ee:ff"),
+                            text: $clientMACs,
+                            hint: L10n.t("Optional; separate entries with commas. Leave empty to match every client.")
+                        )
+                        Text(L10n.t("Client conditions apply only to traffic from clients of the gateway or the proxy server. The traffic of this machine ignores them."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text(L10n.t("Protocol"))
                             .fontWeight(.medium)
@@ -1626,11 +1780,12 @@ struct RuleEditorView: View {
                         }
                         .pickerStyle(.menu)
                         if selectedProtocol == "UDP" || selectedProtocol == "BOTH" {
-                            let isHttp = viewModel.proxyConfigs.first(where: { $0.id == selectedAction })?.type.lowercased() == "http"
+                            let actionType = viewModel.proxyConfigs.first(where: { $0.id == selectedAction })?.type.lowercased()
+                            let isHttp = actionType == "http" || actionType == "https"
                             if isHttp {
                                 HStack(spacing: 4) {
                                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.yellow)
-                                    Text(L10n.t("UDP only works with SOCKS5 proxy. HTTP proxies do not support UDP."))
+                                    Text(L10n.t("UDP only works with SOCKS5 proxy. HTTP and HTTPS proxies do not support UDP."))
                                         .font(.caption).foregroundColor(.secondary)
                                 }
                             }
@@ -1652,6 +1807,25 @@ struct RuleEditorView: View {
                             }
                         }
                     }
+
+                    // WP13a: the interface the traffic of this rule leaves
+                    // through. Empty means the global setting or the system.
+                    VStack(alignment: .leading, spacing: 8) {
+                        formField(
+                            label: L10n.t("Outbound Interface"),
+                            placeholder: L10n.t("Optional, e.g. en0 (empty = system route)"),
+                            text: $outboundInterface,
+                            hint: L10n.t("Optional; the name of a network interface, for example en0. Leave empty to use the system route or the global Outgoing Interface setting. A rule interface overrides the global setting.")
+                        )
+                        if !RuleInterface.isValidName(outboundInterface) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
+                                Text(L10n.t("The interface name cannot contain spaces and must be 15 characters or fewer. Example: en0"))
+                                    .font(.caption)
+                                    .foregroundColor(.red)
+                            }
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -1669,7 +1843,8 @@ struct RuleEditorView: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(hasProblems(processEntries: processEntries, hostEntries: hostEntries))
+                .disabled(hasProblems(processEntries: processEntries, hostEntries: hostEntries)
+                            || !RuleInterface.isValidName(outboundInterface))
             }
             .padding(.horizontal)
 
@@ -1819,8 +1994,13 @@ struct RuleEditorView: View {
     }
 
     private func saveRule() {
+        let match = ProfileSchema.RuleClientMatch(
+            addresses: RuleClientMatchCodec.parseList(clientAddresses),
+            subnets: RuleClientMatchCodec.parseList(clientSubnets),
+            macs: RuleClientMatchCodec.parseList(clientMACs))
         let rule = ProxyRule(
             localId: existingRule?.localId ?? UUID().uuidString,
+            ruleID: existingRule?.ruleID,
             name: ruleName.trimmingCharacters(in: .whitespaces),
             processNames: RulePatternValidator.storedForm(
                 processNames, separators: RulePatternValidator.programSeparators),
@@ -1829,7 +2009,9 @@ struct RuleEditorView: View {
             targetPorts: targetPorts,
             ruleProtocol: selectedProtocol,
             action: selectedAction,
-            enabled: existingRule?.enabled ?? true
+            enabled: existingRule?.enabled ?? true,
+            clientMatch: match.isEmpty ? nil : match,
+            outboundInterface: RuleInterface.name(outboundInterface) ?? ""
         )
         onCommit(rule)
         dismiss()

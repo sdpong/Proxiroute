@@ -119,19 +119,62 @@ enum GatewayFilter {
         // does not go through a proxy, or the proxy would be talking to
         // itself.
         let proxyAddresses: [String]
+        // WP05: who may use the gateway. A missing policy, or a policy that
+        // is not enabled, is the old behaviour: every client on the subnet is
+        // taken in. The policy is part of the value so that putting the rules
+        // back from the armed copy puts the policy back with them.
+        let accessPolicy: GatewayAccessControl?
+        // WP14: the ipv6 address of this machine on the network of the
+        // clients and the ipv6 network of the clients, when the card has
+        // them. Nil keeps the rules of the old shape: ipv4 only.
+        let addressV6: String?
+        let subnetV6: String?
 
         init(interface: String,
              address: String,
              subnet: String,
              redirectPort: Int,
              ownAddresses: [String] = [],
-             proxyAddresses: [String] = []) {
+             proxyAddresses: [String] = [],
+             addressV6: String? = nil,
+             subnetV6: String? = nil,
+             accessPolicy: GatewayAccessControl? = nil) {
             self.interface = interface
             self.address = address
             self.subnet = subnet
             self.redirectPort = redirectPort
             self.ownAddresses = ownAddresses
             self.proxyAddresses = proxyAddresses
+            self.accessPolicy = accessPolicy
+            self.addressV6 = addressV6
+            self.subnetV6 = subnetV6
+        }
+
+        // The policy that is really enforced, or nil when the old behaviour is
+        // in force. Invalid entries are left out of the text here as well:
+        // the helper refuses an invalid policy before it gets this far, and a
+        // rule text with a broken address in it is refused by the filter.
+        private var activePolicy: GatewayAccessControl? {
+            guard let policy = accessPolicy, policy.enabled else { return nil }
+            return policy
+        }
+
+        // The valid CIDRs of one family of a list of clients, normalized and
+        // in the order they were given. WP14: the ipv6 entries of a policy
+        // are written into the rules of the filter with the ipv6 family.
+        private static func clientCIDRs(_ rules: [AccessClientRule], ipv6: Bool) -> [String] {
+            var seen = Set<String>()
+            var out: [String] = []
+            for rule in rules {
+                guard let normalized = rule.normalized else { continue }
+                if ipv6 {
+                    guard rule.isIPv6CIDR else { continue }
+                } else {
+                    guard rule.isIPv4CIDR else { continue }
+                }
+                if seen.insert(normalized.cidr).inserted { out.append(normalized.cidr) }
+            }
+            return out
         }
 
         // The addresses of this machine that the rules name.
@@ -151,10 +194,18 @@ enum GatewayFilter {
         // traffic to this machine on the ports of the web, so that the
         // traffic of the clients is taken in and the traffic that is meant
         // for a server that runs on this machine is not.
-        private var guardedAddresses: [String] {
+        private func guardedAddresses(ipv6: Bool) -> [String] {
             var seen = Set<String>()
             var out: [String] = []
-            for candidate in [address] + ownAddresses where !candidate.isEmpty {
+            let candidates: [String]
+            if ipv6 {
+                candidates = (addressV6.map { [$0] } ?? []) + ownAddresses
+            } else {
+                candidates = [address] + ownAddresses
+            }
+            for candidate in candidates where !candidate.isEmpty {
+                let isV6 = GatewayNetwork.isIPv6Address(candidate)
+                if isV6 != ipv6 { continue }
                 if seen.insert(candidate).inserted { out.append(candidate) }
             }
             return out
@@ -188,9 +239,47 @@ enum GatewayFilter {
             // machine may have more than one address on this network - a
             // second card, or an address that was added by hand - and a rule
             // that names one of them leaves the others open.
-            for own in guardedAddresses {
+            for own in guardedAddresses(ipv6: false) {
                 out += "no rdr on \(interface) from \(own) to any\n"
                 out += "no nat on \(interface) from \(own) to any\n"
+            }
+
+            // WP05: the clients of the access policy.
+            //
+            // A denied client is kept out of the translation before any rule
+            // that takes a client in: the filter takes the first rule that
+            // fits, and these rules are after the rules of this machine and
+            // before the rules of the clients. A range that is both trusted
+            // and denied is denied here as well: denied wins over trusted.
+            //
+            // With the default policy deny only the trusted clients are
+            // taken in at all. A denied entry is still kept out first, so a
+            // trusted range that covers a denied address cannot take it in.
+            //
+            // When the default is deny and no trusted client is left, the
+            // whole subnet is kept out by a no rdr / no nat rule of its own,
+            // and the redirect rules of the subnet below are left in the
+            // text without an effect: the check of the rules of the gateway
+            // in the filter looks for the redirect rule, and a gateway whose
+            // rules are all there must not look like a gateway whose rules
+            // were taken away.
+            let policy = activePolicy
+            let denied = policy.map { GatewayFilter.Rules.clientCIDRs($0.deniedClients, ipv6: false) } ?? []
+            let deniedV6 = policy.map { GatewayFilter.Rules.clientCIDRs($0.deniedClients, ipv6: true) } ?? []
+            var sources = [subnet]
+            if let policy, policy.defaultPolicy == .deny {
+                let trusted = GatewayFilter.Rules.clientCIDRs(policy.trustedClients, ipv6: false)
+                    .filter { !denied.contains($0) }
+                if trusted.isEmpty {
+                    out += "no rdr on \(interface) from \(subnet) to any\n"
+                    out += "no nat on \(interface) from \(subnet) to any\n"
+                } else {
+                    sources = trusted
+                }
+            }
+            for cidr in denied {
+                out += "no rdr on \(interface) from \(cidr) to any\n"
+                out += "no nat on \(interface) from \(cidr) to any\n"
             }
 
             // The dns of the clients is taken in as well, even when it is
@@ -213,14 +302,16 @@ enum GatewayFilter {
             // sent to. A rule that named any place at all would have to
             // change the address as well, and the machine would throw the
             // query away without a word.
-            out += "rdr pass on \(interface) proto udp from \(subnet) to \(address) port 53 -> \(address) port \(redirectPort)\n"
-            out += "rdr pass on \(interface) proto tcp from \(subnet) to \(address) port 53 -> \(address) port \(redirectPort)\n"
-            // The rule that names any place is there for the clients that use
-            // another resolver. It changes the address of the query, and the
-            // machine may throw it away - but it is better than a query that
-            // goes around the rules of the app.
-            out += "rdr pass on \(interface) proto udp from \(subnet) to any port 53 -> \(address) port \(redirectPort)\n"
-            out += "rdr pass on \(interface) proto tcp from \(subnet) to any port 53 -> \(address) port \(redirectPort)\n"
+            for source in sources {
+                out += "rdr pass on \(interface) proto udp from \(source) to \(address) port 53 -> \(address) port \(redirectPort)\n"
+                out += "rdr pass on \(interface) proto tcp from \(source) to \(address) port 53 -> \(address) port \(redirectPort)\n"
+                // The rule that names any place is there for the clients that use
+                // another resolver. It changes the address of the query, and the
+                // machine may throw it away - but it is better than a query that
+                // goes around the rules of the app.
+                out += "rdr pass on \(interface) proto udp from \(source) to any port 53 -> \(address) port \(redirectPort)\n"
+                out += "rdr pass on \(interface) proto tcp from \(source) to any port 53 -> \(address) port \(redirectPort)\n"
+            }
 
             // The traffic of the clients that is meant for the web is taken in
             // as well.
@@ -234,11 +325,13 @@ enum GatewayFilter {
             // These rules come before the rule that keeps the traffic meant
             // for this machine out of the redirect, or the traffic of the
             // clients would never be taken in.
-            for port in GatewayFilter.Rules.webPorts {
-                out += "rdr pass on \(interface) proto tcp from \(subnet) to \(address) port \(port) -> \(address) port \(redirectPort)\n"
+            for source in sources {
+                for port in GatewayFilter.Rules.webPorts {
+                    out += "rdr pass on \(interface) proto tcp from \(source) to \(address) port \(port) -> \(address) port \(redirectPort)\n"
+                }
+                // the same for the datagrams of the web
+                out += "rdr pass on \(interface) proto udp from \(source) to \(address) port 443 -> \(address) port \(redirectPort)\n"
             }
-            // the same for the datagrams of the web
-            out += "rdr pass on \(interface) proto udp from \(subnet) to \(address) port 443 -> \(address) port \(redirectPort)\n"
 
             // The traffic that is meant for this machine is not redirected
             // either: a client that wants to reach a server that runs on this
@@ -254,7 +347,7 @@ enum GatewayFilter {
             // clients in, so that the traffic of the clients is still taken
             // in and the traffic that is meant for a server that runs on
             // this machine is not.
-            for own in guardedAddresses {
+            for own in guardedAddresses(ipv6: false) {
                 out += "no rdr on \(interface) to \(own)\n"
             }
 
@@ -267,8 +360,11 @@ enum GatewayFilter {
             // that names it would let the packet go before it is taken in.
             // The traffic of the machine is already kept out of the redirect
             // by the rule above.
-            for proxy in proxyAddresses where proxy != address {
-                out += "no rdr on \(interface) from \(subnet) to \(proxy)\n"
+            for source in sources {
+                for proxy in proxyAddresses
+                where proxy != address && GatewayNetwork.isIPv4Address(proxy) {
+                    out += "no rdr on \(interface) from \(source) to \(proxy)\n"
+                }
             }
 
             // The traffic of the clients that is meant for a place of the
@@ -317,7 +413,102 @@ enum GatewayFilter {
             // checksum of this change - the source of the packet is changed
             // and not its destination - and that the traffic of the clients
             // went out and came back while it was in place.
-            out += "nat on \(interface) from \(subnet) to any -> (\(interface))\n"
+            for source in sources {
+                out += "nat on \(interface) from \(source) to any -> (\(interface))\n"
+            }
+
+            // WP14: the traffic of the ipv6 clients.
+            //
+            // The same rules are written for the ipv6 family: the filter
+            // takes the family of a rule from the word inet6, and a rule
+            // without it is a rule of ipv4 only. The clients are given the
+            // ipv6 address of this machine when they ask for a name, and
+            // the port of the traffic is changed as it is for ipv4.
+            //
+            // When the card has an ipv6 network but the app does not wait on
+            // an ipv6 address, no translation rule is written for ipv6 and
+            // the filter block further down drops the traffic of the ipv6
+            // clients: a client whose rules say proxy must not fall out
+            // straight to the router of the network.
+            var sourcesV6: [String] = []
+            if let addressV6, let subnetV6 {
+                for own in guardedAddresses(ipv6: true) {
+                    out += "inet6 no rdr on \(interface) from \(own) to any\n"
+                    out += "inet6 no nat on \(interface) from \(own) to any\n"
+                }
+                sourcesV6 = [subnetV6]
+                if let policy, policy.defaultPolicy == .deny {
+                    let trustedV6 = GatewayFilter.Rules.clientCIDRs(policy.trustedClients, ipv6: true)
+                        .filter { !deniedV6.contains($0) }
+                    if trustedV6.isEmpty {
+                        out += "inet6 no rdr on \(interface) from \(subnetV6) to any\n"
+                        out += "inet6 no nat on \(interface) from \(subnetV6) to any\n"
+                    } else {
+                        sourcesV6 = trustedV6
+                    }
+                }
+                for cidr in deniedV6 {
+                    out += "inet6 no rdr on \(interface) from \(cidr) to any\n"
+                    out += "inet6 no nat on \(interface) from \(cidr) to any\n"
+                }
+                for source in sourcesV6 {
+                    out += "inet6 rdr pass on \(interface) proto udp from \(source) to \(addressV6) port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "inet6 rdr pass on \(interface) proto tcp from \(source) to \(addressV6) port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "inet6 rdr pass on \(interface) proto udp from \(source) to any port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "inet6 rdr pass on \(interface) proto tcp from \(source) to any port 53 -> \(addressV6) port \(redirectPort)\n"
+                }
+                for source in sourcesV6 {
+                    for port in GatewayFilter.Rules.webPorts {
+                        out += "inet6 rdr pass on \(interface) proto tcp from \(source) to \(addressV6) port \(port) -> \(addressV6) port \(redirectPort)\n"
+                    }
+                    out += "inet6 rdr pass on \(interface) proto udp from \(source) to \(addressV6) port 443 -> \(addressV6) port \(redirectPort)\n"
+                }
+                for own in guardedAddresses(ipv6: true) {
+                    out += "inet6 no rdr on \(interface) to \(own)\n"
+                }
+                for source in sourcesV6 {
+                    for proxy in proxyAddresses
+                    where proxy != addressV6 && GatewayNetwork.isIPv6Address(proxy) {
+                        out += "inet6 no rdr on \(interface) from \(source) to \(proxy)\n"
+                    }
+                }
+                for source in sourcesV6 {
+                    out += "inet6 nat on \(interface) from \(source) to any -> (\(interface))\n"
+                }
+            }
+
+            // WP05: the explicit deny of the policy.
+            //
+            // A denied client is dropped (or refused with a return) as soon
+            // as the packet comes in on the interface of the network. The
+            // rule is a rule of the filtering part, and it comes after every
+            // rule of the translation part: the filter refuses a file where a
+            // rule of the filtering part comes before one of the translation
+            // part. "in" keeps the traffic of this machine out of it: only
+            // what a client sends in is refused.
+            //
+            // The translation rules above already keep a denied client out
+            // of the redirect and out of the translation; this rule is the
+            // second half, so that a denied client cannot go straight out
+            // either. It is only written when a policy is on: the rules of
+            // the old behaviour have no rule of the filtering part in them.
+            if let policy {
+                let action = policy.rejectAction == .reject ? "block return" : "block drop"
+                for cidr in denied {
+                    out += "\(action) in quick on \(interface) from \(cidr) to any\n"
+                }
+                // WP14: the denied ipv6 clients are refused by the same
+                // policy, and the rule names the ipv6 family.
+                for cidr in deniedV6 {
+                    out += "\(action) in quick on \(interface) inet6 from \(cidr) to any\n"
+                }
+            }
+            // The card has an ipv6 network but the app does not wait on an
+            // ipv6 address: the ipv6 traffic of the clients is dropped
+            // rather than let straight out to the router of the network.
+            if let subnetV6, addressV6 == nil {
+                out += "block drop in quick on \(interface) inet6 from \(subnetV6) to any\n"
+            }
             return out
         }
     }
@@ -436,6 +627,20 @@ enum GatewayFilter {
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
+    // Is the ipv6 forwarding of the machine on right now?
+    //
+    // WP14: the ipv6 traffic of the clients is carried through this machine
+    // as well, and the forwarding of ipv6 is a switch of its own.
+    static func forwarding6Enabled() -> Bool {
+        guard let result = ToolRunner.run("/usr/sbin/sysctl", ["-n", "net.inet6.ip6.forwarding"]) else { return false }
+        return result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+    }
+
+    // Whether the ipv6 forwarding was turned on by the gateway mode. It is
+    // turned off again only when this attempt turned it on, the same rule as
+    // the filter of the machine.
+    static var forwarding6EnabledByTheGateway = false
+
     // Are the rules of the gateway in the filter right now?
     //
     // The helper remembers that it put them there, and the filter may be
@@ -456,17 +661,19 @@ enum GatewayFilter {
     // of an anchor are not in the rules of the machine: "pfctl -s all" does
     // not show them. So both places are looked at, and the answer is "yes"
     // when the rule is in either of them.
-    static func rulesInPlace(address: String, port: Int) -> Bool {
+    static func rulesInPlace(address: String, port: Int, addressV6: String? = nil) -> Bool {
         // the rules in the anchor only count when the point of the machine
         // that takes them in is still there: an anchor that nothing points at
         // is a rule that is never applied.
         if GatewayAnchor.isAttached() {
             let text = GatewayAnchor.rulesSnapshot()
             if GatewayAnchor.rulesInPlace(text: text, address: address, port: port) { return true }
+            if let addressV6, !addressV6.isEmpty,
+               GatewayAnchor.rulesInPlace(text: text, address: addressV6, port: port) { return true }
         }
 
         guard let result = ToolRunner.run("/sbin/pfctl", ["-s", "all"]) else { return false }
-        return rulesInPlace(text: result.text, address: address, port: port)
+        return rulesInPlace(text: result.text, address: address, port: port, addressV6: addressV6)
     }
 
     // Are the rules of the gateway in the text of the filter?
@@ -474,8 +681,13 @@ enum GatewayFilter {
     // The text is what the filter says about itself, and the rule of the
     // gateway is the one that points at the address and the port of this
     // machine: "-> 192.168.254.205 port 18081".
-    static func rulesInPlace(text: String, address: String, port: Int) -> Bool {
+    static func rulesInPlace(text: String, address: String, port: Int, addressV6: String? = nil) -> Bool {
         guard !address.isEmpty, port > 0 else { return false }
+        if let addressV6, !addressV6.isEmpty {
+            // The rules of the gateway carry both families when the card
+            // has an ipv6 address: both redirects have to be there.
+            guard text.contains("-> \(addressV6) port \(port)") else { return false }
+        }
         let needle = "-> \(address) port \(port)"
         return text.contains(needle)
     }
@@ -592,7 +804,8 @@ enum GatewayFilter {
 
         // and now the machine forwards: the traffic of the network is taken
         // in by the rules, and it is carried out by the machine.
-        switch turnTheForwardingOn(theFileOfTheRules: .theAnchor) {
+        switch turnTheForwardingOn(theFileOfTheRules: .theAnchor,
+                                   needsIPv6: rules.addressV6 != nil && rules.subnetV6 != nil) {
         case .failure(let failure):
             return .failure(Failure(failure.reason, theFileOfTheRules: .theAnchor, putBack: putBack))
         case .success(let state):
@@ -677,7 +890,8 @@ enum GatewayFilter {
         theRulesAreInAnAnchor = false
 
         // and now the machine forwards.
-        switch turnTheForwardingOn(theFileOfTheRules: .theMachine) {
+        switch turnTheForwardingOn(theFileOfTheRules: .theMachine,
+                                   needsIPv6: rules.addressV6 != nil && rules.subnetV6 != nil) {
         case .failure(let failure):
             return .failure(Failure(failure.reason, theFileOfTheRules: .theMachine, putBack: putBack))
         case .success(let state):
@@ -718,7 +932,8 @@ enum GatewayFilter {
     //
     // The forwarding goes on after the rules are in place: the traffic of the
     // network has to be taken in before it is carried anywhere.
-    private static func turnTheForwardingOn(theFileOfTheRules file: GatewayEnablePlan.RulesFile) -> Result<SwitchState, Failure> {
+    private static func turnTheForwardingOn(theFileOfTheRules file: GatewayEnablePlan.RulesFile,
+                                           needsIPv6: Bool) -> Result<SwitchState, Failure> {
         // whether the machine was already forwarding is asked before it is
         // told to: a forwarding that was on before is not this attempt's to
         // turn off again
@@ -731,7 +946,26 @@ enum GatewayFilter {
             return .failure(Failure("The forwarding of the machine could not be turned on: \(forward?.text ?? "the machine could not be asked.")",
                                     theFileOfTheRules: file))
         }
-        return .success(wasOn ? .wasAlreadyOn : .wasTurnedOnHere)
+        // WP14: the ipv6 forwarding goes on with the ipv4 one when the rules
+        // of the gateway carry an ipv6 family. A gateway whose rules have no
+        // ipv6 redirect leaves the ipv6 switch as it was, so that an ipv6
+        // packet of the clients is never routed out behind the rules.
+        guard needsIPv6 else {
+            return .success(wasOn ? .wasAlreadyOn : .wasTurnedOnHere)
+        }
+        let wasOn6 = forwarding6Enabled()
+        let forward6 = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet6.ip6.forwarding=1"])
+        if forward6?.wasRefused ?? true {
+            // The ipv4 switch was just turned on here: it is put back so
+            // that a failed attempt leaves no half-open forwarding behind.
+            if !wasOn {
+                _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+            }
+            return .failure(Failure("The ipv6 forwarding of the machine could not be turned on: \(forward6?.text ?? "the machine could not be asked.")",
+                                    theFileOfTheRules: file))
+        }
+        if !wasOn6 { forwarding6EnabledByTheGateway = true }
+        return .success((wasOn && wasOn6) ? .wasAlreadyOn : .wasTurnedOnHere)
     }
 
     // Where the file of the rules of one way is.
@@ -782,6 +1016,10 @@ enum GatewayFilter {
                 done.append("the filter of the machine")
             case .theForwardingOfTheMachine:
                 _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+                if forwarding6EnabledByTheGateway {
+                    forwarding6EnabledByTheGateway = false
+                    _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet6.ip6.forwarding=0"])
+                }
                 done.append("the forwarding of the machine")
             }
         }
@@ -847,6 +1085,14 @@ enum GatewayFilter {
         // in the meantime
         if forwardingEnabled() {
             _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+        }
+        // WP14: the ipv6 forwarding goes off too when this gateway turned it
+        // on. A switch that was on before is left the way it was.
+        if forwarding6EnabledByTheGateway {
+            forwarding6EnabledByTheGateway = false
+            if forwarding6Enabled() {
+                _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet6.ip6.forwarding=0"])
+            }
         }
 
         // the rules of the gateway are not needed any more

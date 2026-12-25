@@ -141,6 +141,8 @@ enum ExtensionLogReader {
         let label: String
         /// whether the proxy answers
         let alive: Bool
+        /// how long the probe took in milliseconds, when the line says it
+        let latencyMs: Double?
     }
 
     /// A connection the extension reported.
@@ -569,22 +571,31 @@ enum ExtensionLogReader {
     static func parseChainHealth(_ text: String) -> ChainHealthEvent? {
         guard text.hasPrefix("Chain health: ") else { return nil }
         var body = String(text.dropFirst("Chain health: ".count))
+        // a line written now ends with the time the probe took, ", 42 ms"
+        var latencyMs: Double? = nil
+        if body.hasSuffix(" ms"), let comma = body.range(of: ", ", options: .backwards) {
+            let number = body[comma.upperBound..<body.index(body.endIndex, offsetBy: -3)]
+            if let ms = Double(number) {
+                latencyMs = ms
+                body = String(body[..<comma.lowerBound])
+            }
+        }
         // a change is said in words, a steady state is not
         let downChange = ", it is skipped until it does"
         if body.hasSuffix(downChange) {
             body = String(body.dropLast(downChange.count))
-            return ChainHealthEvent(label: String(body.dropLast(" does not answer".count)), alive: false)
+            return ChainHealthEvent(label: String(body.dropLast(" does not answer".count)), alive: false, latencyMs: latencyMs)
         }
         let upChange = ", it is back in its chain"
         if body.hasSuffix(upChange) {
             body = String(body.dropLast(upChange.count))
-            return ChainHealthEvent(label: String(body.dropLast(" answers".count)), alive: true)
+            return ChainHealthEvent(label: String(body.dropLast(" answers".count)), alive: true, latencyMs: latencyMs)
         }
         if body.hasSuffix(" does not answer") {
-            return ChainHealthEvent(label: String(body.dropLast(" does not answer".count)), alive: false)
+            return ChainHealthEvent(label: String(body.dropLast(" does not answer".count)), alive: false, latencyMs: latencyMs)
         }
         if body.hasSuffix(" answers") {
-            return ChainHealthEvent(label: String(body.dropLast(" answers".count)), alive: true)
+            return ChainHealthEvent(label: String(body.dropLast(" answers".count)), alive: true, latencyMs: latencyMs)
         }
         return nil
     }

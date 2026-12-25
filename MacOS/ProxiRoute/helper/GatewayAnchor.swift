@@ -142,8 +142,11 @@ enum GatewayAnchor {
     // The text is what the filter says about the anchor, and the rule of the
     // gateway is the one that points at the address and the port of this
     // machine: "-> 192.168.254.205 port 18081".
-    static func rulesInPlace(text: String, address: String, port: Int) -> Bool {
+    static func rulesInPlace(text: String, address: String, port: Int, addressV6: String? = nil) -> Bool {
         guard !address.isEmpty, port > 0 else { return false }
+        if let addressV6, !addressV6.isEmpty {
+            guard text.contains("-> \(addressV6) port \(port)") else { return false }
+        }
         return text.contains("-> \(address) port \(port)")
     }
 

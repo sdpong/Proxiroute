@@ -24,6 +24,21 @@ enum GatewayNetwork {
         let address: String
         // the network the clients are on, e.g. "192.168.254.0/24"
         let subnet: String
+        // WP14: the ipv6 address of this machine on the same interface and
+        // the ipv6 network of the clients, when the interface has a usable
+        // one. The link local addresses are left out: a link local address
+        // needs a scope to be written down, and a rule of the filter cannot
+        // name one.
+        let addressV6: String?
+        let subnetV6: String?
+
+        init(address: String, subnet: String,
+             addressV6: String? = nil, subnetV6: String? = nil) {
+            self.address = address
+            self.subnet = subnet
+            self.addressV6 = addressV6
+            self.subnetV6 = subnetV6
+        }
     }
 
     // What the interface looks like right now.
@@ -38,6 +53,8 @@ enum GatewayNetwork {
 
         var address: String?
         var mask: String?
+        var addressV6: String?
+        var maskV6: String?
 
         var current: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = current {
@@ -49,12 +66,27 @@ enum GatewayNetwork {
                     mask = host(of: netmask)
                 }
             }
+            if name == interface, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6),
+               addressV6 == nil {
+                if let found = ipv6Host(of: ifa.ifa_addr), isUsableIPv6(found) {
+                    addressV6 = found
+                    if let netmask = ifa.ifa_netmask {
+                        maskV6 = ipv6Host(of: netmask)
+                    }
+                }
+            }
             current = ifa.ifa_next
         }
 
         guard let address, let mask else { return nil }
         guard let subnet = subnet(address: address, mask: mask) else { return nil }
-        return Info(address: address, subnet: subnet)
+        var subnetV6: String?
+        if let addressV6, let maskV6 {
+            subnetV6 = GatewayNetwork.subnetV6(address: addressV6, mask: maskV6)
+        }
+        return Info(address: address, subnet: subnet,
+                    addressV6: subnetV6 == nil ? nil : addressV6,
+                    subnetV6: subnetV6)
     }
 
     // Every address of one interface.
@@ -95,6 +127,11 @@ enum GatewayNetwork {
     //
     // The loopback is not one of them: the traffic of the loopback never
     // comes in through the interface of the clients.
+    //
+    // WP14: the ipv6 addresses of this machine are in the list as well, and
+    // the rules of the filter keep the traffic of this machine out of the
+    // redirect for both families. The link local addresses are left out:
+    // they cannot be written in a rule without a scope.
     static func addresses() -> [String] {
         var out: [String] = []
         var pointer: UnsafeMutablePointer<ifaddrs>?
@@ -108,6 +145,10 @@ enum GatewayNetwork {
                 if let address = host(of: ifa.ifa_addr), address != "127.0.0.1" {
                     out.append(address)
                 }
+            } else if ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6) {
+                if let address = ipv6Host(of: ifa.ifa_addr), isUsableIPv6(address) {
+                    out.append(address)
+                }
             }
             current = ifa.ifa_next
         }
@@ -116,6 +157,56 @@ enum GatewayNetwork {
         // twice is a rule that is read twice
         var seen = Set<String>()
         return out.filter { seen.insert($0).inserted }.sorted()
+    }
+
+    // The first usable ipv6 address of one interface.
+    //
+    // The gateway follows the card of the clients: the ipv6 address of the
+    // card is the place the traffic of the ipv6 clients is redirected to.
+    static func ipv6Address(ofInterface name: String) -> String? {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return nil }
+        defer { freeifaddrs(pointer) }
+
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = current {
+            let ifa = entry.pointee
+            let interface = String(cString: ifa.ifa_name)
+            if interface == name, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6),
+               let address = ipv6Host(of: ifa.ifa_addr), isUsableIPv6(address) {
+                return address
+            }
+            current = ifa.ifa_next
+        }
+        return nil
+    }
+
+    // The text of an ipv6 address of an interface.
+    private static func ipv6Host(of address: UnsafeMutablePointer<sockaddr>) -> String? {
+        let storage = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee
+        var bytes = storage.sin6_addr
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &bytes, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        return String(cString: buffer)
+    }
+
+    // Whether an ipv6 address can be written in a rule of the filter.
+    //
+    // The loopback, the wildcard, the link local addresses and the multicast
+    // addresses are not addresses of the network of the clients: a link
+    // local address needs the name of the card after a percent sign, and a
+    // rule of the filter cannot carry one.
+    private static func isUsableIPv6(_ text: String) -> Bool {
+        guard let bytes = ipv6Bytes(text) else { return false }
+        // the wildcard and the loopback
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) { return false }
+        // the link local addresses: fe80::/10
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return false }
+        // the multicast addresses: ff00::/8
+        if bytes[0] == 0xff { return false }
+        return true
     }
 
     // The text of an address.
@@ -171,5 +262,95 @@ enum GatewayNetwork {
             return "0.0.0.0"
         }
         return String(cString: buffer)
+    }
+
+    // MARK: - the ipv6 addresses
+
+    // Whether a text is an IPv4 address.
+    static func isIPv4Address(_ text: String) -> Bool {
+        return number(text) != nil
+    }
+
+    // Whether a text is an IPv6 address.
+    static func isIPv6Address(_ text: String) -> Bool {
+        return ipv6Bytes(text) != nil
+    }
+
+    // Whether a text is an address of either family.
+    static func isAddress(_ text: String) -> Bool {
+        return isIPv4Address(text) || isIPv6Address(text)
+    }
+
+    // The sixteen bytes of an ipv6 address.
+    static func ipv6Bytes(_ address: String) -> [UInt8]? {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("%") else { return nil }
+        var storage = in6_addr()
+        guard trimmed.withCString({ inet_pton(AF_INET6, $0, &storage) }) == 1 else { return nil }
+        return withUnsafeBytes(of: &storage) { Array($0) }
+    }
+
+    // The text of sixteen bytes of an ipv6 address.
+    static func ipv6Text(_ bytes: [UInt8]) -> String? {
+        guard bytes.count == 16 else { return nil }
+        var storage = in6_addr()
+        withUnsafeMutableBytes(of: &storage) { raw in
+            for index in 0..<16 { raw[index] = bytes[index] }
+        }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let shown = withUnsafePointer(to: &storage) { pointer in
+            buffer.withUnsafeMutableBufferPointer { out in
+                inet_ntop(AF_INET6, pointer, out.baseAddress, socklen_t(out.count))
+            }
+        }
+        guard shown != nil else { return nil }
+        return String(cString: buffer)
+    }
+
+    // The ipv6 network of an address and a netmask.
+    //
+    // "2001:db8:1::5" and "ffff:ffff:ffff:ffff::" make "2001:db8:1::/64".
+    static func subnetV6(address: String, mask: String) -> String? {
+        guard ipv6Bytes(address) != nil,
+              let maskBytes = ipv6Bytes(mask),
+              let prefix = prefixLengthV6(maskBytes) else { return nil }
+        return subnetV6(address: address, prefix: prefix)
+    }
+
+    // The ipv6 network of an address and a prefix length.
+    static func subnetV6(address: String, prefix: Int) -> String? {
+        guard prefix >= 0, prefix <= 128, let bytes = ipv6Bytes(address) else { return nil }
+        var masked = bytes
+        for index in 0..<masked.count {
+            let start = index * 8
+            if start >= prefix {
+                masked[index] = 0
+            } else if start + 8 > prefix {
+                let keep = prefix - start
+                let mask = UInt8(truncatingIfNeeded: 0xFF << (8 - keep))
+                masked[index] &= mask
+            }
+        }
+        guard let text = ipv6Text(masked) else { return nil }
+        return "\(text)/\(prefix)"
+    }
+
+    // The number of the leading bits that are set in an ipv6 netmask.
+    static func prefixLengthV6(_ mask: [UInt8]) -> Int? {
+        guard mask.count == 16 else { return nil }
+        var bits = 0
+        var sawZero = false
+        for byte in mask {
+            for shift in stride(from: 7, through: 0, by: -1) {
+                let set = (byte >> UInt8(shift)) & 1 == 1
+                if set {
+                    if sawZero { return nil }
+                    bits += 1
+                } else {
+                    sawZero = true
+                }
+            }
+        }
+        return bits
     }
 }

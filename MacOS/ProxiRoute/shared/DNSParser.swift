@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // Minimal DNS message parser: pulls the queried name and its A/AAAA answers.
 //
@@ -458,13 +461,37 @@ enum DNSParser {
     // nothing else.
     //
     // The answer is built again: the a records get the address of this
-    // machine and a short time, the aaaa records are left out - this machine
-    // has no address of that kind on this network - and everything else is
-    // left as it was.
+    // machine and a short time, the aaaa records are left out when this
+    // machine has no address of that kind on this network, and everything
+    // else is left as it was.
     static func rewriteAddresses(_ data: Data, to address: String) -> Data? {
+        if bytes(of: address) != nil {
+            return rewriteAddresses(data, toIPv4: address, toIPv6: nil)
+        }
+        if ipv6Bytes(of: address) != nil {
+            return rewriteAddresses(data, toIPv4: nil, toIPv6: address)
+        }
+        return nil
+    }
+
+    // An answer in which the addresses of both families point at one place
+    // of this machine.
+    //
+    // The gateway mode redirects the traffic of an ipv4 client to the ipv4
+    // address of this machine and the traffic of an ipv6 client to its ipv6
+    // address. A family that this machine has no address of is given as nil:
+    // its records are left out, and the client falls back to the other kind.
+    //
+    // A record of a family that is not rewritten keeps its place and its
+    // time: only the address records of the two kinds are rebuilt.
+    static func rewriteAddresses(_ data: Data, toIPv4 ipv4: String?, toIPv6 ipv6: String?) -> Data? {
         let b = [UInt8](data)
         guard b.count >= 12 else { return nil }
-        guard let newAddress = bytes(of: address), newAddress.count == 4 else { return nil }
+        let new4 = ipv4.flatMap { bytes(of: $0) }
+        let new6 = ipv6.flatMap { ipv6Bytes(of: $0) }
+        if ipv4 != nil && new4 == nil { return nil }
+        if ipv6 != nil && new6 == nil { return nil }
+        guard new4 != nil || new6 != nil else { return nil }
 
         let qdCount = Int(b[4]) << 8 | Int(b[5])
         let anCount = Int(b[6]) << 8 | Int(b[7])
@@ -493,39 +520,44 @@ enum DNSParser {
             guard i + rdlen <= b.count else { return nil }
             i += rdlen
 
+            let newAddress: [UInt8]?
             if type == 1 && rdlen == 4 {
-                // The address of this machine.
-                //
-                // The name, the kind and the class are left as they were.
-                answers.append(contentsOf: b[start..<(i - rdlen - 6)])
-                // The time is the time of this machine and not the time of
-                // the upstream: the answer of the upstream was made for a
-                // place that does not move, and this one does.
-                //
-                // The four bytes of the time are the four before the length
-                // of the address.
-                let upstream = UInt32(b[i - rdlen - 6]) << 24
-                    | UInt32(b[i - rdlen - 5]) << 16
-                    | UInt32(b[i - rdlen - 4]) << 8
-                    | UInt32(b[i - rdlen - 3])
-                let ttl = min(upstream, DNSParser.clientTTL)
-                answers.append(UInt8((ttl >> 24) & 0xFF))
-                answers.append(UInt8((ttl >> 16) & 0xFF))
-                answers.append(UInt8((ttl >> 8) & 0xFF))
-                answers.append(UInt8(ttl & 0xFF))
-                // The length of the address is the one it had.
-                answers.append(contentsOf: b[(i - rdlen - 2)..<(i - rdlen)])
-                answers.append(contentsOf: newAddress)
+                newAddress = new4
+            } else if type == 28 && rdlen == 16 {
+                newAddress = new6
+            } else {
+                answers.append(contentsOf: b[start..<i])
                 kept += 1
-            } else if type == 28 {
+                continue
+            }
+
+            guard let newAddress else {
                 // an address of a kind this machine does not have here: the
                 // record is left out, and the client falls back to the other
                 // kind
                 continue
-            } else {
-                answers.append(contentsOf: b[start..<i])
-                kept += 1
             }
+            // The name, the kind and the class are left as they were.
+            answers.append(contentsOf: b[start..<(i - rdlen - 6)])
+            // The time is the time of this machine and not the time of the
+            // upstream: the answer of the upstream was made for a place that
+            // does not move, and this one does.
+            //
+            // The four bytes of the time are the four before the length of
+            // the address.
+            let upstream = UInt32(b[i - rdlen - 6]) << 24
+                | UInt32(b[i - rdlen - 5]) << 16
+                | UInt32(b[i - rdlen - 4]) << 8
+                | UInt32(b[i - rdlen - 3])
+            let ttl = min(upstream, DNSParser.clientTTL)
+            answers.append(UInt8((ttl >> 24) & 0xFF))
+            answers.append(UInt8((ttl >> 16) & 0xFF))
+            answers.append(UInt8((ttl >> 8) & 0xFF))
+            answers.append(UInt8(ttl & 0xFF))
+            // The length of the address is the one it had.
+            answers.append(contentsOf: b[(i - rdlen - 2)..<(i - rdlen)])
+            answers.append(contentsOf: newAddress)
+            kept += 1
         }
         out.append(contentsOf: answers)
 
@@ -550,6 +582,37 @@ enum DNSParser {
             out.append(value)
         }
         return out
+    }
+
+    // The sixteen bytes of an ipv6 address.
+    static func ipv6Bytes(of address: String) -> [UInt8]? {
+        var storage = in6_addr()
+        let ok = address.withCString { inet_pton(AF_INET6, $0, &storage) }
+        guard ok == 1 else { return nil }
+        return withUnsafeBytes(of: &storage) { Array($0) }
+    }
+
+    // An address in one written form.
+    //
+    // An ipv6 address can be written in more than one way, and two texts that
+    // name the same place have to be the same key in the map of the names
+    // and in the rules of the clients.
+    static func canonicalAddress(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let v4 = bytes(of: trimmed), v4.count == 4 {
+            return trimmed
+        }
+        var storage = in6_addr()
+        guard trimmed.withCString({ inet_pton(AF_INET6, $0, &storage) }) == 1 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let shown = withUnsafePointer(to: &storage) { pointer in
+            buffer.withUnsafeMutableBufferPointer { bytes in
+                inet_ntop(AF_INET6, pointer, bytes.baseAddress, socklen_t(bytes.count))
+            }
+        }
+        guard shown != nil else { return nil }
+        return String(cString: buffer)
     }
 
     // reads a name into a string, following compression pointers

@@ -85,14 +85,17 @@ final class GatewayDataPlane {
                      originalAddress: String,
                      originalPort: Int,
                      transport: FlowProtocol = .tcp,
-                     names: [String] = []) -> Plan {
+                     names: [String] = [],
+                     clientAddress: String? = nil,
+                     clientMAC: String? = nil) -> Plan {
         let target = FlowTarget(name: names.first,
                                 address: originalAddress,
                                 aliases: Array(names.dropFirst()),
                                 port: originalPort,
                                 transport: transport)
         let decision = GatewayRouting.decide(rules: rules, proxies: proxies, chains: chains,
-                                             options: options, target: target)
+                                             options: options, target: target,
+                                             clientAddress: clientAddress, clientMAC: clientMAC)
         return Plan(target: target, upstream: decision.upstream, note: decision.note)
     }
 
@@ -108,6 +111,20 @@ final class GatewayDataPlane {
     private var options = GatewayRouting.Options()
     // whether the plane has been given a configuration
     private var hasConfiguration = false
+    // WP05: the access policy of the clients, as the controller last set it.
+    // It is read with the same lock as the rules, for the same reason: the
+    // threads of the traffic read it while the window may change it.
+    private var accessPolicy = GatewayAccessControl()
+    // The clients whose decision has already been written down, so that a
+    // denied datagram that comes in many times a second is one line of the
+    // log and not a thousand.
+    private let auditLock = NSLock()
+    private var auditedClients = Set<String>()
+    // WP08: the places of the clients that are open right now, against the
+    // connection limit of the client. The traffic of the clients is taken in
+    // by many threads, and the limiter has its own lock: the lock of the
+    // rules is not held while a connection is counted.
+    private let clientLimiter = GatewayClientLimiter()
 
     // MARK: - the traffic of the terminals of the network
 
@@ -400,18 +417,9 @@ final class GatewayDataPlane {
     // The port may be one the system gave, so it is asked of the socket.
     var datagramPort: Int {
         startLock.lock()
-        let fd = datagramFD
+        let fd = datagramFD >= 0 ? datagramFD : datagramFD6
         startLock.unlock()
-        guard fd >= 0 else { return 0 }
-        var storage = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let ok = withUnsafeMutablePointer(to: &storage) { pointer -> Int32 in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                Darwin.getsockname(fd, generic, &length)
-            }
-        }
-        guard ok == 0 else { return 0 }
-        return Int(UInt16(bigEndian: storage.sin_port))
+        return GatewayDataPlane.port(ofSocket: fd)
     }
 
     // The port the connections are taken in on.
@@ -419,24 +427,32 @@ final class GatewayDataPlane {
     // The port may be one the system gave, so it is asked of the socket.
     var tcpPort: Int {
         startLock.lock()
-        let fd = listenFD
+        let fd = listenFD >= 0 ? listenFD : listenFD6
         startLock.unlock()
+        return GatewayDataPlane.port(ofSocket: fd)
+    }
+
+    // The port a socket was given, as the kernel sees it.
+    private static func port(ofSocket fd: Int32) -> Int {
         guard fd >= 0 else { return 0 }
-        var storage = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var storage = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
         let ok = withUnsafeMutablePointer(to: &storage) { pointer -> Int32 in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
                 Darwin.getsockname(fd, generic, &length)
             }
         }
         guard ok == 0 else { return 0 }
-        return Int(UInt16(bigEndian: storage.sin_port))
+        return GatewayDataPlane.port(of: storage)
     }
 
     // The socket that waits for the traffic.
     private var listenFD: Int32 = -1
     // The socket that waits for the datagrams.
     private var datagramFD: Int32 = -1
+    // WP14: the sockets of the ipv6 address, when the app waits on one.
+    private var listenFD6: Int32 = -1
+    private var datagramFD6: Int32 = -1
     private var running = false
 
     // Which start of the gateway is the one that is running.
@@ -471,6 +487,9 @@ final class GatewayDataPlane {
     // the kernel looks a flow up by it: the answer of the filter has to come
     // from the same place the traffic was sent to.
     private var redirectAddress: String = "127.0.0.1"
+    // WP14: the ipv6 address the traffic of the ipv6 clients is redirected
+    // to, when the app waits on one.
+    private var redirectAddressV6: String?
     // The port the traffic of the network is redirected to.
     private var redirectPort: Int = GatewayDataPlane.redirectPort
 
@@ -514,6 +533,40 @@ final class GatewayDataPlane {
         options = newOptions
         hasConfiguration = true
         stateLock.unlock()
+    }
+
+    // WP05: the access policy of the clients of the gateway.
+    //
+    // It is put in beside the rules and under the same lock: a connection
+    // that is taken in after the policy changed is decided by the policy of
+    // now. The policy that was already in force for a connection that is
+    // open does not change the route of that connection.
+    func updateAccessPolicy(_ policy: GatewayAccessControl) {
+        stateLock.lock()
+        accessPolicy = policy
+        stateLock.unlock()
+        auditLock.lock()
+        auditedClients.removeAll()
+        auditLock.unlock()
+    }
+
+    // WP08: the connection limits of the clients of the gateway.
+    //
+    // The limits are put in at once and read on every connection and on
+    // every new flow of datagrams: a client that reached its limit is turned
+    // away from the next connection on, and the connections that are open
+    // keep the place they took.
+    func updateClientLimits(_ limits: [GatewayClientLimit]) {
+        clientLimiter.update(limits: limits)
+    }
+
+    // Whether a decision of a client has already been written down.
+    private func shouldAudit(_ key: String) -> Bool {
+        auditLock.lock()
+        defer { auditLock.unlock() }
+        let first = auditedClients.insert(key).inserted
+        if auditedClients.count > 1024 { auditedClients.removeAll() }
+        return first
     }
 
     // The whole configuration of the app goes in, or none of it does.
@@ -647,6 +700,13 @@ final class GatewayDataPlane {
         return current
     }
 
+    // What the second line of admission needs to know about a client.
+    private func admissionSnapshot() -> (policy: GatewayAccessControl, ownAddresses: Set<String>) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (accessPolicy, ownAddresses)
+    }
+
     // What the set of the proxies cannot carry.
     //
     // A rule that names a proxy or a chain that the set does not have is a
@@ -696,8 +756,9 @@ final class GatewayDataPlane {
     // to, or the kernel does not recognise it as the answer of the traffic
     // it redirected, and the client sees the answer of somebody else.
     func start(port: Int = GatewayDataPlane.redirectPort,
-               address: String = "127.0.0.1") -> Result<String, Failure> {
-        switch bind(port: port, address: address) {
+               address: String = "127.0.0.1",
+               addressV6: String? = nil) -> Result<String, Failure> {
+        switch bind(port: port, address: address, addressV6: addressV6) {
         case .failure(let failure):
             return .failure(failure)
         case .success:
@@ -715,6 +776,24 @@ final class GatewayDataPlane {
         }
     }
 
+    // WP14: the ipv6 address the app waits on, when it waits on one.
+    var boundAddressV6: String? {
+        startLock.lock()
+        defer { startLock.unlock() }
+        if let v6 = redirectAddressV6, !v6.isEmpty { return v6 }
+        return redirectAddress.contains(":") ? redirectAddress : nil
+    }
+
+    // WP14: the ipv6 address of the card the address belongs to, when the
+    // caller did not name one.
+    private static func siblingAddressV6(of address: String) -> String? {
+        guard !address.contains(":") else { return nil }
+        if let entry = LocalAddresses.all().first(where: { $0.address == address }) {
+            return LocalAddresses.addressV6(ofInterface: entry.name)
+        }
+        return nil
+    }
+
     // Binds the port without taking the traffic in yet.
     //
     // The port has to be listened on before the rules of the filter are put
@@ -728,7 +807,8 @@ final class GatewayDataPlane {
     // are started by go(), after the configuration went in. The connections
     // that come in between wait in the machine itself.
     func bind(port: Int = GatewayDataPlane.redirectPort,
-              address: String = "127.0.0.1") -> Result<String, Failure> {
+              address: String = "127.0.0.1",
+              addressV6: String? = nil) -> Result<String, Failure> {
         stop()
 
         let result = LocalProxySocket.listen(address: address,
@@ -761,9 +841,43 @@ final class GatewayDataPlane {
             return .failure(Failure("The sockets of the gateway could not be made to wait for nothing."))
         }
 
+        // WP14: the sockets of the ipv6 address, when the card has one and
+        // the primary address is an address of the other family. A failure
+        // here does not take the ipv4 gateway down: the address is left out,
+        // and the helper drops the ipv6 traffic of the clients rather than
+        // let it straight out.
+        var fd6: Int32 = -1
+        var datagram6: Int32 = -1
+        var chosenV6: String? = nil
+        if !address.contains(":") {
+            if let candidate = addressV6 ?? GatewayDataPlane.siblingAddressV6(of: address),
+               !candidate.isEmpty {
+                let result6 = LocalProxySocket.listen(address: candidate, port: port, interfaceName: nil)
+                let datagrams6 = LocalProxySocket.listenUDP(address: candidate, port: port)
+                if let listen6 = result6.fd, let datagramFD6 = datagrams6.fd,
+                   makeNotWaiting(listen6), makeNotWaiting(datagramFD6) {
+                    fd6 = listen6
+                    datagram6 = datagramFD6
+                    chosenV6 = candidate
+                } else {
+                    if let listen6 = result6.fd { Darwin.close(listen6) }
+                    if let datagramFD6 = datagrams6.fd { Darwin.close(datagramFD6) }
+                    log("The gateway could not listen on the ipv6 address \(candidate): the ipv6 traffic of the clients will be dropped",
+                        level: "WARN")
+                }
+            }
+        } else {
+            // the primary address is an ipv6 address: the sockets above are
+            // already of the ipv6 family
+            chosenV6 = address
+        }
+
         startLock.lock()
         listenFD = fd
         self.datagramFD = datagramFD
+        listenFD6 = fd6
+        datagramFD6 = datagram6
+        redirectAddressV6 = chosenV6
         redirectAddress = address
         redirectPort = port
         // The sockets of this start are not the sockets of the start before,
@@ -777,7 +891,11 @@ final class GatewayDataPlane {
         // client that asks this machine for a name has to be told where the
         // query really goes, and the addresses of the machine do not change
         // while the gateway is on.
-        ownAddresses = Set(LocalAddresses.all().map { $0.address } + ["127.0.0.1", address])
+        var own = LocalAddresses.all().map { $0.address }
+        own.append(contentsOf: LocalAddresses.allV6().map { $0.address })
+        own.append(contentsOf: ["127.0.0.1", "::1", address])
+        if let chosenV6 { own.append(chosenV6) }
+        ownAddresses = Set(own)
         stateLock.unlock()
 
         return .success("The gateway is listening on \(address):\(port).")
@@ -792,6 +910,8 @@ final class GatewayDataPlane {
         startLock.lock()
         let fd = listenFD
         let datagrams = datagramFD
+        let fd6 = listenFD6
+        let datagrams6 = datagramFD6
         let address = redirectAddress
         let port = redirectPort
         let mine = generation
@@ -814,6 +934,20 @@ final class GatewayDataPlane {
         datagramThread.stackSize = 512 * 1024
         datagramThread.start()
 
+        if fd6 >= 0, datagrams6 >= 0 {
+            let thread6 = Thread { [weak self] in
+                self?.acceptLoop(fd: fd6, generation: mine)
+            }
+            thread6.stackSize = 512 * 1024
+            thread6.start()
+
+            let datagramThread6 = Thread { [weak self] in
+                self?.datagramLoop(fd: datagrams6, generation: mine)
+            }
+            datagramThread6.stackSize = 512 * 1024
+            datagramThread6.start()
+        }
+
         return .success("The gateway is listening on \(address):\(port).")
     }
 
@@ -828,8 +962,13 @@ final class GatewayDataPlane {
         generation += 1
         let fd = listenFD
         let datagrams = datagramFD
+        let fd6 = listenFD6
+        let datagrams6 = datagramFD6
         listenFD = -1
         datagramFD = -1
+        listenFD6 = -1
+        datagramFD6 = -1
+        redirectAddressV6 = nil
         // The flows of the datagrams go with the socket they came in on, and
         // they are taken out of their place under the lock of the start: a
         // datagram that is on its way does not put a flow back into the place
@@ -848,19 +987,19 @@ final class GatewayDataPlane {
         // takes the traffic of any more. It holds the port, and the next
         // start cannot bind it: the gateway then stays down until the
         // machine is restarted, and the reason is in no log at all.
-        if fd >= 0 {
+        for socket in [fd, fd6] where socket >= 0 {
             if wasRunning {
                 // the accept in the thread comes back with an error, and the
                 // thread ends
-                shutdown(fd, SHUT_RDWR)
+                shutdown(socket, SHUT_RDWR)
             }
-            Darwin.close(fd)
+            Darwin.close(socket)
         }
-        if datagrams >= 0 {
+        for socket in [datagrams, datagrams6] where socket >= 0 {
             if wasRunning {
-                shutdown(datagrams, SHUT_RDWR)
+                shutdown(socket, SHUT_RDWR)
             }
-            Darwin.close(datagrams)
+            Darwin.close(socket)
         }
 
         // the flows of the datagrams are closed outside the lock: a flow
@@ -922,13 +1061,10 @@ final class GatewayDataPlane {
                 startLock.unlock()
                 break
             }
-            var address = sockaddr_in()
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.accept(fd, generic, &length)
-                }
-            }
+            // The peer of the connection is asked of the socket itself when
+            // the connection is served: the accept only has to take it in,
+            // and the address may be of either family.
+            let client = Darwin.accept(fd, nil, nil)
             startLock.unlock()
             if client < 0 {
                 if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
@@ -1038,8 +1174,8 @@ final class GatewayDataPlane {
                 startLock.unlock()
                 break
             }
-            var from = sockaddr_in()
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var from = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let count = withUnsafeMutablePointer(to: &from) { pointer -> Int in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
                     Darwin.recvfrom(fd, &buffer, buffer.count, 0, generic, &length)
@@ -1057,7 +1193,33 @@ final class GatewayDataPlane {
     }
 
     // One datagram of the network.
-    private func handle(datagram: Data, from client: sockaddr_in, generation mine: Int) {
+    private func handle(datagram: Data, from client: sockaddr_storage, generation mine: Int) {
+        // WP05: the second line of admission, after the datagram came in and
+        // before the kernel is asked where it was going. The filter of the
+        // machine is the first line; this one covers a filter that did not
+        // take a rule and a policy that changed while a flow was open.
+        let clientHost = GatewayDataPlane.text(of: client)
+        let snapshot = admissionSnapshot()
+        let decision = GatewayClientAdmission.decision(clientAddress: clientHost,
+                                                       ownAddresses: snapshot.ownAddresses,
+                                                       policy: snapshot.policy)
+        if decision == .deny {
+            if let line = GatewayClientAdmission.auditMessage(clientAddress: clientHost,
+                                                              transport: "UDP",
+                                                              decision: decision,
+                                                              policy: snapshot.policy),
+               shouldAudit("deny|\(clientHost)") {
+                log(line, level: "WARN")
+            }
+            return
+        }
+        if let line = GatewayClientAdmission.auditMessage(clientAddress: clientHost,
+                                                          transport: "UDP",
+                                                          decision: decision,
+                                                          policy: snapshot.policy),
+           shouldAudit("allow|\(clientHost)") {
+            log(line, level: "INFO")
+        }
         guard let flow = session(for: client, generation: mine) else { return }
         if flow.enqueue(datagram) { return }
         // The flow was over when the datagram came in: it had given its
@@ -1084,7 +1246,7 @@ final class GatewayDataPlane {
     // is kept until it has been quiet for a while. The flows that are quiet
     // are given up from time to time, and there is a cap on how many there
     // may be.
-    private func session(for client: sockaddr_in, generation mine: Int) -> GatewayUDPSession? {
+    private func session(for client: sockaddr_storage, generation mine: Int) -> GatewayUDPSession? {
         let key = GatewayUDPSession.key(for: client)
 
         // The flow that is there is looked for under the lock of the start.
@@ -1113,8 +1275,9 @@ final class GatewayDataPlane {
         // the flow answers with it, and the answer has to go out of the
         // socket of the start that took the datagram in.
         startLock.lock()
-        let fd = datagramFD
-        let address = redirectAddress
+        let clientIsV6 = GatewayDataPlane.family(of: client) == AF_INET6
+        let fd = clientIsV6 && datagramFD6 >= 0 ? datagramFD6 : datagramFD
+        let address = clientIsV6 ? (redirectAddressV6 ?? redirectAddress) : redirectAddress
         let port = redirectPort
         startLock.unlock()
         guard fd >= 0 else { return nil }
@@ -1151,6 +1314,28 @@ final class GatewayDataPlane {
             startLock.unlock()
             made.close()
             return existing
+        }
+        // WP08: the connection limit of the client, for the flows of
+        // datagrams. Every flow of a client counts as one connection; a new
+        // flow beyond the limit is not made, and the client is told so in
+        // the log.
+        let clientHost = GatewayDataPlane.text(of: client)
+        if let max = clientLimiter.limit(for: clientHost)?.maxConnections, max > 0 {
+            let open = udpSessions.values.filter {
+                !$0.isClosed && GatewayDataPlane.text(of: $0.clientAddress) == clientHost
+            }.count
+            if open >= max {
+                udpLock.unlock()
+                startLock.unlock()
+                made.close()
+                if shouldAudit("client-limit|\(clientHost)|UDP") {
+                    let line = GatewayClientLimit.auditMessage(clientAddress: clientHost,
+                                                               transport: "UDP",
+                                                               label: GatewayClientNamesStore.label(for: clientHost))
+                    log(line, level: "WARN")
+                }
+                return nil
+            }
         }
         let full = udpSessions.count >= GatewayUDPSession.flowLimit
         udpSessions[key] = made
@@ -1212,19 +1397,20 @@ final class GatewayDataPlane {
     // somebody else in the meantime is not a socket to answer from, and an
     // answer of the start before does not go out of the socket of this
     // start.
-    private func sendBack(_ payload: Data, to client: sockaddr_in, generation mine: Int) {
+    private func sendBack(_ payload: Data, to client: sockaddr_storage, generation mine: Int) {
         startLock.lock()
         defer { startLock.unlock() }
         guard running && generation == mine else { return }
-        let fd = datagramFD
+        let isV6 = GatewayDataPlane.family(of: client) == AF_INET6
+        let fd = isV6 && datagramFD6 >= 0 ? datagramFD6 : datagramFD
         guard fd >= 0 else { return }
         var to = client
+        let length = socklen_t(to.ss_len)
         payload.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             _ = withUnsafePointer(to: &to) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.sendto(fd, base, raw.count, 0, generic,
-                                  socklen_t(MemoryLayout<sockaddr_in>.size))
+                    Darwin.sendto(fd, base, raw.count, 0, generic, length)
                 }
             }
         }
@@ -1269,7 +1455,7 @@ final class GatewayDataPlane {
         let plan = GatewayDataPlane.plan(rules: context.rules, proxies: context.proxies, chains: context.chains,
                                          options: context.options,
                                          originalAddress: destination, originalPort: originalPort,
-                                         transport: .udp)
+                                         transport: .udp, clientAddress: clientAddress)
         if let note = plan.note {
             log(note, level: "WARN")
         }
@@ -1347,6 +1533,48 @@ final class GatewayDataPlane {
 
         guard let peer = GatewayDataPlane.peer(of: fd) else { return }
         guard let local = GatewayDataPlane.local(of: fd) else { return }
+
+        // WP05: the second line of admission, after the connection was taken
+        // in and before the kernel is asked where it was going. A client the
+        // policy denies is closed here, without a line to the helper and
+        // without a route: the filter of the machine is the first line, and
+        // this one is there for the policy that changed under open rules.
+        let snapshot = admissionSnapshot()
+        let decision = GatewayClientAdmission.decision(clientAddress: peer.address,
+                                                       ownAddresses: snapshot.ownAddresses,
+                                                       policy: snapshot.policy)
+        if decision == .deny {
+            if let line = GatewayClientAdmission.auditMessage(clientAddress: peer.address,
+                                                              transport: "TCP",
+                                                              decision: decision,
+                                                              policy: snapshot.policy),
+               shouldAudit("deny|\(peer.address)|\(peer.port)") {
+                log(line, level: "WARN")
+            }
+            return
+        }
+        if let line = GatewayClientAdmission.auditMessage(clientAddress: peer.address,
+                                                          transport: "TCP",
+                                                          decision: decision,
+                                                          policy: snapshot.policy),
+           shouldAudit("allow|\(peer.address)|\(peer.port)") {
+            log(line, level: "INFO")
+        }
+
+        // WP08: the connection limit of the client. The place is taken
+        // before the kernel is asked where the connection was going, and it
+        // is given back when the connection is over, so that a client that
+        // has reached its limit is turned away without a route.
+        guard clientLimiter.tryAcquire(clientAddress: peer.address) else {
+            if shouldAudit("client-limit|\(peer.address)|TCP") {
+                let line = GatewayClientLimit.auditMessage(clientAddress: peer.address,
+                                                           transport: "TCP",
+                                                           label: GatewayClientNamesStore.label(for: peer.address))
+                log(line, level: "WARN")
+            }
+            return
+        }
+        defer { clientLimiter.release(clientAddress: peer.address) }
 
         // Where the connection was going before it was redirected.
         //
@@ -1431,7 +1659,7 @@ final class GatewayDataPlane {
         let plan = GatewayDataPlane.plan(rules: context.rules, proxies: context.proxies, chains: context.chains,
                                          options: context.options,
                                          originalAddress: destination, originalPort: port,
-                                         names: names)
+                                         names: names, clientAddress: peer.address)
         if let note = plan.note {
             // the reason the traffic did not go where the rule said is worth
             // a line in the log: a rule that points at something that is not
@@ -1515,9 +1743,8 @@ final class GatewayDataPlane {
         var payload = answer
         // The clients are given the address of this machine, so that the
         // filter of the system only has to change the port of the traffic and
-        // not its address. The answer is changed to match.
-        if let given = GatewayDNS.addressGivenToClients,
-           let rewritten = DNSParser.rewriteAddresses(payload, to: given) {
+        // not its address. The answer is changed to match, for both families.
+        if let rewritten = GatewayDNS.rewriteAnswer(payload) {
             payload = rewritten
         }
         // The answer goes back with its two byte length in front: that is
@@ -1865,10 +2092,9 @@ final class GatewayDataPlane {
         // the addresses it really stood for.
         GatewayDNS.record(answer: message)
 
-        // The client is given the address of this machine.
+        // The client is given the addresses of this machine.
         var answer = message
-        if let given = GatewayDNS.addressGivenToClients,
-           let rewritten = DNSParser.rewriteAddresses(message, to: given) {
+        if let rewritten = GatewayDNS.rewriteAnswer(message) {
             answer = rewritten
         }
 
@@ -1892,15 +2118,15 @@ final class GatewayDataPlane {
 
     // The other end of a connection, as the socket sees it.
     static func peer(of fd: Int32) -> (address: String, port: Int)? {
-        var storage = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var storage = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
         let ok = withUnsafeMutablePointer(to: &storage) { pointer -> Int32 in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
                 Darwin.getpeername(fd, generic, &length)
             }
         }
         guard ok == 0 else { return nil }
-        return (text(of: storage), Int(UInt16(bigEndian: storage.sin_port)))
+        return (text(of: storage), port(of: storage))
     }
 
     // This end of a connection, as the socket sees it.
@@ -1909,15 +2135,15 @@ final class GatewayDataPlane {
     // sent the traffic to, and they are the second half of the question of
     // where the connection was going.
     static func local(of fd: Int32) -> (address: String, port: Int)? {
-        var storage = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var storage = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
         let ok = withUnsafeMutablePointer(to: &storage) { pointer -> Int32 in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
                 Darwin.getsockname(fd, generic, &length)
             }
         }
         guard ok == 0 else { return nil }
-        return (text(of: storage), Int(UInt16(bigEndian: storage.sin_port)))
+        return (text(of: storage), port(of: storage))
     }
 
     // The text of an address.
@@ -1928,6 +2154,84 @@ final class GatewayDataPlane {
             return "0.0.0.0"
         }
         return String(cString: buffer)
+    }
+
+    // WP14: the text of an address of either family.
+    static func text(of address: sockaddr_storage) -> String {
+        if address.ss_family == sa_family_t(AF_INET6) {
+            var copy = address
+            return withUnsafeBytes(of: &copy) { raw -> String in
+                let value = raw.bindMemory(to: sockaddr_in6.self).baseAddress!.pointee
+                return text(of: value)
+            }
+        }
+        if address.ss_family == sa_family_t(AF_INET) {
+            var copy = address
+            return withUnsafeBytes(of: &copy) { raw -> String in
+                let value = raw.bindMemory(to: sockaddr_in.self).baseAddress!.pointee
+                return text(of: value)
+            }
+        }
+        return "unknown"
+    }
+
+    // WP14: the text of an ipv6 address.
+    static func text(of address: sockaddr_in6) -> String {
+        var storage = address.sin6_addr
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &storage, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return "::"
+        }
+        return String(cString: buffer)
+    }
+
+    // WP14: the port of an address of either family.
+    static func port(of address: sockaddr_storage) -> Int {
+        if address.ss_family == sa_family_t(AF_INET6) {
+            var copy = address
+            return withUnsafeBytes(of: &copy) { raw -> Int in
+                let value = raw.bindMemory(to: sockaddr_in6.self).baseAddress!.pointee
+                return Int(UInt16(bigEndian: value.sin6_port))
+            }
+        }
+        if address.ss_family == sa_family_t(AF_INET) {
+            var copy = address
+            return withUnsafeBytes(of: &copy) { raw -> Int in
+                let value = raw.bindMemory(to: sockaddr_in.self).baseAddress!.pointee
+                return Int(UInt16(bigEndian: value.sin_port))
+            }
+        }
+        return 0
+    }
+
+    // WP14: the family of an address.
+    static func family(of address: sockaddr_storage) -> Int32 {
+        return Int32(address.ss_family)
+    }
+
+    // WP14: the storage of a v4 address, the shape the sockets use for both
+    // families.
+    static func storage(of address: sockaddr_in) -> sockaddr_storage {
+        var storage = sockaddr_storage()
+        withUnsafeMutableBytes(of: &storage) { raw in
+            withUnsafeBytes(of: address) { source in
+                let count = min(raw.count, source.count)
+                for index in 0..<count { raw[index] = source[index] }
+            }
+        }
+        return storage
+    }
+
+    // WP14: the storage of a v6 address.
+    static func storage(of address: sockaddr_in6) -> sockaddr_storage {
+        var storage = sockaddr_storage()
+        withUnsafeMutableBytes(of: &storage) { raw in
+            withUnsafeBytes(of: address) { source in
+                let count = min(raw.count, source.count)
+                for index in 0..<count { raw[index] = source[index] }
+            }
+        }
+        return storage
     }
 
     // MARK: - the log

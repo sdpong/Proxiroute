@@ -33,9 +33,9 @@ enum ChainPlan {
     }
 
     // what is wrong with a chain of these proxies. the types are checked
-    // because an http proxy cannot be a hop in the middle: it opens a tunnel
-    // with a CONNECT, and the reply can leave bytes behind that the next
-    // handshake would read as its own answer.
+    // because an http or https proxy cannot be a hop in the middle: it opens
+    // a tunnel with a CONNECT, and the reply can leave bytes behind that the
+    // next handshake would read as its own answer.
     static func problems(withProxyIds ids: [String], proxyTypes: [String: String]) -> [String] {
         var out: [String] = []
         if ids.isEmpty {
@@ -48,13 +48,13 @@ enum ChainPlan {
                 out.append("proxy \(i + 1) of the chain does not exist")
                 continue
             }
-            if type != "socks5" && type != "socks4" && type != "http" {
-                out.append("proxy \(i + 1) of the chain has the type '\(type)', it must be socks5, socks4 or http")
+            if type != "socks5" && type != "socks4" && type != "http" && type != "https" {
+                out.append("proxy \(i + 1) of the chain has the type '\(type)', it must be socks5, socks4, http or https")
                 continue
             }
-            // only the last hop may be an http proxy
-            if type == "http" && i != ids.count - 1 {
-                out.append("proxy \(i + 1) of the chain is an http proxy, only the last proxy of a chain may be one")
+            // only the last hop may be an http or https proxy
+            if (type == "http" || type == "https") && i != ids.count - 1 {
+                out.append("proxy \(i + 1) of the chain is an http or https proxy, only the last proxy of a chain may be one")
             }
         }
         for i in 1..<ids.count where ids[i] == ids[i - 1] {

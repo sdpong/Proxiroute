@@ -11,12 +11,16 @@ struct LocalProxyServerView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var settings = LocalProxySettings.load()
+    // The password of the server authentication is never part of the
+    // settings: it is typed here and goes to the Keychain on Save.
+    @State private var serverPassword = ""
+    @State private var saveError = ""
 
     var body: some View {
         VStack(spacing: 0) {
             headerView
             Divider()
-            LocalProxyServerForm(settings: $settings, viewModel: viewModel)
+            LocalProxyServerForm(settings: $settings, viewModel: viewModel, password: $serverPassword)
             Divider()
             footerView
         }
@@ -43,6 +47,11 @@ struct LocalProxyServerView: View {
 
     private var footerView: some View {
         HStack {
+            if !saveError.isEmpty {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
             Spacer()
             Button(L10n.t("Cancel")) {
                 dismiss()
@@ -50,13 +59,31 @@ struct LocalProxyServerView: View {
             .keyboardShortcut(.cancelAction)
 
             Button(L10n.t("Save")) {
-                viewModel.updateLocalProxySettings(settings)
-                dismiss()
+                save()
             }
             .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    // The password goes to the Keychain; the settings carry only the
+    // credential reference. An empty field leaves the saved password alone.
+    private func save() {
+        var updated = settings
+        if updated.accessControl.authentication.mode == .usernamePassword, !serverPassword.isEmpty {
+            let stored = LocalProxyAccess.applyPassword(
+                serverPassword,
+                to: &updated.accessControl.authentication,
+                store: KeychainCredentialStore.shared,
+                label: "Proxy Server")
+            guard stored else {
+                saveError = L10n.t("The password could not be saved to the Keychain.")
+                return
+            }
+        }
+        viewModel.updateLocalProxySettings(updated)
+        dismiss()
     }
 }
 
@@ -71,8 +98,21 @@ struct LocalProxyServerForm: View {
     @ObservedObject private var loc = LocalizationManager.shared
     @Binding var settings: LocalProxySettings
     @ObservedObject var viewModel: ProxiRouteViewModel
+    @Binding var password: String
 
     @State private var addresses = LocalAddresses.all()
+    // the text of the two CIDR lists is kept as it is typed, so that a comma
+    // does not jump to the next line while the person is still typing
+    @State private var allowedText: String
+    @State private var deniedText: String
+
+    init(settings: Binding<LocalProxySettings>, viewModel: ProxiRouteViewModel, password: Binding<String>) {
+        self._settings = settings
+        self._viewModel = ObservedObject(wrappedValue: viewModel)
+        self._password = password
+        self._allowedText = State(initialValue: LocalProxyAccess.rulesText(settings.wrappedValue.accessControl.trustedClients))
+        self._deniedText = State(initialValue: LocalProxyAccess.rulesText(settings.wrappedValue.accessControl.deniedClients))
+    }
 
     var body: some View {
         Form {
@@ -107,7 +147,7 @@ struct LocalProxyServerForm: View {
             } header: {
                 Text(L10n.t("The Server"))
             } footer: {
-                Text(L10n.t("UDP needs a SOCKS5 association, so it needs SOCKS5. The server has no password: everyone who can reach the port can use it."))
+                Text(L10n.t("UDP needs a SOCKS5 association, so it needs SOCKS5. Only clients allowed by the access policy can use the server."))
             }
 
             Section {
@@ -135,6 +175,81 @@ struct LocalProxyServerForm: View {
                 Text(L10n.t("Where It Listens"))
             } footer: {
                 Text(L10n.t("A port that another program is using is reported with the name of that program."))
+            }
+
+            Section {
+                Toggle(L10n.t("Use Access Control"), isOn: $settings.accessControl.enabled)
+
+                Picker(L10n.t("Default Policy"), selection: $settings.accessControl.defaultPolicy) {
+                    Text(L10n.t("Allow")).tag(AccessDefaultPolicy.allow)
+                    Text(L10n.t("Deny")).tag(AccessDefaultPolicy.deny)
+                }
+                .disabled(!settings.accessControl.enabled)
+
+                Text(L10n.t("Allowed (CIDR, one per line or comma separated)"))
+                TextEditor(text: allowedBinding)
+                    .font(.body.monospaced())
+                    .frame(height: 54)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.25)))
+
+                Text(L10n.t("Denied (CIDR, one per line or comma separated)"))
+                TextEditor(text: deniedBinding)
+                    .font(.body.monospaced())
+                    .frame(height: 54)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.25)))
+
+                if !ruleErrors.isEmpty {
+                    Text(L10n.t("These access rules are invalid and are ignored:"))
+                        .foregroundColor(.red)
+                    ForEach(ruleErrors, id: \.self) { error in
+                        Text(error)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+                }
+            } header: {
+                Text(L10n.t("Access Control"))
+            } footer: {
+                Text(L10n.t("A denied client is always refused. A client in neither list gets the default policy. The list is checked before the handshake."))
+            }
+
+            Section {
+                Toggle(L10n.t("Require Username and Password"), isOn: authBinding)
+
+                if settings.accessControl.authentication.mode == .usernamePassword {
+                    HStack {
+                        Text(L10n.t("Username"))
+                        Spacer()
+                        TextField("", text: usernameBinding)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 180)
+                    }
+                    HStack {
+                        Text(L10n.t("Password"))
+                        Spacer()
+                        SecureField(hasSavedPassword ? L10n.t("Leave empty to keep the saved password") : L10n.t("Enter the password"),
+                                    text: $password)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 220)
+                    }
+                    if hasSavedPassword {
+                        HStack {
+                            Text(L10n.t("A password is saved in the Keychain."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button(L10n.t("Forget Saved Password")) {
+                                LocalProxyAccess.removePassword(from: &settings.accessControl.authentication,
+                                                                store: KeychainCredentialStore.shared)
+                                password = ""
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text(L10n.t("Server Authentication"))
+            } footer: {
+                Text(L10n.t("When authentication is on, SOCKS5 clients must offer username and password (RFC 1929) and HTTP clients must answer the 407 challenge with Basic credentials. The password is kept in the Keychain and is never written to the preferences."))
             }
 
             Section {
@@ -185,6 +300,51 @@ struct LocalProxyServerForm: View {
         }
         .formStyle(.grouped)
         .frame(maxWidth: .infinity)
+    }
+
+    private var allowedBinding: Binding<String> {
+        Binding(
+            get: { allowedText },
+            set: { value in
+                allowedText = value
+                settings.accessControl.trustedClients = LocalProxyAccess.parseRules(value)
+            }
+        )
+    }
+
+    private var deniedBinding: Binding<String> {
+        Binding(
+            get: { deniedText },
+            set: { value in
+                deniedText = value
+                settings.accessControl.deniedClients = LocalProxyAccess.parseRules(value)
+            }
+        )
+    }
+
+    private var authBinding: Binding<Bool> {
+        Binding(
+            get: { settings.accessControl.authentication.mode == .usernamePassword },
+            set: { on in
+                settings.accessControl.authentication.mode = on ? .usernamePassword : .none
+                if !on { password = "" }
+            }
+        )
+    }
+
+    private var usernameBinding: Binding<String> {
+        Binding(
+            get: { settings.accessControl.authentication.username ?? "" },
+            set: { settings.accessControl.authentication.username = $0.isEmpty ? nil : $0 }
+        )
+    }
+
+    private var ruleErrors: [String] {
+        settings.accessControl.validationErrors()
+    }
+
+    private var hasSavedPassword: Bool {
+        settings.accessControl.authentication.passwordRef?.isValid == true
     }
 
     // the upstream is a picker of three kinds, so it is kept in one string

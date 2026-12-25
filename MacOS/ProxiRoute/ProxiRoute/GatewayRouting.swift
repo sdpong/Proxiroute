@@ -70,9 +70,12 @@ enum GatewayRouting {
                        proxies: [ProxyEndpoint],
                        chains: [String: [String]],
                        options: Options,
-                       target: FlowTarget) -> Decision {
+                       target: FlowTarget,
+                       clientAddress: String? = nil,
+                       clientMAC: String? = nil) -> Decision {
         let decision = ProxyRuleEngine.decide(rules: rules, target: target,
-                                              proxies: proxies, chains: chains)
+                                              proxies: proxies, chains: chains,
+                                              clientAddress: clientAddress, clientMAC: clientMAC)
 
         // a rule named this traffic: it decides, and the global mode is not
         // looked at

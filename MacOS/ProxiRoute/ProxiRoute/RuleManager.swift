@@ -262,11 +262,26 @@ struct RuleManager {
         applyRulesReporting(session: session, rules: rules, from: whereFrom, gate: gate, completion: completion)
     }
 
+    // the stable id of a rule of the preferences.
+    //
+    // The id is what the hits of a rule are counted by (WP04b), so it has to
+    // be the same after the rule is edited, reordered or sent to the
+    // extension again. The new id wins; a rule written before the id existed
+    // keeps its localId, and the aliases of the old Windows layout are read
+    // as well. A rule with no id at all has an empty one.
+    static func stableRuleID(of rule: [String: Any]) -> String {
+        for key in ["id", "localId", "Id", "LocalId"] {
+            if let value = rule[key] as? String, !value.isEmpty { return value }
+        }
+        return ""
+    }
+
     // the rules in the shape the extension reads them. the same shape is written
     // into the shared container, so the two ways of delivering them cannot drift
     static func rulePayload(_ rules: [[String: Any]]) -> [[String: Any]] {
         return rules.map { rule in
-            [
+            var payload: [String: Any] = [
+                "ruleID": stableRuleID(of: rule),
                 "processNames": rule["processNames"] as? String ?? "",
                 "targetHosts": rule["targetHosts"] as? String ?? "",
                 "targetPorts": rule["targetPorts"] as? String ?? "",
@@ -274,6 +289,18 @@ struct RuleManager {
                 "ruleAction": rule["action"] as? String ?? "DIRECT",
                 "enabled": rule["enabled"] as? Bool ?? true
             ]
+            // WP08: the client conditions go with the rule so that the
+            // identity of the list is the same on both sides.
+            if let clientMatch = RuleClientMatchCodec.dictionary(RuleClientMatchCodec.match(from: rule["clientMatch"])) {
+                payload["clientMatch"] = clientMatch
+            }
+            // WP13a: the outbound interface goes with the rule when one is
+            // named. A rule without one writes the same payload as before,
+            // so its identity does not move.
+            if let outboundInterface = RuleInterface.name(rule["outboundInterface"] as? String) {
+                payload["outboundInterface"] = outboundInterface
+            }
+            return payload
         }
     }
 

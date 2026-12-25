@@ -45,9 +45,10 @@ enum GatewayDNS {
     // the traffic to the wrong place.
     static func names(for address: String) -> [String] {
         guard !address.isEmpty else { return [] }
-        let known = DNSMapStore.shared.domains(forIP: address)
+        let key = DNSParser.canonicalAddress(address) ?? address
+        let known = DNSMapStore.shared.domains(forIP: key)
         guard !known.isEmpty else { return [] }
-        guard DNSMapStore.shared.latestDomain(forIP: address, maxAge: GatewayDNS.nameMaxAge) != nil else {
+        guard DNSMapStore.shared.latestDomain(forIP: key, maxAge: GatewayDNS.nameMaxAge) != nil else {
             return []
         }
         return known.filter { DNSMapStore.isSafeHostname($0) }
@@ -60,7 +61,8 @@ enum GatewayDNS {
     // asked for one of them might well answer with a different place.
     static func proxyName(for address: String) -> String? {
         guard !address.isEmpty else { return nil }
-        return DNSMapStore.shared.latestDomain(forIP: address, maxAge: GatewayDNS.nameMaxAge)
+        let key = DNSParser.canonicalAddress(address) ?? address
+        return DNSMapStore.shared.latestDomain(forIP: key, maxAge: GatewayDNS.nameMaxAge)
     }
 
     // A dns answer comes back: the name and the addresses it stands for.
@@ -71,10 +73,14 @@ enum GatewayDNS {
     @discardableResult
     static func record(answer: Data) -> (domain: String, ips: [String])? {
         guard let parsed = DNSParser.parse(answer) else { return nil }
-        DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
-        remember(name: parsed.domain, addresses: parsed.ips)
-        GatewayDNS.say("\(parsed.domain) is \(parsed.ips.joined(separator: ", "))")
-        return parsed
+        // An ipv6 address is written in more than one way, and the answer of
+        // a resolver and the address a socket names have to be the same key
+        // for the traffic of an ipv6 client to find its name.
+        let addresses = parsed.ips.map { DNSParser.canonicalAddress($0) ?? $0 }
+        DNSMapStore.shared.record(domain: parsed.domain, ips: addresses)
+        remember(name: parsed.domain, addresses: addresses)
+        GatewayDNS.say("\(parsed.domain) is \(addresses.joined(separator: ", "))")
+        return (parsed.domain, addresses)
     }
 
     // MARK: - the address the clients are given
@@ -94,6 +100,7 @@ enum GatewayDNS {
     // clients are given the addresses they asked for.
     private static let addressLock = NSLock()
     private static var givenAddress: String?
+    private static var givenAddressV6: String?
 
     // The address the clients are given.
     static var addressGivenToClients: String? {
@@ -102,11 +109,43 @@ enum GatewayDNS {
         return givenAddress
     }
 
+    // WP14: the ipv6 address the ipv6 clients are given, when the app waits
+    // on one. Nil leaves the aaaa records out of the answers, and the ipv6
+    // clients of the network fall back to the a records.
+    static var addressV6GivenToClients: String? {
+        addressLock.lock()
+        defer { addressLock.unlock() }
+        return givenAddressV6
+    }
+
     // The clients of the network are given the address of this machine.
     static func giveAddressToClients(_ address: String?) {
         addressLock.lock()
         givenAddress = address
+        if address == nil { givenAddressV6 = nil }
         addressLock.unlock()
+    }
+
+    // WP14: the clients of the network are given the two addresses of this
+    // machine, one for each family. The ipv6 address is nil when the app does
+    // not wait on one.
+    static func giveAddressesToClients(_ address: String?, _ addressV6: String?) {
+        addressLock.lock()
+        givenAddress = address
+        givenAddressV6 = addressV6
+        addressLock.unlock()
+    }
+
+    // An answer with the addresses of this machine in it.
+    //
+    // WP14: the a records get the ipv4 address the app waits on and the aaaa
+    // records get its ipv6 address. A family that the app does not wait on
+    // is left out of the answer, and the client falls back to the other one.
+    static func rewriteAnswer(_ data: Data) -> Data? {
+        let v4 = addressGivenToClients
+        let v6 = addressV6GivenToClients
+        guard v4 != nil || v6 != nil else { return nil }
+        return DNSParser.rewriteAddresses(data, toIPv4: v4, toIPv6: v6)
     }
 
     // MARK: - the names and the addresses they stood for
@@ -158,10 +197,14 @@ enum GatewayDNS {
     }
 
     // The addresses of a name, asked of the system.
+    //
+    // WP14: both families are asked for. The ipv4 addresses come first, so
+    // the way the ipv4 traffic was sent before is the way it is sent now; the
+    // ipv6 addresses follow it for the traffic of the ipv6 clients.
     private static func resolve(_ name: String) -> [String] {
         var hints = addrinfo(
             ai_flags: AI_ADDRCONFIG,
-            ai_family: AF_INET,
+            ai_family: AF_UNSPEC,
             ai_socktype: SOCK_STREAM,
             ai_protocol: 0,
             ai_addrlen: 0,
@@ -176,13 +219,22 @@ enum GatewayDNS {
         var out: [String] = []
         var item: UnsafeMutablePointer<addrinfo>? = first
         while let current = item {
-            if current.pointee.ai_family == AF_INET, let place = current.pointee.ai_addr {
-                var raw = place.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                if inet_ntop(AF_INET, &raw, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
-                    let text = String(cString: buffer)
-                    if !out.contains(text) { out.append(text) }
+            if let place = current.pointee.ai_addr {
+                var text: String?
+                if current.pointee.ai_family == AF_INET {
+                    var raw = place.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                    var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &raw, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        text = String(cString: buffer)
+                    }
+                } else if current.pointee.ai_family == AF_INET6 {
+                    var raw = place.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                    var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &raw, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        text = String(cString: buffer)
+                    }
                 }
+                if let text, !out.contains(text) { out.append(text) }
             }
             item = current.pointee.ai_next
         }

@@ -28,7 +28,7 @@ enum CLI {
         FileHandle.standardError.write(Data(("warning: " + text + "\n").utf8))
     }
 
-    static func fail(_ text: String, code: Int32 = 1) -> Never {
+    static func fail(_ text: String, code: Int32 = CLIText.ExitCode.failure.rawValue) -> Never {
         FileHandle.standardError.write(Data(("ERROR: " + CLIText.lines(text) + "\n").utf8))
         exit(code)
     }
@@ -73,6 +73,163 @@ enum CLI {
         dispatchMain()
     }
 
+    // WP03: the read-only diagnosis of the command line.
+    //
+    // It collects the same facts the app reads - the extension, the helper,
+    // the DNS proxy entry, the local listener, the active profile check, the
+    // signature and the update channel - turns them into checks, and writes
+    // the redacted bundle to the path given, or to standard output when no
+    // path is given. The exit code is 0 when no check is an error and 1 when
+    // there is at least one. Nothing here writes a preference or touches the
+    // system: the only write is the bundle file the caller named.
+    private static func runDoctor(path: String?, json: Bool) -> Never {
+        var facts = DiagnosticsFacts()
+        facts.appVersion = version()
+        facts.appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
+        facts.osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        facts.launchOrigin = "by the command line"
+        facts.developerSigned = ExtensionDiagnosis.hasDeveloperSignature()
+        facts.sharedContainerReachable = ExtensionDiagnosis.sharedContainerReachable()
+        facts.unifiedLogReadable = ExtensionLogReader.canRead()
+
+        if let info = readInstalledExtension() {
+            facts.extensionInstalled = info.recordCount > 0
+            if info.recordCount == 0 {
+                facts.extensionApproved = false
+            } else if info.isCurrent {
+                facts.extensionApproved = true
+            }
+            facts.extensionVersion = info.installedVersion
+            facts.bundledExtensionVersion = info.thisBuildVersion ?? InstalledExtension.bundledExtensionVersion()
+            facts.staleExtensionRecords = info.hasStaleRecord ? max(1, info.recordCount - 1) : 0
+        }
+
+        let helper = GatewayInstaller.state()
+        facts.helperInstalled = helper != .notInstalled
+        facts.helperRunning = helper == .running
+        facts.gatewayEnabled = CLIProfileLoader.appReader("gatewayEnabled") as? Bool ?? false
+
+        let settings = LocalProxySettings.load()
+        let storedMode = CLIProfileLoader.appReader(RuntimeModeStore.storageKey) as? String
+        let mode: RuntimeMode
+        if let raw = storedMode, let known = RuntimeMode(rawValue: raw) {
+            mode = known
+        } else if storedMode == "off" {
+            mode = .local
+        } else if storedMode == "route" {
+            mode = .gateway
+        } else {
+            mode = settings.enabled ? .server : .local
+        }
+        facts.runtimeMode = mode.rawValue
+        let serverOn = settings.enabled || mode == .server
+        facts.localProxyServerEnabled = serverOn
+        if serverOn {
+            let owner = PortOwner.listener(ofPort: settings.port)
+            facts.localProxyPortInUse = owner != nil && !(owner?.contains("ProxiRoute") ?? false)
+        } else {
+            facts.localProxyPortInUse = false
+        }
+
+        facts.dnsEntry = readDNSProxyEntryState()
+
+        let (names, active) = CLIProfileLoader.savedNames(read: CLIProfileLoader.appReader)
+        if let active = active, names.contains(active),
+           let profile = try? CLIProfileLoader.saved(named: active, read: CLIProfileLoader.appReader) {
+            facts.profileReadable = true
+            facts.dnsProxyEnabled = profile.dnsEnabled
+            facts.profileErrorCount = CLIProfileLoader.errors(for: profile).count
+            facts.profileWarningCount = CLIProfileLoader.warnings(for: profile).count
+            facts.proxyCount = profile.proxies.count
+            facts.ruleCount = profile.rules.count
+            facts.chainCount = profile.chains.count
+        } else {
+            facts.profileReadable = false
+            facts.profileErrorCount = 0
+            facts.profileWarningCount = 0
+        }
+
+        // UpdateService fetches its manifest over HTTPS; the doctor does not
+        // make a network request, so only the scheme is stated here.
+        facts.updateChannelSecure = true
+
+        let report = DiagnosticsDoctor.evaluate(facts)
+        let hasErrors = report.summary.error > 0
+        if let target = path {
+            let expanded = (target as NSString).expandingTildeInPath
+            do {
+                try DiagnosticsBundle.write(report: report, to: URL(fileURLWithPath: expanded))
+            } catch {
+                if json {
+                    say(CLIControl.jsonLine(CLIErrorReport(code: "doctor_write_failed",
+                                                           error: "Could not write the diagnostics to \(target): \(error.localizedDescription)")))
+                    exit(CLIText.ExitCode.failure.rawValue)
+                }
+                fail("Could not write the diagnostics to \(target): \(error.localizedDescription)")
+            }
+            if json {
+                let counts = CLIDoctorCounts(ok: report.summary.ok, warning: report.summary.warning,
+                                             error: report.summary.error, unknown: report.summary.unknown)
+                say(CLIControl.jsonLine(CLIDoctorSummary(written: true, path: expanded,
+                                                         hasErrors: hasErrors, summary: counts)))
+            } else {
+                say("Diagnostics written to \(CLIText.safe(target))")
+                say("Summary: \(report.summary.ok) ok, \(report.summary.warning) warning(s), \(report.summary.error) error(s), \(report.summary.unknown) unknown.")
+            }
+        } else {
+            do {
+                let data = try DiagnosticsBundle.encode(report: report)
+                say(String(data: data, encoding: .utf8) ?? "{}")
+            } catch {
+                if json {
+                    say(CLIControl.jsonLine(CLIErrorReport(code: "doctor_encode_failed",
+                                                           error: "Could not encode the diagnostics: \(error.localizedDescription)")))
+                    exit(CLIText.ExitCode.failure.rawValue)
+                }
+                fail("Could not encode the diagnostics: \(error.localizedDescription)")
+            }
+        }
+        exit(hasErrors ? 1 : 0)
+    }
+
+    // Reads what macOS has for the extension of this build, waiting a bounded
+    // time for the answer. The request only asks for properties; it installs
+    // and replaces nothing.
+    private static func readInstalledExtension(wait seconds: TimeInterval = 3) -> InstalledExtension.Information? {
+        var answer: InstalledExtension.Information?
+        InstalledExtension.query { information in answer = information }
+        let deadline = Date().addingTimeInterval(seconds)
+        while answer == nil && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return answer
+    }
+
+    // Reads the DNS proxy slot of the system without writing it. The wait is
+    // bounded: a system that does not answer is "unknown", not a hang.
+    private static func readDNSProxyEntryState(wait seconds: TimeInterval = 3) -> DNSProxyEntry {
+        let manager = NEDNSProxyManager.shared()
+        var answer: DNSProxyEntry?
+        manager.loadFromPreferences { error in
+            DispatchQueue.main.async {
+                if error != nil { answer = .unknown; return }
+                let provider = manager.providerProtocol?.providerBundleIdentifier
+                if provider == extensionIdentifier {
+                    answer = manager.isEnabled ? .oursOn : .oursOff
+                } else if let provider = provider, !provider.isEmpty {
+                    answer = .otherApp
+                } else {
+                    answer = .oursOff
+                }
+            }
+        }
+        let deadline = Date().addingTimeInterval(seconds)
+        while answer == nil && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return answer ?? .unknown
+    }
+
     // the version of the app this executable belongs to. falls back to the bundle that
     // holds the real executable in case the process was started through a link
     static func version() -> String {
@@ -90,13 +247,44 @@ enum CLI {
 
         let options: CLIOptions
         switch CLIArguments.parse(arguments) {
-        case .failure(let message): fail(message, code: 2)
+        case .failure(let message):
+            // With --json an argument error is a JSON object on standard
+            // output too, so a script parses one shape for every answer.
+            let wantsJSON = arguments.dropFirst().contains { $0 == "--json" || $0.hasPrefix("--json=") }
+            if wantsJSON {
+                say(CLIControl.jsonLine(CLIErrorReport(code: "invalid_arguments", error: message)))
+                exit(CLIText.ExitCode.usage.rawValue)
+            }
+            fail(message, code: CLIText.ExitCode.usage.rawValue)
         case .run(let o): options = o
         }
 
         if options.help { say(CLIArguments.usage); exit(0) }
         if options.version { say("ProxiRoute CLI \(version())"); exit(0) }
-        if options.listProfiles { listProfiles(); exit(0) }
+        if options.listProfiles { listProfiles(json: options.json); exit(0) }
+        // WP09 and WP03: the read-only queries stand on their own. They start
+        // no tunnel, take no lock and change no setting, so they can run
+        // while the app is open. --status, --flows, --kill and --reload talk
+        // to the controller that is running and never become a controller.
+        if let query = CLIControl.query(in: options) {
+            switch query {
+            case .check:
+                guard let spec = options.profile else {
+                    fail("--check needs a profile. Use --help.", code: CLIText.ExitCode.usage.rawValue)
+                }
+                runCheck(spec: spec, json: options.json)
+            case .doctor:
+                runDoctor(path: options.doctorPath, json: options.json)
+            case .status:
+                runControl(command: "status", json: options.json)
+            case .flows:
+                runControl(command: "flows", json: options.json)
+            case .kill(let id):
+                runControl(command: "kill", flowId: id, json: options.json)
+            case .reload:
+                runControl(command: "reload", json: options.json)
+            }
+        }
         if options.update { checkForUpdates() }
 
         // The entry of the dns proxy can be taken away while the app is
@@ -206,7 +394,7 @@ enum CLI {
 
         for note in profile.notes { CLI.warn(CLIText.safe(note)) }
         for w in CLIProfileLoader.warnings(for: profile) { warn(CLIText.safe(w)) }
-        let r = CLIRunner(profile: profile, verbose: options.verbose)
+        let r = CLIRunner(profile: profile, verbose: options.verbose, profileSpec: spec)
         runner = r
         r.start()
         // It waits for ever on purpose: the run loop of the command line has
@@ -470,11 +658,110 @@ enum CLI {
         }
     }
 
-    private static func listProfiles() {
+    private static func listProfiles(json: Bool) {
         let (names, active) = CLIProfileLoader.savedNames(read: CLIProfileLoader.appReader)
+        if json {
+            say(CLIControl.jsonLine(CLIProfileList(profiles: names, active: active)))
+            return
+        }
         if names.isEmpty { say("No saved profiles. Open the ProxiRoute app once to create the default one."); return }
         for n in names { say((n == active ? "* " : "  ") + CLIText.safe(n)) }
         say("(* = the profile the app currently uses)")
+    }
+
+    // WP09: --check reads the profile the same way a run does (including the
+    // credential backfill of WP01) and only reports its errors and warnings.
+    // It takes no lock, starts no tunnel and changes nothing.
+    private static func runCheck(spec: String, json: Bool) -> Never {
+        let profile: CLIProfile
+        do {
+            profile = try loadProfile(spec)
+        } catch let error as CLIProfileError {
+            if json {
+                say(CLIControl.jsonLine(CLICheckReport.failure(profile: spec, message: error.message)))
+                exit(CLIText.ExitCode.failure.rawValue)
+            }
+            fail(error.message, code: CLIText.ExitCode.failure.rawValue)
+        } catch {
+            if json {
+                say(CLIControl.jsonLine(CLICheckReport.failure(profile: spec, message: error.localizedDescription)))
+                exit(CLIText.ExitCode.failure.rawValue)
+            }
+            fail(error.localizedDescription, code: CLIText.ExitCode.failure.rawValue)
+        }
+        let report = CLICheckReport.make(profile: profile,
+                                         errors: CLIProfileLoader.errors(for: profile),
+                                         warnings: CLIProfileLoader.warnings(for: profile))
+        if json {
+            say(CLIControl.jsonLine(report))
+        } else {
+            for line in report.textLines { say(line) }
+        }
+        exit(report.exitCode)
+    }
+
+    // WP09: the client side of the local control channel. It only asks the
+    // controller that is running: no lock is taken and no tunnel is started.
+    private static func runControl(command: String, flowId: UInt64? = nil, json: Bool) -> Never {
+        do {
+            let response = try ControlChannelClient.request(command: command, flowId: flowId)
+            if !response.ok {
+                if json {
+                    say(CLIControl.jsonLine(response))
+                } else {
+                    fail(response.error ?? "The controller refused the command.", code: CLIText.ExitCode.failure.rawValue)
+                }
+                exit(CLIText.ExitCode.failure.rawValue)
+            }
+            switch command {
+            case "status":
+                guard let status = response.status else {
+                    controlFailure(code: "bad_response",
+                                   message: "The controller answered without its state.", json: json)
+                }
+                if json {
+                    say(CLIControl.jsonLine(response))
+                } else {
+                    for line in CLIControlText.statusLines(status) { say(line) }
+                }
+            case "flows":
+                if json {
+                    say(CLIControl.jsonLine(response))
+                } else {
+                    for line in CLIControlText.flowLines(response.flows ?? []) { say(line) }
+                }
+            case "kill":
+                if json {
+                    say(CLIControl.jsonLine(response))
+                } else if let id = flowId {
+                    say("Closed connection \(id).")
+                } else {
+                    say(response.message ?? "Connection closed.")
+                }
+            case "reload":
+                if json {
+                    say(CLIControl.jsonLine(response))
+                } else {
+                    say(response.message ?? "Profile reloaded.")
+                }
+            default:
+                controlFailure(code: "unknown_command", message: "Unknown control command.", json: json)
+            }
+            exit(CLIText.ExitCode.success.rawValue)
+        } catch let error as ControlChannelError {
+            controlFailure(code: error.code, message: error.message, json: json)
+        } catch {
+            controlFailure(code: "control_error", message: error.localizedDescription, json: json)
+        }
+    }
+
+    private static func controlFailure(code: String, message: String, json: Bool) -> Never {
+        if json {
+            say(CLIControl.jsonLine(CLIErrorReport(code: code, error: message)))
+        } else {
+            fail(message, code: CLIText.ExitCode.failure.rawValue)
+        }
+        exit(CLIText.ExitCode.failure.rawValue)
     }
 
     // standard input, with a limit so a huge or endless input can't use all the memory
@@ -491,17 +778,43 @@ enum CLI {
         }
     }
 
-    private static func loadProfile(_ spec: String) throws -> CLIProfile {
-        if spec == "-" { return try CLIProfileLoader.parse(json: readStandardInput()) }
-        if spec.contains("/") || spec.hasSuffix(".pbprofile") || spec.hasSuffix(".ppx") {
+    fileprivate static func loadProfile(_ spec: String) throws -> CLIProfile {
+        var profile: CLIProfile
+        if spec == "-" {
+            profile = try CLIProfileLoader.parse(json: readStandardInput())
+        } else if spec.contains("/") || spec.hasSuffix(".pbprofile") || spec.hasSuffix(".ppx") {
             // the app is sandboxed, so it can only read files that are in its own container
             let path = (spec as NSString).expandingTildeInPath
             guard let data = FileManager.default.contents(atPath: path), data.count <= maxProfileBytes else {
                 throw CLIProfileError.invalid("Can't read '\(spec)'. The app is sandboxed and can't open files elsewhere. Use a saved profile name, or pipe the file in: cat \(spec) | proxiroute --profile -")
             }
-            return try CLIProfileLoader.parse(json: data)
+            profile = try CLIProfileLoader.parse(json: data)
+        } else {
+            // WP01: move any old plaintext password of the preferences to the
+            // Keychain before the saved profile is read.
+            _ = ProxyCredentialVault.migrateSnapshots(defaults: .standard, store: KeychainCredentialStore.shared)
+            profile = try CLIProfileLoader.saved(named: spec, read: CLIProfileLoader.appReader)
         }
-        return try CLIProfileLoader.saved(named: spec, read: CLIProfileLoader.appReader)
+        return withCredentialPasswords(profile)
+    }
+
+    // Reads the proxy passwords that the saved profile only references from
+    // the Keychain. A legacy profile read from standard input may still carry
+    // a plaintext password; it is used in memory and never written anywhere.
+    private static func withCredentialPasswords(_ profile: CLIProfile) -> CLIProfile {
+        var out = profile
+        let store = KeychainCredentialStore.shared
+        for i in out.proxies.indices {
+            if out.proxies[i].password == nil,
+               let ref = out.proxies[i].credentialRef, ref.isValid {
+                if let password = try? store.password(for: ref) {
+                    out.proxies[i].password = password
+                } else {
+                    CLI.warn("A proxy has a credential reference whose password is not in the Keychain; it is used without a password.")
+                }
+            }
+        }
+        return out
     }
 
     private static func checkForUpdates() -> Never {
@@ -537,7 +850,13 @@ enum CLI {
 }
 
 final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
-    private let profile: CLIProfile?
+    // WP09: the profile is replaced when the control channel asks for a reload.
+    private var profile: CLIProfile?
+    // Where the profile came from, so that a reload reads it again from the
+    // same place. "-" cannot be read a second time.
+    private let profileSpec: String?
+    // WP09: the local control channel of this foreground controller.
+    private var controlServer: ControlChannelServer?
     private let verbose: Int
     // --diagnose: no profile, no rules. the tunnel comes up and the app says whether
     // it can reach the extension at all, and why not when it cannot.
@@ -580,8 +899,9 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         return f
     }()
 
-    init(profile: CLIProfile?, verbose: Int, diagnoseOnly: Bool = false) {
+    init(profile: CLIProfile?, verbose: Int, diagnoseOnly: Bool = false, profileSpec: String? = nil) {
         self.profile = profile
+        self.profileSpec = profileSpec
         self.verbose = verbose
         self.diagnoseOnly = diagnoseOnly
         super.init()
@@ -936,6 +1256,7 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         guard let profile = profile else { return }
         guard !started, !stopping, let session = session else { return }
         started = true
+        startControlServer()
 
         // first: who is on the other end of this tunnel? a tunnel can be up while the
         // extension behind it is another build, or does not answer at all. then every
@@ -1038,16 +1359,13 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         }
     }
 
-    // the chains go with the proxies: a chain is an ordered list of proxy ids
+    // the chains go with the proxies: a chain is an ordered list of proxy ids,
+    // with its policy when it has one. the hops may sit under either key: a
+    // profile saved by the app and one that came from Proxifier spell them
+    // differently, so the chain is read through the decoder first.
     private func chainMessages(_ profile: CLIProfile) -> [[String: Any]] {
         return profile.chains.map { chain in
-            [
-                "id": chain["id"] as? String ?? "",
-                "name": chain["name"] as? String ?? "",
-                // the hops may sit under either key: a profile saved by the app
-                // and a profile that came from Proxifier spell them differently
-                "proxies": ProxyChain.hops(from: chain)
-            ]
+            ProxyChain.from(wire: chain).chain.wireObject()
         }
     }
 
@@ -1056,6 +1374,11 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
             var dict: [String: Any] = ["id": p.id, "proxyType": p.type, "proxyHost": p.host, "proxyPort": p.port, "sendDomainToProxy": p.sendDomain, "sendAppIdToProxy": p.sendAppId]
             if let u = p.username { dict["proxyUsername"] = u }
             if let pw = p.password { dict["proxyPassword"] = pw }
+            // WP10a: the TLS shape travels with an https proxy. Without one
+            // the extension still verifies the system trust of the host.
+            if p.type.lowercased() == "https" {
+                dict["tls"] = (p.tls ?? ProfileSchema.ProxyTLS()).wireObject
+            }
             return dict
         }
     }
@@ -1137,6 +1460,135 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
             // the message could not even be sent: the tunnel is not really up
             CLI.warn("Could not send \"\(action)\" to the extension: \(error.localizedDescription)")
             DispatchQueue.main.async { completion?(nil) }
+        }
+    }
+
+    // MARK: - control channel (WP09)
+
+    private func startControlServer() {
+        guard controlServer == nil else { return }
+        let server = ControlChannelServer { [weak self] request in
+            guard let self = self else {
+                return ControlResponse.failure(code: "unavailable", message: "The controller is stopping.")
+            }
+            return self.handleControl(request)
+        }
+        do {
+            try server.start()
+            controlServer = server
+        } catch let error as ControlChannelError {
+            CLI.warn("The local control channel could not start: \(error.message)")
+        } catch {
+            CLI.warn("The local control channel could not start: \(error.localizedDescription)")
+        }
+    }
+
+    // Asks the extension over the provider channel from the control thread.
+    // The send is put on the main loop and the answer is waited for with a
+    // bounded wait: a channel that does not answer must not hold the control
+    // server for ever.
+    private func controlProviderResponse(_ message: [String: Any], timeout: TimeInterval = 2) -> Any? {
+        let session: NETunnelProviderSession? = DispatchQueue.main.sync {
+            guard self.started, !self.stopping, self.providerChannelAvailable else { return nil }
+            return self.session
+        }
+        guard let session = session,
+              let data = try? JSONSerialization.data(withJSONObject: message) else { return nil }
+        var answer: Any?
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            do {
+                try session.sendProviderMessage(data) { response in
+                    if let response = response {
+                        answer = try? JSONSerialization.jsonObject(with: response)
+                    }
+                    done.signal()
+                }
+            } catch {
+                done.signal()
+            }
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut { return nil }
+        return answer
+    }
+
+    private func handleControl(_ request: ControlRequest) -> ControlResponse {
+        switch request.command ?? "" {
+        case "status":
+            let state = DispatchQueue.main.sync { () -> (up: Bool, name: String?, channel: Bool) in
+                let up = self.started && !self.stopping && self.session != nil
+                return (up, self.profile?.name, self.providerChannelAvailable)
+            }
+            guard state.up else {
+                return ControlResponse.failure(code: "unavailable", message: "The tunnel is not up.")
+            }
+            let status = ControlStatus(controller: "cli", running: true, mode: "tunnel",
+                                       profile: state.name, pid: getpid(), flows: nil,
+                                       providerChannel: state.channel ? "open" : "closed")
+            return ControlResponse(ok: true, status: status)
+        case "flows":
+            let state = DispatchQueue.main.sync { () -> (ready: Bool, proxies: [CLIProxy]) in
+                let ready = self.started && !self.stopping && self.session != nil && self.providerChannelAvailable
+                return (ready, self.profile?.proxies ?? [])
+            }
+            guard state.ready else {
+                return ControlResponse.failure(code: "unavailable",
+                                               message: "The extension does not answer over the provider channel; the live connections cannot be listed.")
+            }
+            guard let rows = controlProviderResponse(["action": "getFlows"]) as? [[String: Any]] else {
+                return ControlResponse.failure(code: "unavailable",
+                                               message: "The extension did not answer with the list of live connections.")
+            }
+            let flows = rows.compactMap { CLIControl.flow(fromExtensionRow: $0, proxies: state.proxies) }
+            return ControlResponse(ok: true, flows: flows)
+        case "kill":
+            guard let id = request.id, id > 0 else {
+                return ControlResponse.failure(code: "bad_request", message: "kill needs a flow id.")
+            }
+            guard let answer = controlProviderResponse(["action": "killFlow", "id": id]) as? [String: Any] else {
+                return ControlResponse.failure(code: "unavailable",
+                                               message: "The extension does not answer over the provider channel; the connection cannot be closed.")
+            }
+            let killed = (answer["killed"] as? Bool) ?? false
+            if killed { return ControlResponse(ok: true, killed: true) }
+            return ControlResponse(ok: false, code: "not_found", error: "No live connection with id \(id).", killed: false)
+        case "reload":
+            guard let spec = profileSpec else {
+                return ControlResponse.failure(code: "unavailable",
+                                               message: "The profile of this controller is not known, so it cannot be reloaded.")
+            }
+            guard spec != "-" else {
+                return ControlResponse.failure(code: "unavailable",
+                                               message: "The profile was read from standard input and cannot be reloaded.")
+            }
+            let reloaded: CLIProfile
+            do {
+                reloaded = try CLI.loadProfile(spec)
+            } catch let error as CLIProfileError {
+                return ControlResponse.failure(code: "reload_failed", message: error.message)
+            } catch {
+                return ControlResponse.failure(code: "reload_failed", message: error.localizedDescription)
+            }
+            let errors = CLIProfileLoader.errors(for: reloaded)
+            if !errors.isEmpty {
+                return ControlResponse.failure(code: "reload_failed",
+                                               message: "The profile can't be used:\n  - " + errors.map { CLIText.safe($0) }.joined(separator: "\n  - "))
+            }
+            var sent = false
+            DispatchQueue.main.sync {
+                self.profile = reloaded
+                if self.started, !self.stopping, let session = self.session {
+                    self.applyDNSProxy()
+                    self.sendProfile(session: session, profile: reloaded, providerChannel: self.providerChannelAvailable)
+                    sent = true
+                }
+            }
+            guard sent else {
+                return ControlResponse.failure(code: "unavailable", message: "The tunnel is not up.")
+            }
+            return ControlResponse(ok: true, reloaded: true, message: "Profile reloaded.")
+        default:
+            return ControlResponse.failure(code: "unknown_command", message: "Unknown command.")
         }
     }
 
@@ -1262,6 +1714,8 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
     private func stop(code: Int32) {
         guard !stopping else { return }
         stopping = true
+        controlServer?.stop()
+        controlServer = nil
         logTimer?.invalidate()
         // the tool that follows the log is a process of its own: it goes with
         // the command

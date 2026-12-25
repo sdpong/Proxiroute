@@ -309,14 +309,14 @@ final class GatewayDNSBridge {
     }
 
     // One datagram goes out to the relay of the proxy.
-    private static func send(_ datagram: Data, to address: sockaddr_in, on fd: Int32) -> Bool {
+    private static func send(_ datagram: Data, to address: sockaddr_storage, on fd: Int32) -> Bool {
         var to = address
+        let length = socklen_t(to.ss_len)
         return datagram.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             let sent = withUnsafePointer(to: &to) { pointer -> Int in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                    Darwin.sendto(fd, base, raw.count, 0, generic,
-                                  socklen_t(MemoryLayout<sockaddr_in>.size))
+                    Darwin.sendto(fd, base, raw.count, 0, generic, length)
                 }
             }
             return sent == datagram.count

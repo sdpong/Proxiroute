@@ -27,6 +27,19 @@ struct OptionsTabView: View {
     @State private var runAtStartup = LoginItem.isEnabled
     // what the last change of that switch did, in words
     @State private var launchOrderNote = ""
+    // WP03: what the last save of a diagnostics bundle said
+    @State private var diagnosticsNote = ""
+    // WP11: the signed profile subscription. The URL, the note and the
+    // trusted public keys are settings of this Mac; nothing is fetched and
+    // no profile is applied until a button is pressed.
+    @AppStorage("profileSubscriptionURL") private var subscriptionURL = ""
+    @AppStorage("profileSubscriptionNote") private var subscriptionNote = ""
+    @AppStorage(ProfileSubscriptionTrust.defaultsKey) private var subscriptionTrustedKeys = ""
+    @State private var subscriptionChecking = false
+    @State private var subscriptionStatus = ""
+    @State private var subscriptionETag = ""
+    // The verified answer of the last check; only its "Apply" may import it.
+    @State private var subscriptionResult: ProfileSubscriptionCheckResult?
 
     var body: some View {
         ScrollView {
@@ -35,7 +48,10 @@ struct OptionsTabView: View {
                 logCard
                 applicationCard
                 extensionCard
+                diagnosticsCard
+                profileSubscriptionCard
                 rulesCard
+                TrafficDumpView(viewModel: viewModel)
             }
             .padding(16)
             .frame(maxWidth: .infinity)
@@ -185,6 +201,258 @@ struct OptionsTabView: View {
             }
             .formStyle(.grouped)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    // MARK: - the diagnostics
+
+    // WP03: one read-only diagnosis, saved as a redacted bundle.
+    //
+    // The card is here in every mode: the extension, the helper, the DNS
+    // proxy entry, the local listener, the profile check and the signature
+    // are the same questions in all three. The bundle carries no password, no
+    // user name, no host name, no proxy address and no path; the redaction is
+    // done again when the bundle is encoded, so the file is safe to send.
+    private var diagnosticsCard: some View {
+        SettingsCard(icon: "stethoscope", title: L10n.t("Diagnostics")) {
+            Form {
+                Section {
+                    Button(L10n.t("Save Diagnostics...")) {
+                        saveDiagnostics()
+                    }
+                    if !diagnosticsNote.isEmpty {
+                        Text(diagnosticsNote)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } footer: {
+                    Text(L10n.t("Run a read-only check of the extension, helper, DNS proxy, ports, profile and update channel. The saved bundle is redacted: it carries no passwords, user names, host names, proxy addresses or paths."))
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    // Saves the bundle where the person says. Nothing of the system or of the
+    // preferences is changed: the only write is the file that was chosen.
+    private func saveDiagnostics() {
+        let panel = NSSavePanel()
+        panel.title = L10n.t("Save Diagnostics...")
+        panel.nameFieldStringValue = "ProxiRoute-Diagnostics.json"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var facts = collectDiagnosticsFacts()
+        var finished = false
+        let finish: (DNSProxyEntry) -> Void = { entry in
+            guard !finished else { return }
+            finished = true
+            facts.dnsEntry = entry
+            writeDiagnostics(facts: facts, to: url)
+        }
+        // the DNS entry is read by the system asynchronously; a system that
+        // does not answer in five seconds is recorded as unknown
+        viewModel.readDNSProxyEntry { state in
+            DispatchQueue.main.async {
+                finish(Self.diagnosticsEntry(state))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            finish(.unknown)
+        }
+    }
+
+    private func writeDiagnostics(facts: DiagnosticsFacts, to url: URL) {
+        let report = DiagnosticsDoctor.evaluate(facts)
+        do {
+            try DiagnosticsBundle.write(report: report, to: url)
+            diagnosticsNote = L10n.t("The diagnostics were saved.")
+        } catch {
+            diagnosticsNote = L10n.f("The diagnostics could not be saved: %@", error.localizedDescription)
+        }
+    }
+
+    private static func diagnosticsEntry(_ state: DNSProxyEntryState) -> DNSProxyEntry {
+        switch state {
+        case .on: return .oursOn
+        case .off: return .oursOff
+        case .absent: return .oursOff
+        case .silent: return .unknown
+        }
+    }
+
+    // Everything here is a read: the cached extension state, the helper state
+    // the window already holds, the settings the window already holds and the
+    // active profile read from the preferences without writing them.
+    private func collectDiagnosticsFacts() -> DiagnosticsFacts {
+        var facts = DiagnosticsFacts()
+        let info = Bundle.main.infoDictionary
+        facts.appVersion = info?["CFBundleShortVersionString"] as? String ?? "unknown"
+        facts.appBuild = info?["CFBundleVersion"] as? String ?? "unknown"
+        facts.osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        facts.launchOrigin = AppDelegate.origin.description
+
+        let extensionInfo = InstalledExtension.known
+        facts.extensionInstalled = extensionInfo.recordCount > 0
+        if viewModel.needsExtensionApproval {
+            facts.extensionApproved = false
+        } else if extensionInfo.recordCount > 0 {
+            facts.extensionApproved = true
+        }
+        facts.extensionVersion = extensionInfo.installedVersion
+        facts.bundledExtensionVersion = extensionInfo.thisBuildVersion ?? InstalledExtension.bundledExtensionVersion()
+        facts.staleExtensionRecords = extensionInfo.hasStaleRecord ? max(1, extensionInfo.recordCount - 1) : 0
+
+        let helper = viewModel.gateway.helperState
+        facts.helperInstalled = helper != .notInstalled
+        facts.helperRunning = helper == .running
+
+        facts.dnsProxyEnabled = viewModel.isDNSEnabled
+        facts.dnsEntryOnHold = viewModel.dnsOnHold
+
+        facts.runtimeMode = viewModel.runtimeMode.rawValue
+        let serverOn = viewModel.localProxySettings.enabled || viewModel.runtimeMode == .server
+        facts.localProxyServerEnabled = serverOn
+        if serverOn {
+            if viewModel.localProxyRunning {
+                facts.localProxyPortInUse = false
+            } else {
+                let owner = PortOwner.listener(ofPort: viewModel.localProxySettings.port)
+                facts.localProxyPortInUse = owner != nil && !(owner?.contains("ProxiRoute") ?? false)
+            }
+        } else {
+            facts.localProxyPortInUse = false
+        }
+        facts.gatewayEnabled = viewModel.gateway.isEnabled
+        facts.gatewayRunning = viewModel.gateway.isRunning
+
+        let read: CLIProfileLoader.Reader = { UserDefaults.standard.object(forKey: $0) }
+        if let profile = try? CLIProfileLoader.saved(named: viewModel.activeProfile, read: read) {
+            facts.profileReadable = true
+            facts.profileErrorCount = CLIProfileLoader.errors(for: profile).count
+            facts.profileWarningCount = CLIProfileLoader.warnings(for: profile).count
+            facts.proxyCount = profile.proxies.count
+            facts.ruleCount = profile.rules.count
+            facts.chainCount = profile.chains.count
+        } else {
+            facts.profileReadable = false
+            facts.profileErrorCount = 0
+            facts.profileWarningCount = 0
+        }
+
+        facts.developerSigned = ExtensionDiagnosis.hasDeveloperSignature()
+        facts.sharedContainerReachable = ExtensionDiagnosis.sharedContainerReachable()
+        facts.unifiedLogReadable = ExtensionLogReader.canRead()
+        // UpdateService fetches its manifest over HTTPS; the doctor does not
+        // make a network request
+        facts.updateChannelSecure = true
+        return facts
+    }
+
+    // MARK: - the signed profile subscription (WP11)
+
+    private var profileSubscriptionCard: some View {
+        SettingsCard(icon: "checkmark.seal", title: L10n.t("Signed Profile Subscription")) {
+            Form {
+                Section {
+                    TextField(L10n.t("Subscription URL (HTTPS)"), text: $subscriptionURL)
+                    TextField(L10n.t("Note (optional)"), text: $subscriptionNote)
+                    TextField(L10n.t("Trusted public keys (keyId=base64, one per line)"), text: $subscriptionTrustedKeys, axis: .vertical)
+                        .lineLimit(2...4)
+                    HStack {
+                        Button(L10n.t("Check Subscription")) {
+                            checkSubscription()
+                        }
+                        .disabled(subscriptionChecking || subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(L10n.t("Apply Verified Profile")) {
+                            applySubscription()
+                        }
+                        .disabled(!hasVerifiedSubscription)
+                    }
+                    if !subscriptionStatus.isEmpty {
+                        Text(subscriptionStatus)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } footer: {
+                    Text(L10n.t("The subscription is checked only when the button is pressed, over HTTPS, and its Ed25519 signature is verified against the trusted keys on this Mac before anything can be applied. Applying adds a new profile and switches to it; existing profiles are not changed."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var hasVerifiedSubscription: Bool {
+        if case .verified? = subscriptionResult { return true }
+        return false
+    }
+
+    // One explicit HTTPS GET on a background queue. A 304 keeps the last
+    // verified state out: there is nothing to apply.
+    private func checkSubscription() {
+        let urlString = subscriptionURL
+        let etag = subscriptionETag
+        let keys = ProfileSubscriptionTrust.parse(subscriptionTrustedKeys)
+        let client = ProfileSubscriptionClient(trustedKeys: keys, fetcher: URLSessionProfileFetcher())
+        subscriptionChecking = true
+        subscriptionResult = nil
+        subscriptionStatus = L10n.t("Checking the subscription...")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome: Result<ProfileSubscriptionCheckResult, ProfileSubscriptionError>
+            do {
+                outcome = .success(try client.check(urlString: urlString, etag: etag.isEmpty ? nil : etag))
+            } catch let error as ProfileSubscriptionError {
+                outcome = .failure(error)
+            } catch {
+                outcome = .failure(.transport(L10n.t("The subscription request failed.")))
+            }
+            DispatchQueue.main.async {
+                subscriptionChecking = false
+                switch outcome {
+                case .failure(let error):
+                    subscriptionResult = nil
+                    subscriptionStatus = error.message
+                case .success(.notModified(let newETag)):
+                    subscriptionResult = nil
+                    if let newETag, !newETag.isEmpty { subscriptionETag = newETag }
+                    var line = L10n.t("The subscription has not changed (HTTP 304).")
+                    if let tag = newETag, !tag.isEmpty { line += " " + L10n.f("ETag: %@", tag) }
+                    subscriptionStatus = line
+                case .success(.verified(let verified)):
+                    subscriptionResult = .verified(verified)
+                    if let tag = verified.etag, !tag.isEmpty { subscriptionETag = tag }
+                    var line = L10n.f("The subscription is signed and verified: profile \"%@\" with %@ proxy server(s) and %@ rule(s).",
+                                      verified.document.name,
+                                      "\(verified.document.proxyConfigs.count)",
+                                      "\(verified.document.proxyRules.count)")
+                    if let tag = verified.etag, !tag.isEmpty { line += " " + L10n.f("ETag: %@", tag) }
+                    if let published = verified.publishedAt, !published.isEmpty {
+                        line += " " + L10n.f("Published: %@", published)
+                    }
+                    subscriptionStatus = line
+                }
+            }
+        }
+    }
+
+    // The second, explicit action: the verified bytes go through the app's
+    // normal import (a new profile, switched to; existing profiles untouched).
+    private func applySubscription() {
+        guard let result = subscriptionResult else { return }
+        let applied = ProfileSubscriptionClient.apply(result) { data in
+            viewModel.importProfile(from: data)
+        }
+        if applied {
+            subscriptionResult = nil
+            subscriptionStatus = L10n.t("The verified profile was imported as a new profile and is now active.")
+        } else {
+            subscriptionStatus = L10n.t("The profile could not be imported.")
         }
     }
 

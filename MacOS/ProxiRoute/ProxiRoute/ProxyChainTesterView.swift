@@ -34,6 +34,11 @@ struct ProxyChainTesterView: View {
         .onAppear { model.run() }
     }
 
+    // The policy the chain runs with: a chain without one is the ordered chain.
+    private var policyOfChain: ChainPolicy {
+        return chain.policy ?? ChainPolicy()
+    }
+
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: "link")
@@ -42,6 +47,14 @@ struct ProxyChainTesterView: View {
                 Text(chain.displayName)
                     .font(.headline)
                 Text(L10n.t("Every proxy of the chain is asked whether it answers."))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(L10n.f("Strategy: %@", policyOfChain.strategyTitle))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(L10n.f("The extension probes every %@ s with a timeout of %@ s.",
+                            "\(Int(policyOfChain.effectiveProbeInterval))",
+                            "\(Int(policyOfChain.effectiveProbeTimeout))"))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

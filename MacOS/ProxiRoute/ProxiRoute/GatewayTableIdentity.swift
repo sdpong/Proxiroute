@@ -38,12 +38,27 @@ enum GatewayTableIdentity {
     /// ["a;b"] and the hosts ["a", "b"] are two different rules, and they
     /// must not be written down as the same bytes.
     static func line(of rule: EngineRule) -> String {
-        return [withItsLength(rule.action),
-                withItsLength(rule.protocolMode),
-                rule.hasProgram ? withItsLength("program") : withItsLength("no-program"),
-                rule.enabled ? withItsLength("on") : withItsLength("off"),
-                withItsLength(rule.hosts),
-                withItsLength(rule.ports)].joined()
+        var pieces = [withItsLength(rule.action),
+                      withItsLength(rule.protocolMode),
+                      rule.hasProgram ? withItsLength("program") : withItsLength("no-program"),
+                      rule.enabled ? withItsLength("on") : withItsLength("off"),
+                      withItsLength(rule.hosts),
+                      withItsLength(rule.ports)]
+        // WP08: the client conditions are part of the table. A rule without
+        // them writes the same line as before.
+        if let match = rule.clientMatch, !match.isEmpty {
+            pieces.append(withItsLength("client"))
+            pieces.append(withItsLength(match.addresses))
+            pieces.append(withItsLength(match.subnets))
+            pieces.append(withItsLength(match.macs))
+        }
+        // WP13a: the outbound interface is part of the table when a rule
+        // names one. A rule without one writes the same line as before.
+        if let interface = rule.outboundInterface {
+            pieces.append(withItsLength("interface"))
+            pieces.append(withItsLength(interface))
+        }
+        return pieces.joined()
     }
 
     /// A piece of text with its length in front of it.

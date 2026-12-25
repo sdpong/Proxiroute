@@ -83,8 +83,22 @@ t("exported profile: missing name is empty", p.proxies[1].name == "")
 t("exported profile: rules kept as saved", p.rules.count == 2 && (p.rules[0]["action"] as? String) == "p1")
 t("label", p.proxies[0].label == "SOCKS5 127.0.0.1:1080")
 t("not json is an error", (try? CLIProfileLoader.parse(json: Data("nope".utf8))) == nil)
-do { _ = try CLIProfileLoader.parse(json: json(["ProxyConfigs": [], "ProxyRules": []] as [String: Any])); t("windows layout is refused", false) }
-catch let e as CLIProfileError { t("windows layout is refused with an explanation", e.message.contains("Windows")) } catch { t("windows layout error type", false) }
+// WP11: Windows/Linux PascalCase profiles are read through the frozen migrator
+let winProxy: [String: Any] = ["Id": 101, "Name": "win socks", "Type": "SOCKS5", "Host": "127.0.0.1",
+                               "Port": "1080", "Username": "u", "Password": "winpass", "SendDomainToProxy": false]
+let winRule: [String: Any] = ["Name": "r", "ProcessName": "app.exe", "TargetHosts": "*.example.com",
+                              "TargetPorts": "443", "Protocol": "TCP", "Action": "PROXY",
+                              "ProxyConfigId": 101, "IsEnabled": true]
+let win = try! CLIProfileLoader.parse(json: json(["Version": "1.0", "Name": "Win",
+                                                  "ProxyConfigs": [winProxy], "ProxyRules": [winRule]] as [String: Any]))
+t("windows layout is accepted", win.name == "Win" && win.proxies.count == 1
+  && win.proxies[0].id == "101" && win.proxies[0].type == "socks5" && win.proxies[0].port == 1080)
+t("windows layout keeps the proxy password and send flag",
+  win.proxies[0].password == "winpass" && win.proxies[0].sendDomain == false && win.proxies[0].credentialRef == nil)
+t("windows rule points at the proxy id",
+  win.rules.count == 1 && win.rules[0]["action"] as? String == "101" && win.rules[0]["targetHosts"] as? String == "*.example.com")
+t("windows layout with empty lists is accepted",
+  (try? CLIProfileLoader.parse(json: json(["ProxyConfigs": [], "ProxyRules": []] as [String: Any])))?.proxies.isEmpty == true)
 do { _ = try CLIProfileLoader.parse(json: json(["proxyConfigs": [["id": "x"]]] as [String: Any])); t("proxy without host is refused", false) }
 catch { t("proxy without host is refused", true) }
 t("profile with only rules is fine", (try? CLIProfileLoader.parse(json: json(["proxyRules": [rule2]] as [String: Any])))?.proxies.isEmpty == true)

@@ -47,6 +47,10 @@ struct LocalProxySettings: Equatable {
     var maxConnections = 64
     // a connection with no traffic for this many seconds is closed
     var idleTimeout = 300
+    // who may use the server, and whether it asks for a password. The default
+    // is the old behaviour: every client is allowed and there is no password.
+    // A password is never kept here: authentication carries a CredentialRef.
+    var accessControl = ServerAccessControl()
 
     static let storageKey = "localProxySettings"
 
@@ -69,7 +73,30 @@ struct LocalProxySettings: Equatable {
         case .rules: out["upstream"] = "rules"
         case .proxy(let id): out["upstream"] = "proxy"; out["upstreamProxyId"] = id
         }
+        // The access policy is written as JSON. It holds a CredentialRef and
+        // never a password.
+        if let data = try? JSONEncoder().encode(accessControl) {
+            out["accessControl"] = data
+        }
         return out
+    }
+
+    // The access policy of the preferences: JSON data, JSON text, or a
+    // dictionary that was written by hand. Anything else is the default.
+    static func accessControlValue(_ value: Any?) -> ServerAccessControl? {
+        guard let value = value else { return nil }
+        if let data = value as? Data {
+            return try? JSONDecoder().decode(ServerAccessControl.self, from: data)
+        }
+        if let text = value as? String, let data = text.data(using: .utf8) {
+            return try? JSONDecoder().decode(ServerAccessControl.self, from: data)
+        }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value),
+           let policy = try? JSONDecoder().decode(ServerAccessControl.self, from: data) {
+            return policy
+        }
+        return nil
     }
 
     static func fromDictionary(_ dict: [String: Any]) -> LocalProxySettings {
@@ -94,6 +121,9 @@ struct LocalProxySettings: Equatable {
                 settings.upstream = .direct
             }
         }
+        // An old dictionary has no access policy: the default keeps every
+        // client allowed and the server without a password.
+        settings.accessControl = accessControlValue(dict["accessControl"]) ?? ServerAccessControl()
         return settings
     }
 

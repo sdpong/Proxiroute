@@ -1,6 +1,18 @@
 import Foundation
 
 enum CLIText {
+    // WP09: the exit codes of the command line. They are stable and they are
+    // written in the help:
+    //   0 success (for --check: no error; warnings do not fail)
+    //   1 runtime failure (an invalid profile, no controller, kill not found,
+    //     a reload that failed, --doctor errors)
+    //   2 argument error (unknown option, missing value, a bad combination)
+    enum ExitCode: Int32 {
+        case success = 0
+        case failure = 1
+        case usage = 2
+    }
+
     // text that comes from outside (profile names, DNS names, a proxy's error reply, process names)
     // is printed to a terminal. control characters, including the escape that starts terminal
     // escape sequences, are replaced so such text can't rewrite what the user sees

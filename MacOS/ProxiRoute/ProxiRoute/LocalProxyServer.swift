@@ -74,6 +74,10 @@ final class LocalProxyServer {
     // and the table of the window says who carried what.
     private var proxyTotals: [String: [String: (connections: Int, up: Int64, down: Int64)]] = [:]
 
+    // where the password of the server authentication is read from. The
+    // tests give a fake store so that no Keychain is needed.
+    var credentialStore: CredentialStoring = KeychainCredentialStore.shared
+
     // the proxy list of the app, for the upstream that names one
     var proxyConfigs: [ProxyEndpoint] = []
     // the rules of the app, for the upstream that follows them
@@ -249,6 +253,21 @@ final class LocalProxyServer {
         // nothing is given up after half a minute
         LocalProxySocket.setTimeout(fd, 30)
 
+        // Who is on the port is decided before the first byte is read. A
+        // denied client is closed without an answer.
+        stateLock.lock()
+        let policy = settings.accessControl
+        stateLock.unlock()
+        guard LocalProxyAccess.decision(forPeer: peer, policy: policy) == .allow else {
+            if policy.auditDenied {
+                log(LocalProxyAccess.deniedAuditMessage(peer: peer), level: "WARN")
+            }
+            return
+        }
+        if policy.enabled && policy.auditAllowed {
+            log(LocalProxyAccess.allowedAuditMessage(peer: peer))
+        }
+
         guard let first = LocalProxySocket.recvExact(fd, 1), let byte = first.first else {
             return
         }
@@ -259,6 +278,23 @@ final class LocalProxyServer {
         }
     }
 
+    // the authentication the server asks for right now.
+    private func authenticationPolicy() -> ServerAuthenticationPolicy {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return settings.accessControl.authentication
+    }
+
+    // Whether a client address is allowed by the policy right now. The udp
+    // relay asks it for every datagram, so a sender that is not allowed does
+    // not reach the relay even if it knows the port.
+    func accessDecision(forPeer peer: String) -> AccessDecision {
+        stateLock.lock()
+        let policy = settings.accessControl
+        stateLock.unlock()
+        return LocalProxyAccess.decision(forPeer: peer, policy: policy)
+    }
+
     // MARK: socks5
 
     private func handleSOCKS5(fd: Int32, peer: String) {
@@ -266,9 +302,26 @@ final class LocalProxyServer {
         // the methods and the methods themselves.
         guard let head = LocalProxySocket.recvExact(fd, 1), head.count == 1 else { return }
         let methodCount = Int(head[0])
-        guard methodCount > 0, LocalProxySocket.recvExact(fd, methodCount) != nil else { return }
-        // no authentication: the server is for the network around it
-        guard LocalProxySocket.sendAll(fd, Data([0x05, 0x00])) else { return }
+        guard methodCount > 0, let offered = LocalProxySocket.recvExact(fd, methodCount) else { return }
+        let auth = authenticationPolicy()
+        // no authentication is the old answer; when a password is asked for,
+        // the client has to offer the username/password method (RFC 1929).
+        guard let method = LocalProxyAccess.socks5Method(forOffered: Array(offered), policy: auth) else {
+            _ = LocalProxySocket.sendAll(fd, Data([0x05, 0xFF]))
+            return
+        }
+        guard LocalProxySocket.sendAll(fd, Data([0x05, method])) else { return }
+        if method == 0x02 {
+            guard let credentials = readSOCKS5Credentials(fd: fd),
+                  LocalProxyAccess.verify(username: credentials.username,
+                                          password: credentials.password,
+                                          policy: auth,
+                                          store: credentialStore) else {
+                _ = LocalProxySocket.sendAll(fd, LocalProxyAccess.socks5AuthResponse(success: false))
+                return
+            }
+            guard LocalProxySocket.sendAll(fd, LocalProxyAccess.socks5AuthResponse(success: true)) else { return }
+        }
 
         // the request has a version of its own: VER CMD RSV ATYP
         guard let request = LocalProxySocket.recvExact(fd, 4), request.count == 4 else { return }
@@ -288,6 +341,17 @@ final class LocalProxyServer {
         default:
             _ = LocalProxySocket.sendAll(fd, Data([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
         }
+    }
+
+    // The username and the password of a socks5 subnegotiation (RFC 1929):
+    // VER ULEN UNAME PLEN PASSWD.
+    private func readSOCKS5Credentials(fd: Int32) -> (username: String, password: String)? {
+        guard let version = LocalProxySocket.recvExact(fd, 1)?.first, version == 0x01 else { return nil }
+        guard let userLength = LocalProxySocket.recvExact(fd, 1)?.first, userLength > 0,
+              let user = LocalProxySocket.recvExact(fd, Int(userLength)) else { return nil }
+        guard let passLength = LocalProxySocket.recvExact(fd, 1)?.first,
+              let pass = LocalProxySocket.recvExact(fd, Int(passLength)) else { return nil }
+        return (String(decoding: user, as: UTF8.self), String(decoding: pass, as: UTF8.self))
     }
 
     // the address of a socks5 request: an ip, or a name with its length
@@ -334,6 +398,18 @@ final class LocalProxyServer {
 
         let lines = text.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else { return }
+
+        // HTTP proxy authentication is answered before anything else, with a
+        // 407 that names Basic, and the connection is closed.
+        let auth = authenticationPolicy()
+        let header = LocalProxyAccess.headerValue(named: "Proxy-Authorization", in: lines)
+        guard LocalProxyAccess.httpBasicAuthorized(authorization: header,
+                                                    policy: auth,
+                                                    store: credentialStore) else {
+            _ = LocalProxySocket.sendAll(fd, LocalProxyAccess.proxyAuthenticationRequiredResponse())
+            return
+        }
+
         let parts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 2 else { return }
         let method = parts[0].uppercased()
@@ -356,19 +432,19 @@ final class LocalProxyServer {
         // the choice reads the settings on its own: locking here as well
         // would be a lock inside a lock, and the second one would wait for
         // ever
-        let upstream = upstreamChoice(for: target)
-        guard let upstreamFD = dial(upstream, target: target) else {
+        let upstream = upstreamChoice(for: target, peer: peer)
+        guard let upstreamConnection = dial(upstream, target: target) else {
             _ = LocalProxySocket.sendAll(fd, Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
             return
         }
-        guard LocalProxySocket.sendAll(upstreamFD, request) else {
-            Darwin.close(upstreamFD)
+        guard upstreamConnection.write(request) else {
+            upstreamConnection.close()
             return
         }
         // no answer of its own: the client gets the answer of the far side,
         // which is relayed to it
         let flow = openFlow(peer: peer, target: target, upstream: upstream)
-        relay(client: fd, upstream: upstreamFD, flow: flow)
+        relay(client: fd, upstream: upstreamConnection, flow: flow)
     }
 
     // MARK: the way out
@@ -377,7 +453,7 @@ final class LocalProxyServer {
         // the choice reads the settings on its own: locking here as well
         // would be a lock inside a lock, and the second one would wait for
         // ever
-        let upstream = upstreamChoice(for: target)
+        let upstream = upstreamChoice(for: target, peer: peer)
 
         switch upstream {
         case .blocked:
@@ -391,7 +467,7 @@ final class LocalProxyServer {
             break
         }
 
-        guard let upstreamFD = dial(upstream, target: target) else {
+        guard let upstreamConnection = dial(upstream, target: target) else {
             if http {
                 _ = LocalProxySocket.sendAll(fd, Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
             } else {
@@ -406,12 +482,17 @@ final class LocalProxyServer {
             reply(fd: fd, code: 0x00)
         }
         let flow = openFlow(peer: peer, target: target, upstream: upstream)
-        relay(client: fd, upstream: upstreamFD, flow: flow)
+        relay(client: fd, upstream: upstreamConnection, flow: flow)
     }
 
     // The upstream is decided by the setting: straight out, through one of
     // the proxies of the app, or through the rules of the app.
-    private func upstreamChoice(for target: FlowTarget) -> RuleUpstream {
+    //
+    // WP08: the rules are read with the address of the client, so that a
+    // rule that names the client of the proxy server matches it. The client
+    // of this server is a client of the network (or this machine when it
+    // connects to its own server), and has no MAC here.
+    private func upstreamChoice(for target: FlowTarget, peer: String) -> RuleUpstream {
         stateLock.lock()
         let mode = settings.upstream
         let proxies = proxyConfigs
@@ -430,7 +511,8 @@ final class LocalProxyServer {
             return .proxy(config)
         case .rules:
             let decision = ProxyRuleEngine.decide(rules: allRules, target: target,
-                                                   proxies: proxies, chains: allChains)
+                                                   proxies: proxies, chains: allChains,
+                                                   clientAddress: peer)
             // the reason the traffic did not go where the rule said is worth
             // a line in the log: a rule that points at something that is not
             // there is a rule that does not do what it says
@@ -442,15 +524,16 @@ final class LocalProxyServer {
     }
 
     // The connection to the far side: straight out, or through a proxy.
-    private func dial(_ upstream: RuleUpstream, target: FlowTarget) -> Int32? {
+    private func dial(_ upstream: RuleUpstream, target: FlowTarget) -> ProxyUpstream? {
         switch upstream {
         case .blocked:
             return nil
         case .direct:
             let result = LocalProxySocket.connect(host: target.proxyHost, port: target.port, timeout: 15)
-            return result.fd
+            guard let fd = result.fd else { return nil }
+            return ProxyUpstream(fd: fd, tls: nil)
         case .proxy(let endpoint):
-            return LocalProxyDialer.connectAndGreet(endpoint: endpoint, target: target)
+            return LocalProxyDialer.connectUpstream(endpoint: endpoint, target: target)
         case .chain(let hops):
             return dialChain(hops, target: target)
         }
@@ -459,8 +542,8 @@ final class LocalProxyServer {
     // A chain is walked through one proxy at a time: every proxy but the
     // last one is asked to reach the next one, and the last one is asked
     // to reach the place the client wants to go.
-    private func dialChain(_ hops: [ProxyEndpoint], target: FlowTarget) -> Int32? {
-        return LocalProxyDialer.connectAndGreetChain(hops: hops, target: target)
+    private func dialChain(_ hops: [ProxyEndpoint], target: FlowTarget) -> ProxyUpstream? {
+        return LocalProxyDialer.connectUpstreamChain(hops: hops, target: target)
     }
 
     // MARK: the relay
@@ -468,24 +551,24 @@ final class LocalProxyServer {
     // The traffic goes both ways until one of the sides stops. The idle
     // time is the limit of the wait: a client that goes away without
     // closing the connection does not stay in the list for ever.
-    private func relay(client fd: Int32, upstream upstreamFD: Int32, flow: UInt64?) {
+    private func relay(client fd: Int32, upstream: ProxyUpstream, flow: UInt64?) {
         defer {
-            Darwin.close(upstreamFD)
+            upstream.close()
             // the flow is over, and what it carried goes into the total of
             // its proxy
             if let flow { closeFlow(flow) }
         }
         LocalProxySocket.clearTimeout(fd)
-        LocalProxySocket.clearTimeout(upstreamFD)
+        upstream.clearTimeout()
 
         var lastActivity = Date()
         let idle = Double(settings.idleTimeout)
         var fds = [
             pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
-            pollfd(fd: upstreamFD, events: Int16(POLLIN), revents: 0)
+            pollfd(fd: upstream.fd, events: Int16(POLLIN), revents: 0)
         ]
 
-        while isRunning {
+        relayLoop: while isRunning {
             fds[0].revents = 0
             fds[1].revents = 0
             let ready = poll(&fds, 2, 1000)
@@ -499,7 +582,7 @@ final class LocalProxyServer {
             }
             if fds[0].revents & Int16(POLLIN) != 0 {
                 guard let data = readSome(fd) else { break }
-                guard LocalProxySocket.sendAll(upstreamFD, data) else { break }
+                guard upstream.write(data) else { break }
                 // what the client sends goes out to the far side
                 countBytes(flow, up: Int64(data.count))
                 lastActivity = Date()
@@ -507,11 +590,17 @@ final class LocalProxyServer {
                 break
             }
             if fds[1].revents & Int16(POLLIN) != 0 {
-                guard let data = readSome(upstreamFD) else { break }
-                guard LocalProxySocket.sendAll(fd, data) else { break }
-                // and what comes back goes to the client
-                countBytes(flow, down: Int64(data.count))
-                lastActivity = Date()
+                switch upstream.readSome() {
+                case .data(let data):
+                    guard LocalProxySocket.sendAll(fd, data) else { break relayLoop }
+                    // and what comes back goes to the client
+                    countBytes(flow, down: Int64(data.count))
+                    lastActivity = Date()
+                case .wouldBlock:
+                    continue
+                case .closed:
+                    break relayLoop
+                }
             } else if fds[1].revents & (Int16(POLLHUP) | Int16(POLLERR)) != 0 {
                 break
             }
@@ -660,23 +749,7 @@ final class LocalProxyServer {
     // A client on the network has no program, so the address is what the
     // window can say about it.
     private static func peerAddress(of address: sockaddr_in6) -> String {
-        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        let length = socklen_t(address.sin6_len)
-        var addr = address
-        let ok = withUnsafePointer(to: &addr) { pointer -> Int32 in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                getnameinfo(generic, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-            }
-        }
-        guard ok == 0 else { return "?" }
-        var text = String(cString: host)
-        // a client that comes over ipv4 on a socket of ipv6 gets an address
-        // that says so: "::ffff:127.0.0.1". The plain address is what the
-        // person wants to read.
-        if text.hasPrefix("::ffff:") {
-            text = String(text.dropFirst("::ffff:".count))
-        }
-        return text
+        return LocalProxyAccess.peerAddress(address) ?? "?"
     }
 
     // MARK: what the log says

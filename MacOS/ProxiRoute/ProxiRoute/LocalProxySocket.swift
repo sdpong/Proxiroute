@@ -200,26 +200,59 @@ enum LocalProxySocket {
 
     // The socket that takes datagrams in.
     //
-    // The address may be a v4 address, and the port is the port the
-    // datagrams come in on. The socket is bound to the address and not to
+    // The address may be a v4 address or a v6 one, and the port is the port
+    // the datagrams come in on. The socket is bound to the address and not to
     // every address of the machine: the datagrams of the network are
     // redirected to one address, and the answer of the filter has to come
     // from that same address, or the kernel does not recognise it.
     static func listenUDP(address: String, port: Int) -> (fd: Int32?, reason: String?) {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        let isV4 = !address.isEmpty && IPv4Address(address) != nil
+        let family = isV4 ? AF_INET : AF_INET6
+        let fd = socket(family, SOCK_DGRAM, 0)
         guard fd >= 0 else { return (nil, "The socket could not be made.") }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        if family == AF_INET6 {
+            // the socket is for the v6 family only: the v4 address has a
+            // socket of its own
+            var one: Int32 = 1
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
 
-        var local = sockaddr_in()
-        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        local.sin_family = sa_family_t(AF_INET)
-        local.sin_port = in_port_t(UInt16(clamping: port)).bigEndian
-        local.sin_addr = in_addr(s_addr: inet_addr(address))
-        let bound = withUnsafePointer(to: &local) { pointer -> Int32 in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                Darwin.bind(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
+        var bound: Int32
+        if isV4 {
+            var local = sockaddr_in()
+            local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            local.sin_family = sa_family_t(AF_INET)
+            local.sin_port = in_port_t(UInt16(clamping: port)).bigEndian
+            local.sin_addr = in_addr(s_addr: address.isEmpty ? 0 : inet_addr(address))
+            bound = withUnsafePointer(to: &local) { pointer -> Int32 in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.bind(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        } else {
+            var local = sockaddr_in6()
+            local.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            local.sin6_family = sa_family_t(AF_INET6)
+            local.sin6_port = in_port_t(UInt16(clamping: port)).bigEndian
+            local.sin6_addr = in6addr_any
+            if !address.isEmpty {
+                guard let parsed = IPv6Address(address) else {
+                    Darwin.close(fd)
+                    return (nil, "\(address) is not an address of this machine.")
+                }
+                parsed.rawValue.withUnsafeBytes { raw in
+                    withUnsafeMutableBytes(of: &local.sin6_addr) { destination in
+                        _ = raw.copyBytes(to: destination)
+                    }
+                }
+            }
+            bound = withUnsafePointer(to: &local) { pointer -> Int32 in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                    Darwin.bind(fd, generic, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
             }
         }
         if bound != 0 {
@@ -239,8 +272,11 @@ enum LocalProxySocket {
     // the proxy has to be able to reach it, and the proxy is not on this
     // machine. The address the datagrams go out with is chosen by the way
     // they are routed.
-    static func bindUDP() -> Int32? {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+    //
+    // WP14: the socket belongs to the family of the relay it sends to. An
+    // ipv6 relay needs a socket of the ipv6 family.
+    static func bindUDP(family: Int32 = AF_INET) -> Int32? {
+        let fd = socket(family, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))

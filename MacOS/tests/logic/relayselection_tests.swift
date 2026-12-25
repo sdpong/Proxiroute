@@ -101,8 +101,11 @@ let extensionSource = source(of: ProcessInfo.processInfo.environment["PROXIRoute
 t("the extension builds the list of the dns proxy with the rules",
   extensionSource.contains("RelaySelection.wire"))
 let appSource = source(of: ProcessInfo.processInfo.environment["PROXIRoute_APP"], "ProxiRouteViewModel.swift")
-t("the app builds the list of the dns proxy with the rules",
-  appSource.contains("RelaySelection.wire"))
+// WP01: the passwords no longer travel in the DNS provider configuration
+// (the system stores it); the tunnel provider serves the relay list on a
+// loopback broker and the DNS provider fetches it from there.
+t("the app no longer puts the relay passwords into the DNS provider configuration",
+  !appSource.contains("dnsRelays"))
 
 if fails > 0 {
     print("relay selection tests: \(fails) FAILED")

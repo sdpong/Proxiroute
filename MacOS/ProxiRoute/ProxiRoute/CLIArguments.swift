@@ -8,6 +8,20 @@ struct CLIOptions: Equatable {
     var update = false
     var listProfiles = false
     var diagnose = false
+    // WP03: the read-only diagnosis that writes a redacted bundle. It stands
+    // on its own, starts no tunnel and changes no setting. doctorPath is the
+    // file it writes; nil means standard output.
+    var doctor = false
+    var doctorPath: String?
+    // WP09: the read-only queries and the local control commands. None of
+    // them starts a tunnel or takes control of the extension away from a
+    // running controller.
+    var check = false
+    var json = false
+    var status = false
+    var flows = false
+    var killFlowId: UInt64?
+    var reload = false
     var followLog = false
     var takeTheDNSEntryAway = false
     var turnTheDNSEntryOff = false
@@ -34,14 +48,15 @@ enum CLIParseResult: Equatable {
 }
 
 enum CLIArguments {
-    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--dns-proxy-write-with-the-old-copy", "--dns-proxy-write-with-a-fresh-copy", "--dns-proxy-write-every", "--help", "-h", "-?"]
+    static let triggers: Set<String> = ["--cli", "--profile", "--verbose", "--version", "--update", "--list-profiles", "--diagnose", "--doctor", "--check", "--json", "--status", "--flows", "--kill", "--reload", "--log", "--take-the-dns-entry-away", "--turn-the-dns-entry-off", "--bring-the-dns-proxy-back", "--dns-proxy-write-with-the-old-copy", "--dns-proxy-write-with-a-fresh-copy", "--dns-proxy-write-every", "--help", "-h", "-?"]
 
     // true when the process was started for the command line. a normal launch from
     // Finder or the Dock passes none of these, so it stays the GUI
     static func isCLI(_ args: [String]) -> Bool {
         return args.dropFirst().contains { arg in
             triggers.contains(arg) || arg.hasPrefix("--profile=") || arg.hasPrefix("--verbose=")
-                || arg.hasPrefix("--dns-proxy-write-every=")
+                || arg.hasPrefix("--dns-proxy-write-every=") || arg.hasPrefix("--doctor=")
+                || arg.hasPrefix("--kill=")
         }
     }
 
@@ -63,6 +78,34 @@ enum CLIArguments {
             case "--update": o.update = true
             case "--list-profiles": o.listProfiles = true
             case "--diagnose": o.diagnose = true
+            case "--doctor":
+                o.doctor = true
+                if let inline = inline {
+                    guard !inline.isEmpty else { return .failure("--doctor needs a file path after '=', or no value to print the report. Use --help.") }
+                    o.doctorPath = inline
+                } else if i + 1 < args.count, !(args[i + 1].hasPrefix("--")) {
+                    i += 1
+                    o.doctorPath = args[i]
+                }
+            case "--check": o.check = true
+            case "--json": o.json = true
+            case "--status": o.status = true
+            case "--flows": o.flows = true
+            case "--kill":
+                let value: String
+                if let inline = inline {
+                    value = inline
+                } else if i + 1 < args.count, !(args[i + 1].hasPrefix("--")) {
+                    i += 1
+                    value = args[i]
+                } else {
+                    return .failure("--kill requires a flow id. Use --flows to list the live connections.")
+                }
+                guard let id = UInt64(value), id > 0 else {
+                    return .failure("--kill needs a flow id: a positive number. Use --flows to list the live connections.")
+                }
+                o.killFlowId = id
+            case "--reload": o.reload = true
             case "--log": o.followLog = true
             case "--take-the-dns-entry-away": o.takeTheDNSEntryAway = true
             case "--turn-the-dns-entry-off": o.turnTheDNSEntryOff = true
@@ -125,11 +168,23 @@ enum CLIArguments {
             }
             i += 1
         }
+        // WP09: --check checks a profile, so it needs one like running does.
+        if o.check && o.profile == nil {
+            return .failure("--check needs a profile: use --profile <name>, --profile -, or --profile <file>. Use --help.")
+        }
+        // --json belongs to the commands that can answer with JSON. --help
+        // still prints the help.
+        let jsonCommands = o.listProfiles || o.check || o.doctor || o.status || o.flows
+            || o.killFlowId != nil || o.reload
+        if o.json && !jsonCommands && !o.help {
+            return .failure("--json can only be used with --list-profiles, --check, --doctor, --status, --flows, --kill or --reload. Use --help.")
+        }
         // running needs a profile, the other options stand on their own
-        if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.followLog
+        if !(o.help || o.version || o.update || o.listProfiles || o.diagnose || o.doctor || o.followLog
              || o.takeTheDNSEntryAway || o.turnTheDNSEntryOff || o.bringTheDNSProxyBack
              || o.writeTheDNSEntryWithTheOldCopy > 0 || o.writeTheDNSEntryWithAFreshCopy > 0
-             || writeEveryGiven) && o.profile == nil {
+             || writeEveryGiven || o.check || o.status || o.flows || o.killFlowId != nil || o.reload)
+            && o.profile == nil {
             return .failure("--profile is required. Use --help.")
         }
         return .run(o)
@@ -148,6 +203,38 @@ enum CLIArguments {
       --list-profiles    List the saved profiles and exit
       --diagnose         Say whether the app can reach the extension, and why not
                          when it cannot. No profile is needed.
+      --doctor [path]    Run the read-only diagnosis and write the redacted bundle as
+                         JSON to the given file, or to standard output when no path is
+                         given. No profile is needed; the tunnel is not started and no
+                         setting is changed. The exit code is 0 when no error was found
+                         and 1 when there is at least one error.
+      --check            Check the profile named by --profile (a saved name, - for
+                         standard input, or a profile file) and print its errors and
+                         warnings. No tunnel is started and no setting is changed.
+                         With --profile and --json the report is one JSON object.
+                         Exit code 0 when the profile has no error, 1 when it has
+                         at least one error. A warning does not fail the check.
+      --json             Print the answer of --list-profiles, --check, --doctor,
+                         --status, --flows, --kill or --reload as one JSON object
+                         on standard output. Errors are JSON too, and nothing else
+                         is written to standard output. The text output without
+                         --json is not changed.
+      --status           Ask the running app or the foreground CLI for its state.
+                         No profile is needed and no tunnel is started.
+      --flows            List the live connections of the running controller. Only
+                         the fields id, process, destination, port, protocol, proxy,
+                         bytesUp, bytesDown, age, idle and source are printed; no
+                         secret and no address of a proxy is in the answer. No
+                         profile is needed and no tunnel is started.
+      --kill <flow-id>   Close one live connection listed by --flows. Only the
+                         connection is closed; no process is killed. Exit code 0
+                         when the controller closed it, 1 when it was not found or
+                         no controller is running.
+      --reload           Ask the running controller to reload its current profile
+                         and apply it again. The profile is read again from where
+                         the controller got it (a saved profile name or a file); a
+                         profile read from standard input cannot be reloaded.
+                         No profile is needed and no tunnel is started.
       --log              Print what the system extension writes, and keep printing the
                          new lines. Press Ctrl+C to stop. No profile is needed.
       --take-the-dns-entry-away
@@ -200,11 +287,37 @@ enum CLIArguments {
       --version          Show the version
       -h, --help         Show this help
 
+    QUERY AND CONTROL:
+      --status, --flows, --kill and --reload talk to the controller that is
+      running (the app, or a foreground CLI) over a local unix socket in
+      ~/Library/Application Support/ProxiRoute. The folder is 0700, the socket
+      and its token file are 0600, and only the same user is answered. These
+      commands never start a tunnel or take control of the extension: when no
+      controller is running they fail with exit code 1 (and a JSON error with
+      --json). --check and --list-profiles do not need a controller.
+
+    EXIT CODES:
+      0  success. For --check: no error in the profile (warnings do not fail).
+      1  runtime failure: an invalid or unreadable profile, no controller
+         running, a flow that was not found, a reload that failed, or an error
+         found by --doctor.
+      2  argument error: an unknown option, a missing value, or a combination
+         that is not allowed.
+
     EXAMPLES:
       proxiroute --list-profiles
+      proxiroute --list-profiles --json
       proxiroute --profile Default --verbose 2
+      proxiroute --check --profile Default
+      proxiroute --check --profile Default --json
       cat ~/work.pbprofile | proxiroute --profile - --verbose 3
+      proxiroute --status --json
+      proxiroute --flows
+      proxiroute --kill 42
+      proxiroute --reload
       proxiroute --log
+      proxiroute --doctor
+      proxiroute --doctor ~/proxiroute-diagnostics.json
 
     NOTES:
       - Press Ctrl+C to stop. The rules are cleared and the tunnel is stopped.
@@ -213,5 +326,9 @@ enum CLIArguments {
       - Quit the ProxiRoute app first: only one of them can control the extension.
       - The app is not sandboxed, so a file path cannot be read. Use a saved profile name,
         or pipe the file in with --profile -
+      - When more than one command is given, the first one in this order is used:
+        --help, --version, --list-profiles, --check, --doctor, --status, --flows,
+        --kill, --reload, --update, the DNS commands, --log, --diagnose, and then
+        running the profile.
     """
 }

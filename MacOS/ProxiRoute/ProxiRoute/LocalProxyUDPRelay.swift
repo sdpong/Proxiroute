@@ -156,7 +156,13 @@ final class UDPRelay {
                         recvfrom(fd, &buffer, buffer.count, 0, generic, &fromLength)
                     }
                 }
-                if n > 0 {
+                // WP02: a datagram is only carried when its sender is allowed
+                // by the server access policy. The association itself only
+                // exists on a tcp connection that passed the policy and the
+                // authentication.
+                if n > 0,
+                   let peer = LocalProxyAccess.peerAddress(from),
+                   server.accessDecision(forPeer: peer) == .allow {
                     self.handle(datagram: Data(buffer[0..<n]),
                                 client: ClientAddress(address: from, length: fromLength))
                 }
