@@ -5772,11 +5772,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // is what the rule sync messages are held back by after a row of
             // them; the handshake itself is not changed by it.
             channelSilence.theHandshakeEndedWithoutAnswer(round: round)
+            canTerminateFlows = false
             // A build that is signed ad hoc has no provider channel. The
             // loopback bridge is still a way to the extension for the actions
             // that have a fallback there (traffic dump, closing a connection),
             // so those stay available.
-            canTerminateFlows = trafficDumpBridge.isRunning
+            if trafficDumpBridge.isRunning {
+                canTerminateFlows = true
+            }
             reportExtensionUnreachable()
             return
         }

@@ -1406,9 +1406,8 @@ if tcpAnswers.start() {
     // slice of six hundred milliseconds per batch of pairs, and the road over
     // tcp is asked when that slice is over. There is one batch here, so the
     // name waited six hundred milliseconds before the road over tcp was asked.
-    let waitsOfTCP = DNSAnswerTimes.shared.nameWaits()
     t("the name waited for the road over tcp",
-      waitsOfTCP.contains { $0 >= 500 })
+      nameWaitAtLeast(500, within: 3))
     DNSAnswerTimes.shared.reset()
     DNSPairBook.reset()
     tcpAnswers.stop()

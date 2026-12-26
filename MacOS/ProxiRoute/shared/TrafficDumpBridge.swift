@@ -247,7 +247,8 @@ final class TrafficDumpBridgeServer {
             }
             // The receive timeout was only for the authentication line. The
             // connection is kept open while the app and the extension are
-            // idle, so the timeout is cleared before the bridge uses it.
+            // idle, so the timeout is cleared on purpose before the bridge
+            // uses it.
             var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
             Darwin.setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &noTimeout,
                               socklen_t(MemoryLayout<timeval>.size))

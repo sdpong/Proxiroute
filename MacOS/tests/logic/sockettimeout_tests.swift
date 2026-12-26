@@ -492,6 +492,7 @@ let clearedOnPurpose = [
     "GatewayDataPlane.swift:readDNSMessage#1",   // the defer that puts the timeout back
     "GatewayDataPlane.swift:peek#1",              // the defer that puts the timeout back
     "LocalProxySocket.swift:clearTimeout#1",
+    "TrafficDumpBridge.swift:acceptLoop#1",       // the authenticated bridge connection is kept open
 ]
 let marker = "cleared on purpose"
 
