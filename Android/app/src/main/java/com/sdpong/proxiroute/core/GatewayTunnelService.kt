@@ -34,6 +34,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 
 /**
@@ -210,6 +211,19 @@ class GatewayTunnelService : VpnService() {
         machineDefault = runCatching {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).activeNetwork
         }.getOrNull()
+
+        // WP15: advertise the resolver(s) of the network under the tunnel so
+        // the system sends DNS queries into the tunnel. Without a DNS server
+        // here the resolver uses the underlying network directly and the
+        // policy in UdpFlow never sees a query.
+        val dnsServers = tunnelDnsServers()
+        var ads = 0
+        for (address in dnsServers) {
+            runCatching { builder.addDnsServer(address) }
+                .onSuccess { ads++ }
+                .onFailure { GatewaySettings.note("通告 DNS 失败：${it.message}") }
+        }
+        GatewaySettings.note("隧道 DNS：$ads 个")
 
         val descriptor = try {
             builder.establish()
@@ -389,6 +403,48 @@ class GatewayTunnelService : VpnService() {
             GatewaySettings.note("这条流走卡 $card（程序 ${packages.joinToString(",")}）")
         }
         return FlowPlan(exit, card)
+    }
+
+    /**
+     * WP15: the resolver addresses of the network under the tunnel.
+     *
+     * The VPN advertises these as its DNS servers. Android then sends the
+     * system resolver queries into the tunnel instead of straight out of the
+     * underlying network, so UdpFlow sees the port 53 packets and applies
+     * the DNS policy (system/excluded keep the original resolver, a forward
+     * decision asks the configured upstream resolver).
+     */
+    private fun tunnelDnsServers(): List<InetAddress> {
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val seen4 = LinkedHashMap<String, InetAddress>()
+        val seen6 = LinkedHashMap<String, InetAddress>()
+        fun add(network: Network?) {
+            if (network == null) return
+            val properties = runCatching { manager.getLinkProperties(network) }.getOrNull() ?: return
+            for (address in properties.dnsServers) {
+                if (address.isAnyLocalAddress || address.isLoopbackAddress) continue
+                val key = address.hostAddress ?: continue
+                val target = if (address.address.size == 4) seen4 else seen6
+                if (!target.containsKey(key)) target[key] = address
+            }
+        }
+        add(machineDefault)
+        if (seen4.isEmpty() && seen6.isEmpty()) {
+            val all = runCatching { manager.allNetworks.toList() }.getOrElse { emptyList() }
+            all.filter { isUnderlying(it) }.forEach { add(it) }
+        }
+        if (seen4.isEmpty() && seen6.isEmpty()) {
+            listOf("1.1.1.1", "8.8.8.8").forEach { host ->
+                runCatching { InetAddress.getByName(host) }.getOrNull()?.let { address ->
+                    seen4[address.hostAddress ?: host] = address
+                }
+            }
+        }
+        // Android 16+ lists IPv6 resolvers first; the gateway tunnel path is
+        // IPv4-first for DNS, so advertise IPv4 resolvers when there are any
+        // and fall back to IPv6 only when the network has no IPv4 resolver.
+        val chosen = if (seen4.isNotEmpty()) seen4.values else seen6.values
+        return chosen.take(4).toList()
     }
 
     /**
