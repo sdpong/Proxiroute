@@ -124,35 +124,35 @@ let dual = GatewayFilter.Rules(interface: "en0",
 let dualText = dual.text
 let dualLines = dualText.components(separatedBy: .newlines).filter { !$0.isEmpty }
 
-check(dualLines.contains("inet6 no rdr on en0 from \(ownAddressV6) to any"),
+check(dualLines.contains("no rdr on en0 inet6 from \(ownAddressV6) to any"),
       "the ipv6 traffic of this machine is not redirected")
-check(dualLines.contains("inet6 no nat on en0 from \(ownAddressV6) to any"),
+check(dualLines.contains("no nat on en0 inet6 from \(ownAddressV6) to any"),
       "the ipv6 traffic of this machine is not translated")
-check(dualLines.contains("inet6 no rdr on en0 from 2001:db8:1::50/128 to any"),
+check(dualLines.contains("no rdr on en0 inet6 from 2001:db8:1::50/128 to any"),
       "the denied ipv6 client is kept out of the redirect")
-check(dualLines.contains("inet6 no nat on en0 from 2001:db8:1::50/128 to any"),
+check(dualLines.contains("no nat on en0 inet6 from 2001:db8:1::50/128 to any"),
       "the denied ipv6 client is kept out of the translation")
-check(!dualLines.contains("inet6 rdr pass on en0 proto tcp from \(subnet) to"),
+check(!dualLines.contains("rdr pass on en0 inet6 proto tcp from \(subnet) to"),
       "an ipv4 network is not in an ipv6 redirect")
-check(dualLines.contains("inet6 rdr pass on en0 proto udp from \(subnetV6) to \(ownAddressV6) port 53 -> \(ownAddressV6) port 18081"),
+check(dualLines.contains("rdr pass on en0 inet6 proto udp from \(subnetV6) to \(ownAddressV6) port 53 -> \(ownAddressV6) port 18081"),
       "the dns of the ipv6 clients is redirected to the app")
-check(dualLines.contains("inet6 rdr pass on en0 proto tcp from \(subnetV6) to \(ownAddressV6) port 53 -> \(ownAddressV6) port 18081"),
+check(dualLines.contains("rdr pass on en0 inet6 proto tcp from \(subnetV6) to \(ownAddressV6) port 53 -> \(ownAddressV6) port 18081"),
       "the dns of the ipv6 clients over tcp is redirected to the app")
-check(dualLines.contains("inet6 rdr pass on en0 proto tcp from \(subnetV6) to \(ownAddressV6) port 443 -> \(ownAddressV6) port 18081"),
+check(dualLines.contains("rdr pass on en0 inet6 proto tcp from \(subnetV6) to \(ownAddressV6) port 443 -> \(ownAddressV6) port 18081"),
       "the web traffic of the ipv6 clients is taken in")
-check(dualLines.contains("inet6 rdr pass on en0 proto udp from \(subnetV6) to \(ownAddressV6) port 443 -> \(ownAddressV6) port 18081"),
+check(dualLines.contains("rdr pass on en0 inet6 proto udp from \(subnetV6) to \(ownAddressV6) port 443 -> \(ownAddressV6) port 18081"),
       "the datagrams of the web of the ipv6 clients are taken in")
-check(dualLines.contains("inet6 no rdr on en0 to \(ownAddressV6)"),
+check(dualLines.contains("no rdr on en0 inet6 to \(ownAddressV6)"),
       "the traffic of the ipv6 clients meant for this machine is not redirected")
-check(dualLines.contains("inet6 no rdr on en0 from \(subnetV6) to 2001:db8:ffff::5"),
+check(dualLines.contains("no rdr on en0 inet6 from \(subnetV6) to 2001:db8:ffff::5"),
       "the ipv6 traffic to an ipv6 proxy does not go through the proxy")
-check(dualLines.contains("inet6 nat on en0 from \(subnetV6) to any -> (en0)"),
+check(dualLines.contains("nat on en0 inet6 from \(subnetV6) to any -> (en0)"),
       "the ipv6 traffic of the clients goes out with the address of this machine")
 check(dualLines.contains("block return in quick on en0 inet6 from 2001:db8:1::50/128 to any"),
       "the denied ipv6 client is refused by the filtering part")
 check(dualLines.contains("rdr pass on en0 proto tcp from \(subnet) to \(ownAddress) port 443 -> \(ownAddress) port 18081"),
       "the ipv4 rules are still there beside the ipv6 ones")
-check(!dualLines.contains("inet6 rdr pass on en0 proto tcp from \(subnet)"), "an ipv4 network is not in an ipv6 rule")
+check(!dualLines.contains("rdr pass on en0 inet6 proto tcp from \(subnet)"), "an ipv4 network is not in an ipv6 rule")
 check(!dualLines.contains("rdr pass on en0 proto tcp from \(subnetV6)"), "an ipv6 network is not in an ipv4 rule")
 
 // The translation rules of both families have to come before the filtering
@@ -161,8 +161,7 @@ check(!dualLines.contains("rdr pass on en0 proto tcp from \(subnetV6)"), "an ipv
 let firstBlock = dualLines.firstIndex { $0.hasPrefix("block ") } ?? Int.max
 let lastTranslation = dualLines.lastIndex { line in
     line.hasPrefix("rdr ") || line.hasPrefix("nat ") || line.hasPrefix("no rdr ")
-        || line.hasPrefix("no nat ") || line.hasPrefix("inet6 rdr ") || line.hasPrefix("inet6 nat ")
-        || line.hasPrefix("inet6 no rdr ") || line.hasPrefix("inet6 no nat ")
+        || line.hasPrefix("no nat ")
 } ?? Int.min
 check(firstBlock != Int.max && lastTranslation != Int.min && lastTranslation < firstBlock,
       "every translation rule of both families comes before the filtering rules")
@@ -183,9 +182,9 @@ let denyAllV6Text = GatewayFilter.Rules(interface: "en0", address: ownAddress, s
                                         redirectPort: 18081, ownAddresses: [ownAddress],
                                         proxyAddresses: [], addressV6: ownAddressV6,
                                         subnetV6: subnetV6, accessPolicy: denyAllV6).text
-check(denyAllV6Text.contains("inet6 no rdr on en0 from \(subnetV6) to any"),
+check(denyAllV6Text.contains("no rdr on en0 inet6 from \(subnetV6) to any"),
       "with no trusted ipv6 client the whole ipv6 subnet is kept out of the redirect")
-check(denyAllV6Text.contains("inet6 no nat on en0 from \(subnetV6) to any"),
+check(denyAllV6Text.contains("no nat on en0 inet6 from \(subnetV6) to any"),
       "with no trusted ipv6 client the whole ipv6 subnet is kept out of the translation")
 
 // Fail-closed: the card has an ipv6 network, but the app does not wait on an
@@ -196,7 +195,7 @@ let noListenerV6 = GatewayFilter.Rules(interface: "en0", address: ownAddress, su
                                        proxyAddresses: [], addressV6: nil,
                                        subnetV6: subnetV6, accessPolicy: policy)
 let noListenerText = noListenerV6.text
-check(!noListenerText.contains("inet6 rdr pass"), "no ipv6 traffic is redirected when nobody waits on ipv6")
+check(!noListenerText.contains("rdr pass on en0 inet6"), "no ipv6 traffic is redirected when nobody waits on ipv6")
 check(noListenerText.contains("block drop in quick on en0 inet6 from \(subnetV6) to any"),
       "the ipv6 traffic of the clients is dropped when nobody waits on ipv6")
 check(noListenerText.contains("block return in quick on en0 inet6 from 2001:db8:1::50/128 to any"),
@@ -463,7 +462,7 @@ print("the helper speaks the ipv6 language:")
 let filterSource = source("GatewayFilter.swift", in: helperDir)
 let helperSource = source("GatewayHelper.swift", in: helperDir)
 let networkSource = source("GatewayNetwork.swift", in: helperDir)
-check(filterSource.contains("inet6 rdr pass on"), "the filter writes ipv6 translation rules")
+check(filterSource.contains("rdr pass on \\(interface) inet6"), "the filter writes ipv6 translation rules")
 check(filterSource.contains("net.inet6.ip6.forwarding=1"), "the forwarding of ipv6 is turned on")
 check(filterSource.contains("net.inet6.ip6.forwarding=0"), "the forwarding of ipv6 is turned off again")
 check(filterSource.contains("block drop in quick on \\(interface) inet6"), "the filter has the fail-closed drop of ipv6")

@@ -433,47 +433,47 @@ enum GatewayFilter {
             var sourcesV6: [String] = []
             if let addressV6, let subnetV6 {
                 for own in guardedAddresses(ipv6: true) {
-                    out += "inet6 no rdr on \(interface) from \(own) to any\n"
-                    out += "inet6 no nat on \(interface) from \(own) to any\n"
+                    out += "no rdr on \(interface) inet6 from \(own) to any\n"
+                    out += "no nat on \(interface) inet6 from \(own) to any\n"
                 }
                 sourcesV6 = [subnetV6]
                 if let policy, policy.defaultPolicy == .deny {
                     let trustedV6 = GatewayFilter.Rules.clientCIDRs(policy.trustedClients, ipv6: true)
                         .filter { !deniedV6.contains($0) }
                     if trustedV6.isEmpty {
-                        out += "inet6 no rdr on \(interface) from \(subnetV6) to any\n"
-                        out += "inet6 no nat on \(interface) from \(subnetV6) to any\n"
+                        out += "no rdr on \(interface) inet6 from \(subnetV6) to any\n"
+                        out += "no nat on \(interface) inet6 from \(subnetV6) to any\n"
                     } else {
                         sourcesV6 = trustedV6
                     }
                 }
                 for cidr in deniedV6 {
-                    out += "inet6 no rdr on \(interface) from \(cidr) to any\n"
-                    out += "inet6 no nat on \(interface) from \(cidr) to any\n"
+                    out += "no rdr on \(interface) inet6 from \(cidr) to any\n"
+                    out += "no nat on \(interface) inet6 from \(cidr) to any\n"
                 }
                 for source in sourcesV6 {
-                    out += "inet6 rdr pass on \(interface) proto udp from \(source) to \(addressV6) port 53 -> \(addressV6) port \(redirectPort)\n"
-                    out += "inet6 rdr pass on \(interface) proto tcp from \(source) to \(addressV6) port 53 -> \(addressV6) port \(redirectPort)\n"
-                    out += "inet6 rdr pass on \(interface) proto udp from \(source) to any port 53 -> \(addressV6) port \(redirectPort)\n"
-                    out += "inet6 rdr pass on \(interface) proto tcp from \(source) to any port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "rdr pass on \(interface) inet6 proto udp from \(source) to \(addressV6) port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "rdr pass on \(interface) inet6 proto tcp from \(source) to \(addressV6) port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "rdr pass on \(interface) inet6 proto udp from \(source) to any port 53 -> \(addressV6) port \(redirectPort)\n"
+                    out += "rdr pass on \(interface) inet6 proto tcp from \(source) to any port 53 -> \(addressV6) port \(redirectPort)\n"
                 }
                 for source in sourcesV6 {
                     for port in GatewayFilter.Rules.webPorts {
-                        out += "inet6 rdr pass on \(interface) proto tcp from \(source) to \(addressV6) port \(port) -> \(addressV6) port \(redirectPort)\n"
+                        out += "rdr pass on \(interface) inet6 proto tcp from \(source) to \(addressV6) port \(port) -> \(addressV6) port \(redirectPort)\n"
                     }
-                    out += "inet6 rdr pass on \(interface) proto udp from \(source) to \(addressV6) port 443 -> \(addressV6) port \(redirectPort)\n"
+                    out += "rdr pass on \(interface) inet6 proto udp from \(source) to \(addressV6) port 443 -> \(addressV6) port \(redirectPort)\n"
                 }
                 for own in guardedAddresses(ipv6: true) {
-                    out += "inet6 no rdr on \(interface) to \(own)\n"
+                    out += "no rdr on \(interface) inet6 to \(own)\n"
                 }
                 for source in sourcesV6 {
                     for proxy in proxyAddresses
                     where proxy != addressV6 && GatewayNetwork.isIPv6Address(proxy) {
-                        out += "inet6 no rdr on \(interface) from \(source) to \(proxy)\n"
+                        out += "no rdr on \(interface) inet6 from \(source) to \(proxy)\n"
                     }
                 }
                 for source in sourcesV6 {
-                    out += "inet6 nat on \(interface) from \(source) to any -> (\(interface))\n"
+                    out += "nat on \(interface) inet6 from \(source) to any -> (\(interface))\n"
                 }
             }
 

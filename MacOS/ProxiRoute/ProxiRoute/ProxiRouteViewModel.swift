@@ -2644,6 +2644,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // a tunnel that is set up by the system (and not by a message from the
         // app) has to know them too
         payload["routeOptions"] = routeOptionsInEffect.toDictionary()
+        // WP12: the loopback bridge the extension can reach when the provider
+        // channel is shut by the ad-hoc signature. The port and token are for
+        // this app session and are never written to disk.
+        if let bridge = trafficDumpBridge.startIfNeeded() {
+            payload["trafficDumpBridge"] = bridge.wire
+        }
         // The level of the log goes with the configuration of the tunnel.
         //
         // It cannot be sent as a message: a build that is not signed by a
@@ -5766,7 +5772,11 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             // is what the rule sync messages are held back by after a row of
             // them; the handshake itself is not changed by it.
             channelSilence.theHandshakeEndedWithoutAnswer(round: round)
-            canTerminateFlows = false
+            // A build that is signed ad hoc has no provider channel. The
+            // loopback bridge is still a way to the extension for the actions
+            // that have a fallback there (traffic dump, closing a connection),
+            // so those stay available.
+            canTerminateFlows = trafficDumpBridge.isRunning
             reportExtensionUnreachable()
             return
         }
@@ -6168,11 +6178,23 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         try? session.sendProviderMessage(data) { _ in }
     }
 
-    // WP12: the traffic dump over the provider channel. One message, one
-    // dictionary answer on the main thread. nil when the channel is closed
-    // or the message could not be sent: an ad-hoc signed build has no channel,
-    // and the dump does not fall back to anything else.
+    // WP12: one message to the extension, one dictionary answer on the main
+    // thread. The provider channel is tried first; when the system has shut
+    // it (an ad-hoc signed build), the same message travels through the shared
+    // container mailbox and the extension polls it there.
     func sendTrafficDumpMessage(_ message: [String: Any], completion: @escaping ([String: Any]?) -> Void) {
+        guard isProxyActive, tunnelSession != nil else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        if providerChannelAvailable {
+            sendTrafficDumpOverProvider(message, completion: completion)
+        } else {
+            sendExtensionMessageOverBridge(message, completion: completion)
+        }
+    }
+
+    private func sendTrafficDumpOverProvider(_ message: [String: Any], completion: @escaping ([String: Any]?) -> Void) {
         guard providerChannelAvailable, let session = tunnelSession else {
             DispatchQueue.main.async { completion(nil) }
             return
@@ -6189,8 +6211,44 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 DispatchQueue.main.async { completion(reply) }
             }
         } catch {
-            DispatchQueue.main.async { completion(nil) }
+            sendExtensionMessageOverBridge(message, completion: completion)
         }
+    }
+
+    // The fallback for a build whose provider channel is closed by the system:
+    // the extension connected back to the loopback server of the app during
+    // the tunnel start, and the request travels over that connection.
+    private let trafficDumpBridge = TrafficDumpBridgeServer()
+
+    private func sendExtensionMessageOverBridge(_ message: [String: Any],
+                                                completion: @escaping ([String: Any]?) -> Void) {
+        trafficDumpBridge.send(message, completion: completion)
+    }
+
+    // Sends one message to the extension: over the provider channel when it is
+    // open, otherwise over the shared container mailbox. Used by the actions
+    // that have a fallback (closing a connection).
+    private func sendExtensionMessage(_ message: [String: Any],
+                                      completion: @escaping ([String: Any]?) -> Void) {
+        guard isProxyActive, tunnelSession != nil else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        if providerChannelAvailable, let session = tunnelSession,
+           let data = try? JSONSerialization.data(withJSONObject: message) {
+            do {
+                try session.sendProviderMessage(data) { response in
+                    let reply = response.flatMap {
+                        try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                    }
+                    DispatchQueue.main.async { completion(reply) }
+                }
+                return
+            } catch {
+                // The provider channel could not be used: fall through to the mailbox.
+            }
+        }
+        sendExtensionMessageOverBridge(message, completion: completion)
     }
 
     // WP04b: the rule hits over the provider channel, when that channel
@@ -6930,7 +6988,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             return
         }
         guard flow.origin == .machine else { return }
-        guard let session = tunnelSession else { return }
+        guard isProxyActive, tunnelSession != nil else { return }
 
         // A row of this machine can stand for more than one flow: the flows
         // that are the same are one row, and the whole row is closed, and
@@ -6938,8 +6996,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
         for member in members {
             let message: [String: Any] = ["action": "killFlow", "id": member]
-            guard let data = try? JSONSerialization.data(withJSONObject: message) else { continue }
-            try? session.sendProviderMessage(data) { [weak self] _ in
+            sendExtensionMessage(message) { [weak self] _ in
                 // the flow is gone, so pull a fresh list right away
                 DispatchQueue.main.async {
                     self?.pollFlows()

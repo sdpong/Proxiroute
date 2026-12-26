@@ -14,6 +14,29 @@ enum LocalAddresses {
         var id: String { address }
     }
 
+    // The text of an IPv4 address.
+    //
+    // The pointer of the interface list is used as it is. Copying the generic
+    // sockaddr out of it truncates every family whose address does not fit in
+    // the 16 bytes of sockaddr - sockaddr_in6 is 28 bytes - and the last bytes
+    // of the address are read from whatever the stack holds.
+    private static func ipv4Host(of address: UnsafeMutablePointer<sockaddr>) -> String? {
+        let storage = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee
+        var raw = storage.sin_addr
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &raw, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+        return String(cString: buffer)
+    }
+
+    // The text of an IPv6 address.
+    private static func ipv6Host(of address: UnsafeMutablePointer<sockaddr>) -> String? {
+        let storage = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee
+        var raw = storage.sin6_addr
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &raw, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else { return nil }
+        return String(cString: buffer)
+    }
+
     // every address that is of use: the ones of the interfaces that are up,
     // and not the loopback
     static func all() -> [Entry] {
@@ -25,17 +48,10 @@ enum LocalAddresses {
         var current: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = current {
             let ifa = entry.pointee
-            let family = ifa.ifa_addr.pointee.sa_family
-            if family == UInt8(AF_INET) {
-                var address = ifa.ifa_addr.pointee
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(&address, socklen_t(ifa.ifa_addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let text = String(cString: host)
-                    if text != "127.0.0.1" {
-                        let name = String(cString: ifa.ifa_name)
-                        out.append(Entry(address: text, name: name))
-                    }
-                }
+            if let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+               let text = ipv4Host(of: addr), text != "127.0.0.1" {
+                let name = String(cString: ifa.ifa_name)
+                out.append(Entry(address: text, name: name))
             }
             current = ifa.ifa_next
         }
@@ -68,19 +84,14 @@ enum LocalAddresses {
         var current: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = current {
             let ifa = entry.pointee
-            if ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6) {
-                var address = ifa.ifa_addr.pointee
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(&address, socklen_t(ifa.ifa_addr.pointee.sa_len), &host,
-                               socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let text = String(cString: host)
-                    let lower = text.lowercased()
-                    if !text.contains("%"), text != "::1", text != "::",
-                       !lower.hasPrefix("fe8"), !lower.hasPrefix("fe9"),
-                       !lower.hasPrefix("fea"), !lower.hasPrefix("feb"),
-                       !lower.hasPrefix("ff") {
-                        out.append(Entry(address: text, name: String(cString: ifa.ifa_name)))
-                    }
+            if let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET6),
+               let text = ipv6Host(of: addr) {
+                let lower = text.lowercased()
+                if !text.contains("%"), text != "::1", text != "::",
+                   !lower.hasPrefix("fe8"), !lower.hasPrefix("fe9"),
+                   !lower.hasPrefix("fea"), !lower.hasPrefix("feb"),
+                   !lower.hasPrefix("ff") {
+                    out.append(Entry(address: text, name: String(cString: ifa.ifa_name)))
                 }
             }
             current = ifa.ifa_next

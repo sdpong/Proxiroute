@@ -847,7 +847,9 @@ class AppProxyProvider: NETransparentProxyProvider {
         // WP04b: the hits of this tunnel are over with it, and the session of
         // the next one starts a count of its own.
         ruleHits.reset()
-        // WP12: a dump does not outlive the tunnel, and its packets are freed.
+        // WP12: the bridge stops with the tunnel. The dump does not outlive
+        // the tunnel either.
+        trafficDumpBridge.stop()
         trafficDump.clear()
         DNSRelayStore.shared.withdraw()
         chainHealthTimer?.cancel()
@@ -1748,6 +1750,10 @@ class AppProxyProvider: NETransparentProxyProvider {
     // `trafficDump.isCapturing` once and do nothing else while it is false.
     private let trafficDump = TrafficDumpRuntime()
 
+    // WP12: the loopback bridge for a build whose provider channel is shut by
+    // the ad-hoc signature. It runs only while the tunnel is up.
+    private let trafficDumpBridge = TrafficDumpBridgeClient()
+
     private func applyProxyConfigs(_ configs: [[String: Any]], chains: [[String: Any]]) {
         proxyLock.lock()
         let previousConfigs = storedProxyConfigs
@@ -2068,6 +2074,13 @@ class AppProxyProvider: NETransparentProxyProvider {
             setRouteOptions(route)
             diag(routeSummary(route), level: .info)
         }
+        // WP12: on a build whose provider channel is shut, the app listens on
+        // loopback and hands the port and token over with the tunnel start.
+        if let descriptor = TrafficDumpBridgeDescriptor.from(payload["trafficDumpBridge"]) {
+            trafficDumpBridge.start(descriptor: descriptor) { [weak self] message in
+                self?.mailboxAnswer(message)
+            }
+        }
     }
 
     // what the routing options say, in one line for the log
@@ -2085,6 +2098,33 @@ class AppProxyProvider: NETransparentProxyProvider {
             parts.append("udp stays direct")
         }
         return "Routing: " + parts.joined(separator: ", ")
+    }
+
+    // WP12: the messages that come in through the loopback bridge. They are
+    // the same messages the provider channel carries, for the actions that
+    // have a fallback: the traffic dump and closing one connection.
+    private func mailboxAnswer(_ message: [String: Any]) -> [String: Any]? {
+        guard let action = message["action"] as? String else { return nil }
+        switch action {
+        case TrafficDumpWire.startMessage:
+            return trafficDump.startResponse(message["settings"])
+        case TrafficDumpWire.stopMessage:
+            return trafficDump.stopResponse()
+        case TrafficDumpWire.clearMessage:
+            return trafficDump.clearResponse()
+        case TrafficDumpWire.getMessage:
+            return trafficDump.getResponse(message)
+        case "killFlow":
+            var killed = false
+            if let id = (message["id"] as? NSNumber)?.uint64Value {
+                let flow = liveFlows.snapshot(id: id)
+                killed = liveFlows.terminate(id: id)
+                if killed, let flow { reportFlowEnd(flow) }
+            }
+            return ["status": "ok", "killed": killed]
+        default:
+            return nil
+        }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
