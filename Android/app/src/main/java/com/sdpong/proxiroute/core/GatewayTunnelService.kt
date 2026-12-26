@@ -27,8 +27,11 @@ import com.sdpong.proxiroute.probe.UidResolver
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -36,6 +39,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.concurrent.Executors
 
 /**
  * The gateway.
@@ -105,15 +109,28 @@ class GatewayTunnelService : VpnService() {
      * with the machine's whole traffic on it — for one closed socket, which
      * is the most ordinary thing that can happen to a connection.
      */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, failure ->
+    private val failureHandler = CoroutineExceptionHandler { _, failure ->
         GatewaySettings.note(
             "网关里出了一件事：${failure.javaClass.simpleName} ${failure.message ?: ""}"
         )
-    })
+    }
+
+    /**
+     * The work that runs the tunnel itself.
+     *
+     * The reader of the tunnel and the sweep of the flows must always get a
+     * thread. Flow sockets block in reads of their own, so they run on
+     * [flowDispatcher] and never share this pool.
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + failureHandler)
     private var reader: Job? = null
     private var tunnel: ParcelFileDescriptor? = null
     private var table: FlowTable? = null
     private var writer: TunnelWriter? = null
+
+    /** The scope and the pool of the flows of the current tunnel. */
+    private var flowScope: CoroutineScope? = null
+    private var flowDispatcher: ExecutorCoroutineDispatcher? = null
 
     /** The network the machine used on its own, before the tunnel was up. */
     private var machineDefault: Network? = null
@@ -184,6 +201,13 @@ class GatewayTunnelService : VpnService() {
         reader = null
         table?.closeAll()
         table = null
+        // Flow sockets block in reads of their own. Closing the flows above
+        // wakes them; cancelling the session takes away the ones that have
+        // not become a flow yet.
+        flowScope?.cancel()
+        flowScope = null
+        runCatching { flowDispatcher?.close() }
+        flowDispatcher = null
         writer?.close()
         writer = null
         runCatching { tunnel?.close() }
@@ -198,19 +222,28 @@ class GatewayTunnelService : VpnService() {
 
     /** The long wait at the device, reading and carrying. */
     private suspend fun runTunnel() {
-        val builder = Builder()
-            .setSession("ProxiRoute 网关")
-            .setMtu(MTU)
-            .addAddress(TUN_ADDRESS, TUN_PREFIX)
-            .addRoute("0.0.0.0", 0)
-            .addAddress(TUN_ADDRESS_V6, TUN_PREFIX_V6)
-            .addRoute("::", 0)
-
         // 机器自己用的那张网，要在隧道开起来之前记下来：
         // 隧道开着的时候再问，问来的是隧道自己
         machineDefault = runCatching {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).activeNetwork
         }.getOrNull()
+
+        // Only give the tunnel an IPv6 address and route when the network
+        // under it can carry IPv6. Advertising IPv6 on an IPv4-only network
+        // makes clients try IPv6 first and wait for a connect that can never
+        // succeed before they fall back to IPv4.
+        val ipv6 = hasIpv6DefaultRoute(machineDefault)
+
+        val builder = Builder()
+            .setSession("ProxiRoute 网关")
+            .setMtu(MTU)
+            .addAddress(TUN_ADDRESS, TUN_PREFIX)
+            .addRoute("0.0.0.0", 0)
+        if (ipv6) {
+            builder.addAddress(TUN_ADDRESS_V6, TUN_PREFIX_V6)
+            builder.addRoute("::", 0)
+        }
+        GatewaySettings.note(if (ipv6) "隧道 IPv6：开" else "隧道 IPv6：底下没有 IPv6，不开")
 
         // WP15: advertise the resolver(s) of the network under the tunnel so
         // the system sends DNS queries into the tunnel. Without a DNS server
@@ -246,11 +279,23 @@ class GatewayTunnelService : VpnService() {
             .onFailure { GatewaySettings.note("说不了隧道下面是哪些网：${it.message}") }
         GatewaySettings.note("隧道下面：${under.map { NetworkId.of(it) }.joinToString(",")}")
 
+        // Every flow socket blocks in a read of its own. A pool of its own,
+        // larger than the default IO pool, keeps those reads from starving
+        // the reader of the tunnel and the sweep that lets quiet flows go.
+        // Everything that belongs to this tunnel lives in one session and
+        // is cancelled together when the tunnel is put down.
+        val dispatcher = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "gateway-flow").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+        val session = CoroutineScope(SupervisorJob() + dispatcher + failureHandler)
+        flowDispatcher = dispatcher
+        flowScope = session
+
         // 网关开着的时候，人随时可能给一个程序指一张卡。
         //
         // 指到的卡要马上去要：那张网要一会儿才来（隧道开着的时候尤其慢），
         // 等它来了再走这条流，比让流在那儿干等着强。
-        scope.launch {
+        session.launch {
             GatewaySettings.config.collect { config ->
                 config.cards.forEach { card -> askForCard(card) }
             }
@@ -269,7 +314,7 @@ class GatewayTunnelService : VpnService() {
         val flowTable = FlowTable(
             writer = out,
             opener = opener,
-            scope = scope,
+            scope = session,
             ownerOf = { packet -> ownerOf(packet) },
             decide = { packet, owner -> decide(packet, owner) },
             choiceOf = { GatewaySettings.config.value.choice },
@@ -279,13 +324,13 @@ class GatewayTunnelService : VpnService() {
         table = flowTable
 
         // the flows the window shows
-        scope.launch {
+        session.launch {
             flowTable.records.collect { records ->
                 GatewaySettings.setFlows(records)
             }
         }
         // the flows that go quiet are let go
-        scope.launch {
+        session.launch {
             while (isActive) {
                 delay(SWEEP_MILLIS)
                 flowTable.sweep()
@@ -299,16 +344,18 @@ class GatewayTunnelService : VpnService() {
         try {
             while (running && scope.isActive) {
                 val count = input.read(buffer)
-                if (count <= 0) continue
+                if (count < 0) break
+                if (count == 0) continue
                 val packet = IpPacket.parse(buffer.copyOf(count)) ?: continue
                 flowTable.onPacket(packet)
             }
         } catch (failure: Throwable) {
             if (running) GatewaySettings.note("隧道断了：${failure.javaClass.simpleName}")
         } finally {
+            // A tunnel that ended by itself must not leave its flows holding
+            // sockets and threads: the next start needs both.
             if (running) {
-                running = false
-                GatewaySettings.setRunning(false)
+                stopGateway()
             }
         }
     }
@@ -512,6 +559,17 @@ class GatewayTunnelService : VpnService() {
         }
 
         override fun describe(network: Network): String = NetworkId.of(network).toString()
+    }
+
+    /** Whether this network has a default route for IPv6. */
+    private fun hasIpv6DefaultRoute(network: Network?): Boolean {
+        if (network == null) return false
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val properties = runCatching { manager.getLinkProperties(network) }.getOrNull()
+            ?: return false
+        return properties.routes.any { route ->
+            route.destination.prefixLength == 0 && route.destination.address.address.size == 16
+        }
     }
 
     /** Whether this network is under the tunnel rather than the tunnel. */

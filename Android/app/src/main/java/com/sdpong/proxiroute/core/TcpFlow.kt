@@ -47,6 +47,7 @@ class TcpFlow(
 
     private enum class State { NEW, CONNECTING, OPEN, CLOSING, CLOSED }
 
+    @Volatile
     private var state = State.NEW
 
     /** The number of the first byte we send to the client. */
@@ -153,6 +154,11 @@ class TcpFlow(
         scope.launch {
             try {
                 val opened = opener.open(exit, remoteAddress, remotePort, choice)
+                if (state == State.CLOSED) {
+                    // the flow was let go while its socket was being opened
+                    runCatching { opened.close() }
+                    return@launch
+                }
                 socket = opened
                 state = State.OPEN
                 // the answer to the handshake of the client

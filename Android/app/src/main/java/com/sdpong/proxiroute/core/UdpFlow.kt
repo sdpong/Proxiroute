@@ -38,8 +38,18 @@ class UdpFlow(
     private val onNote: (String) -> Unit = {}
 ) {
 
+    /** Guards the socket, the opener state and the datagrams waiting for it. */
+    private val lock = Any()
+
     private var socket: DatagramSocket? = null
-    private var reader: kotlinx.coroutines.Job? = null
+
+    /** Whether a socket is being opened right now. */
+    private var opening = false
+
+    /** Datagrams that arrived before there was a socket to send them on. */
+    private val pending = ArrayDeque<ByteArray>()
+
+    private var closedFlag = false
 
     private val lastSeen = AtomicLong(System.currentTimeMillis())
 
@@ -51,7 +61,8 @@ class UdpFlow(
     var bytesToServer: Long = 0L
         private set
 
-    val closed: Boolean get() = socket == null
+    val closed: Boolean
+        get() = synchronized(lock) { closedFlag || (socket == null && !opening) }
 
     /** A datagram from the client arrived. */
     fun onPacket(packet: IpPacket) {
@@ -60,30 +71,72 @@ class UdpFlow(
         lastSeen.set(System.currentTimeMillis())
         bytesToServer += payload.size
 
-        val current = socket
-        if (current == null) {
-            val target = dnsTarget(payload)
-            targetAddress = target.first
-            targetPort = target.second
-            scope.launch {
-                try {
-                    val (opened, _) = opener.openDatagram(
-                        choice,
-                        targetAddress.hostAddress ?: "",
-                        targetPort
-                    )
-                    socket = opened
-                    readLoop(opened)
-                } catch (failure: Throwable) {
-                    onNote(
-                        "udp 出不去：${targetAddress.hostAddress ?: "?"}:$targetPort " +
-                            "(${(failure.message ?: failure.javaClass.simpleName)})"
-                    )
-                }
+        var start = false
+        synchronized(lock) {
+            if (closedFlag) return
+            val current = socket
+            if (current != null) {
+                send(current, targetAddress, targetPort, payload)
+                return
             }
+            if (!opening) {
+                val target = dnsTarget(payload)
+                targetAddress = target.first
+                targetPort = target.second
+                opening = true
+                start = true
+            }
+            pending.addLast(payload)
+        }
+        if (start) {
+            scope.launch { openSocket() }
+        }
+    }
+
+    /**
+     * Open the socket and send every datagram that waited for it.
+     *
+     * The first datagram of a flow arrives before there is a socket to carry
+     * it. It is held in [pending] until the socket is open and sent then,
+     * instead of being dropped while the socket is being opened.
+     */
+    private suspend fun openSocket() {
+        val opened = try {
+            val (created, _) = opener.openDatagram(
+                choice,
+                targetAddress.hostAddress ?: "",
+                targetPort
+            )
+            created
+        } catch (failure: Throwable) {
+            synchronized(lock) {
+                opening = false
+                pending.clear()
+            }
+            onNote(
+                "udp 出不去：${targetAddress.hostAddress ?: "?"}:$targetPort " +
+                    "(${(failure.message ?: failure.javaClass.simpleName)})"
+            )
             return
         }
-        send(current, targetAddress, targetPort, payload)
+
+        val kept = synchronized(lock) {
+            if (closedFlag) {
+                false
+            } else {
+                socket = opened
+                opening = false
+                while (pending.isNotEmpty()) {
+                    send(opened, targetAddress, targetPort, pending.removeFirst())
+                }
+                true
+            }
+        }
+        if (!kept) {
+            runCatching { opened.close() }
+            return
+        }
+        readLoop(opened)
     }
 
     /**
@@ -124,33 +177,44 @@ class UdpFlow(
     /** The answers that come back, on their way to the client. */
     private suspend fun readLoop(opened: DatagramSocket) {
         val buffer = ByteArray(BUFFER_SIZE)
-        while (true) {
-            val packet = DatagramPacket(buffer, buffer.size)
-            try {
-                opened.receive(packet)
-            } catch (failure: IOException) {
-                break
+        try {
+            while (true) {
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    opened.receive(packet)
+                } catch (failure: IOException) {
+                    break
+                }
+                val length = packet.length
+                if (length <= 0) continue
+                bytesToClient += length
+                val reply = PacketBuilder.udp(
+                    source = remoteAddress,
+                    destination = clientAddress,
+                    sourcePort = remotePort,
+                    destinationPort = clientPort,
+                    payload = buffer.copyOf(length)
+                )
+                writer.write(reply)
             }
-            val length = packet.length
-            if (length <= 0) continue
-            bytesToClient += length
-            val reply = PacketBuilder.udp(
-                source = remoteAddress,
-                destination = clientAddress,
-                sourcePort = remotePort,
-                destinationPort = clientPort,
-                payload = buffer.copyOf(length)
-            )
-            writer.write(reply)
+        } finally {
+            synchronized(lock) {
+                if (socket === opened) socket = null
+            }
         }
-        socket = null
     }
 
     /** The conversation is over. */
     fun close() {
-        reader?.cancel()
-        runCatching { socket?.close() }
-        socket = null
+        val current: DatagramSocket?
+        synchronized(lock) {
+            closedFlag = true
+            current = socket
+            socket = null
+            opening = false
+            pending.clear()
+        }
+        runCatching { current?.close() }
     }
 
     /** Whether the flow has been quiet for too long. */

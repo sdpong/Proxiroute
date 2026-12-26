@@ -60,6 +60,10 @@ class FlowTable(
 
     private val flows = ConcurrentHashMap<String, Flow>()
 
+    /** Whether the table was closed and must not start new flows. */
+    @Volatile
+    private var closed = false
+
     /** The flows that are being started, so a second handshake does not start
      *  a second one. */
     private val starting = ConcurrentHashMap.newKeySet<String>()
@@ -69,6 +73,7 @@ class FlowTable(
 
     /** A packet came out of the tunnel. */
     fun onPacket(packet: IpPacket) {
+        if (closed) return
         val key = packet.flowKey
         val existing = flows[key]
         if (existing != null) {
@@ -136,6 +141,14 @@ class FlowTable(
                 flows[key] = flow
                 publish(key, packet, plan, owner)
 
+                if (closed) {
+                    when (flow) {
+                        is Flow.Tcp -> flow.flow.close()
+                        is Flow.Udp -> flow.flow.close()
+                    }
+                    flows.remove(key)
+                    return@launch
+                }
                 when (flow) {
                     is Flow.Tcp -> flow.flow.onPacket(packet)
                     is Flow.Udp -> flow.flow.onPacket(packet)
@@ -210,6 +223,7 @@ class FlowTable(
 
     /** Every flow is let go. */
     fun closeAll() {
+        closed = true
         flows.values.forEach { flow ->
             when (flow) {
                 is Flow.Tcp -> flow.flow.close()
