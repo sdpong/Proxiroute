@@ -181,6 +181,63 @@ enum GatewayNetwork {
         return nil
     }
 
+    // The link-local ipv6 address of one interface.
+    //
+    // The Router Advertisement is sent from this address: RFC 4861 requires
+    // the source of a Router Advertisement to be a link-local address of the
+    // router, and the clients learn the default router by this address. The
+    // global addresses of the interface are not used as the source.
+    static func linkLocalIPv6(ofInterface name: String) -> String? {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return nil }
+        defer { freeifaddrs(pointer) }
+
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = current {
+            let ifa = entry.pointee
+            let interface = String(cString: ifa.ifa_name)
+            if interface == name, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6),
+               let address = ipv6Host(of: ifa.ifa_addr),
+               let bytes = ipv6Bytes(address),
+               bytes[0] == 0xfe, (bytes[1] & 0xc0) == 0x80 {
+                return address
+            }
+            current = ifa.ifa_next
+        }
+        return nil
+    }
+
+    // The link-layer (MAC) address of one interface, six bytes.
+    //
+    // The Source Link-Layer Address option of the Router Advertisement tells
+    // a client the MAC address of this machine, so that the client does not
+    // have to ask for it with a Neighbor Solicitation before it can send a
+    // packet to the default router.
+    static func linkLayerAddress(ofInterface name: String) -> [UInt8]? {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return nil }
+        defer { freeifaddrs(pointer) }
+
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = current {
+            let ifa = entry.pointee
+            let interface = String(cString: ifa.ifa_name)
+            if interface == name, let address = ifa.ifa_addr,
+               address.pointee.sa_family == UInt8(AF_LINK) {
+                let base = UnsafeRawPointer(address)
+                let link = base.assumingMemoryBound(to: sockaddr_dl.self).pointee
+                if Int(link.sdl_alen) == 6 {
+                    let dataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) ?? 8
+                    let start = dataOffset + Int(link.sdl_nlen)
+                    let bytes = (0..<6).map { base.load(fromByteOffset: start + $0, as: UInt8.self) }
+                    return bytes
+                }
+            }
+            current = ifa.ifa_next
+        }
+        return nil
+    }
+
     // The text of an ipv6 address of an interface.
     private static func ipv6Host(of address: UnsafeMutablePointer<sockaddr>) -> String? {
         let storage = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee

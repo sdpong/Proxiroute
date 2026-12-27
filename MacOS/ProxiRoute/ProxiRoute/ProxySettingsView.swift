@@ -138,7 +138,7 @@ struct ProxySettingsView: View {
                 .width(80)
 
                 TableColumn(L10n.t("Test")) { config in
-                    Button(action: { checkingConfig = config }) {
+                    Button(action: { checkingConfig = viewModel.proxyForChecking(config) }) {
                         Label(L10n.t("Test"), systemImage: "bolt.horizontal")
                     }
                     .buttonStyle(.borderless)
@@ -371,7 +371,7 @@ struct ProxyConfigEditorView: View {
                 proxyHost = e.host
                 proxyPort = String(e.port)
                 username = e.username ?? ""
-                password = e.password ?? ""
+                password = e.password ?? viewModel.proxyPasswordForEditing(id: e.id) ?? ""
                 sendDomain = e.sendDomain
                 sendAppId = e.sendAppId
                 tlsServerName = e.tls?.serverName ?? ""

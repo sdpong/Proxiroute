@@ -513,7 +513,7 @@ check("the source of the data plane is there", !planeSource.isEmpty)
 check("the data plane gives the client's address to the rules of a connection",
       planeSource.contains("names: names, clientAddress: peer.address)"))
 check("the data plane gives the client's address to the rules of a datagram",
-      planeSource.contains("transport: .udp, clientAddress: clientAddress)"))
+      planeSource.contains("transport: .udp, names: names, clientAddress: clientAddress)"))
 check("the data plane counts the connections of a client",
       planeSource.contains("clientLimiter.tryAcquire(clientAddress: peer.address)")
         && planeSource.contains("defer { clientLimiter.release(clientAddress: peer.address) }"))

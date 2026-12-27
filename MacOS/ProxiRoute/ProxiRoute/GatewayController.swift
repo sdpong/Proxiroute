@@ -45,6 +45,28 @@ final class GatewayController: ObservableObject {
     // before the program stops listening.
     private let dataPlane = GatewayDataPlane()
 
+    // The IPv4 and IPv6 addresses the clients of the network can point at
+    // as their gateway.
+    //
+    // The IPv4 address is the one the gateway listens on. The IPv6 address
+    // is the one the app waits on for the IPv6 traffic, or the usable IPv6
+    // address of the card when the gateway is not running: the card of the
+    // gateway shows both, so that a client that uses IPv6 is not told only
+    // the IPv4 address.
+    var gatewayAddress: String? {
+        if let listening = listeningAddress, !listening.isEmpty { return listening }
+        let name = interface.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        return LocalAddresses.address(ofInterface: name)
+    }
+
+    var gatewayAddressV6: String? {
+        if let bound = dataPlane.boundAddressV6, !bound.isEmpty { return bound }
+        let name = interface.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        return LocalAddresses.addressV6(ofInterface: name)
+    }
+
     // The interface the traffic of the network comes in through.
     //
     // It is empty when the person has not chosen one, and then the helper
@@ -162,6 +184,15 @@ final class GatewayController: ObservableObject {
     // in a place of its own: the routing options keep their shape and the
     // policy goes with the rules of the filter and with the plane.
     private(set) var accessPolicy = GatewayAccessPolicyStore.load()
+
+    // Whether the gateway sends IPv6 Router Advertisements to the clients
+    // named in the settings, and which clients those are.
+    //
+    // It is a setting of the machine and not of a profile, kept in a place
+    // of its own beside the access policy. The Router Advertisements are
+    // unicast to the named clients only; no other device of the network is
+    // changed.
+    private(set) var routerAdvertisement = GatewayRouterAdvertisementStore.load()
 
     // The proxies that the helper has taken in.
     //
@@ -424,6 +455,36 @@ final class GatewayController: ObservableObject {
     func updateClientNames(_ names: [String: String]) {
         GatewayClientNamesStore.save(names)
         log("The client labels of the gateway were saved", level: "INFO")
+    }
+
+    // The IPv6 Router Advertisement settings changed.
+    //
+    // The settings are saved at once. When the gateway is on the helper is
+    // asked to put them in place at once as well: the next advertisement of
+    // the new clients goes out without the gateway being turned off and on,
+    // and a client that is no longer named loses the default route through
+    // this machine with the goodbye advertisement of the service.
+    func updateRouterAdvertisement(_ settings: GatewayProtocol.RouterAdvertisement) {
+        routerAdvertisement = settings
+        GatewayRouterAdvertisementStore.save(settings)
+        log("The IPv6 Router Advertisement settings of the gateway were saved", level: "INFO")
+        guard isEnabled else { return }
+        let answer = GatewayHelperClient.status()
+        guard answer.ok, answer.response.supportsRouterAdvertisement == true else {
+            log("The IPv6 Router Advertisement settings could not be given to the helper: the helper does not support IPv6 Router Advertisement", level: "ERROR")
+            return
+        }
+        let result = GatewayHelperClient.routerAdvertisement(settings)
+        if result.ok {
+            if result.response.routerAdvertisementActive == true {
+                log("The IPv6 Router Advertisement service is active", level: "INFO")
+            } else {
+                log("The IPv6 Router Advertisement service is not active", level: "INFO")
+            }
+        } else {
+            log("The IPv6 Router Advertisement settings could not be put in place: \(result.message)", level: "ERROR")
+            status = result.message
+        }
     }
 
     // The rules of the app changed, and the gateway mode is on.
@@ -818,6 +879,7 @@ final class GatewayController: ObservableObject {
                                                 redirectAddress: redirectAddress,
                                                 redirectAddressV6: dataPlane.boundAddressV6,
                                                 proxyHosts: proxyHosts,
+                                                routerAdvertisement: routerAdvertisement,
                                                 accessPolicy: accessPolicy)
         // WP14: the app waits on an ipv6 address of the card, and a helper
         // that does not speak the ipv6 language would leave the ipv6 traffic
@@ -840,6 +902,15 @@ final class GatewayController: ObservableObject {
             let message = L10n.t("The helper answered but does not say that it applied the access control policy. The gateway did not come up.")
             return GatewayHelperClient.Result(response: GatewayProtocol.Response.failure(message: message),
                                               failure: message)
+        }
+        // The Router Advertisement of IPv6 is a part of the gateway and not
+        // a reason to keep the gateway off: the IPv4 traffic of the clients
+        // is carried even when the IPv6 advertisement could not start. The
+        // reason is said in the log, and the settings stay saved for the
+        // next time the gateway comes up.
+        if result.ok, routerAdvertisement.enabled,
+           result.response.routerAdvertisementActive != true {
+            log("The IPv6 Router Advertisement service is not active: the helper did not start it", level: "WARN")
         }
         return result
     }

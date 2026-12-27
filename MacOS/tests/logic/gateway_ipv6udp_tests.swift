@@ -142,6 +142,10 @@ check(dualLines.contains("rdr pass on en0 inet6 proto tcp from \(subnetV6) to \(
       "the web traffic of the ipv6 clients is taken in")
 check(dualLines.contains("rdr pass on en0 inet6 proto udp from \(subnetV6) to \(ownAddressV6) port 443 -> \(ownAddressV6) port 18081"),
       "the datagrams of the web of the ipv6 clients are taken in")
+check(dualLines.contains("rdr pass on en0 inet6 proto udp from \(subnetV6) to ! \(subnetV6) port 443 -> \(ownAddressV6) port 18081"),
+      "the datagrams of the web of the ipv6 clients that use another resolver are taken in")
+check(dualLines.contains("rdr pass on en0 inet6 proto tcp from \(subnetV6) to ! \(subnetV6) port 443 -> \(ownAddressV6) port 18081"),
+      "the connections of the web of the ipv6 clients that use another resolver are taken in")
 check(dualLines.contains("no rdr on en0 inet6 to \(ownAddressV6)"),
       "the traffic of the ipv6 clients meant for this machine is not redirected")
 check(dualLines.contains("no rdr on en0 inet6 from \(subnetV6) to 2001:db8:ffff::5"),
@@ -406,6 +410,23 @@ let v6Plan = GatewayDataPlane.plan(rules: [byV6Address], proxies: [proxy], chain
 check(v6Plan.upstream == .proxy(proxy), "a rule that names an ipv6 address sends its datagrams through the proxy")
 check(v6Plan.target.address == "2001:db8::2", "the target is the ipv6 address of the datagram")
 check(v6Plan.target.transport == .udp, "the target of the datagram is udp")
+
+// A rule that names a host covers a datagram of the web when the name was
+// read out of the greeting of QUIC: the proxy is asked for the name, and a
+// direct flow goes to the address the name stood for.
+let byUDPHost = EngineRule(action: "108", hosts: ["*.example.com"], ports: ["443"], protocolMode: "UDP")
+let udpHostPlan = GatewayDataPlane.plan(rules: [byUDPHost], proxies: [proxy], chains: [:],
+                                        originalAddress: "203.0.113.10", originalPort: 443,
+                                        transport: .udp, names: ["www.example.com"])
+check(udpHostPlan.upstream == .proxy(proxy), "a udp rule that names a host takes the datagram with its name")
+check(udpHostPlan.target.name == "www.example.com", "the name of the datagram is kept for the rules")
+check(udpHostPlan.target.proxyHost == "www.example.com", "the proxy is asked for the name of the datagram")
+check(udpHostPlan.target.directHost == "203.0.113.10", "a direct datagram goes to the address of the name")
+let tcpOnlyHost = EngineRule(action: "108", hosts: ["*.example.com"], ports: ["443"], protocolMode: "TCP")
+let udpUncovered = GatewayDataPlane.plan(rules: [tcpOnlyHost], proxies: [proxy], chains: [:],
+                                         originalAddress: "203.0.113.10", originalPort: 443,
+                                         transport: .udp, names: ["www.example.com"])
+check(udpUncovered.upstream == .direct, "a rule that only says tcp does not take the datagram")
 
 // The ends of a real ipv6 connection, as the kernel says them.
 let listener6 = LocalProxySocket.listen(address: "::1", port: 0, interfaceName: nil)

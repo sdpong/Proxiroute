@@ -81,7 +81,7 @@ gateway_filterorder_tests.swift 13 467eb96137e7b3a2
 gateway_flowrows_tests.swift 22 ad6b7f4c494f602a
 gateway_hotrules_tests.swift 196 f29f001af61b9f75
 gateway_installer_tests.swift 63 da0390e06ccd5b26
-gateway_ipv6udp_tests.swift 107 bf7ab3e707d92b32
+gateway_ipv6udp_tests.swift 114 b9d695830ae224f8
 gateway_pffiles_tests.swift 86 1e521d81d11bc90c
 gateway_pfwatch_tests.swift 34 502de86bc7a8555c
 gateway_putback_tests.swift 14 27236ebe409e81ad
@@ -90,9 +90,9 @@ gateway_ruleskeeper_tests.swift 12 a71332ebb7249993
 gateway_rulesplan_tests.swift 18 4d704bb8819b4aed
 gateway_sigpipe_tests.swift 12 2ba13aa601bb5109
 gateway_socketguard_tests.swift 15 6ac4cc2972e964a6
-gateway_tests.swift 73 8d2c0ccadf1e223b
+gateway_tests.swift 74 b4e055607e71ea28
 gateway_traffic_tests.swift 31 94bb4fc4b645bf44
-gatewayfilter_tests.swift 22 800038c831e8f2d7
+gatewayfilter_tests.swift 25 3d0440416ba03c67
 gatewayproxyname_tests.swift 15 77ecb676d5b28d5d
 gatewaytable_tests.swift 60 6296352b28b092b4
 halfrefused_tests.swift 33 085abf7ad82cbcb1
@@ -102,7 +102,9 @@ helperquestions_tests.swift 49 f4e9aeee9e077a27
 installedextension_tests.swift 39 a636a0a1b01a279a
 interfacelist_tests.swift 11 f2f9fcf063589d19
 ipv6_tests.swift 25 28a2ce91092d971f
-l10n_tests.swift 15 71d0fb414a9a5bae
+ipv6ra_tests.swift 73 a2fe380d1ec9218c
+ipv6userforwarder_tests.swift 85 0358044956ed6200
+l10n_tests.swift 15 0d5549865bd6e8b0
 liveflow_tests.swift 30 2d6895590768b3bd
 liveflowrows_tests.swift 20 84f7b7283d36fa0a
 localaddress_tests.swift 46 83fa4e64165587ff
@@ -126,6 +128,7 @@ proxyhandshake_tests.swift 13 70a0d1c05a5300c8
 proxyidlabel_tests.swift 17 2d341e84fb900f57
 proxylabeltext_tests.swift 18 74ed2bb063dd90cf
 proxytargetname_tests.swift 23 2cd124c345508504
+quicinitial_tests.swift 10 bb7d69cc04cc2098
 refusalwitness_tests.swift 29 da69a35755340bc0
 relayselection_tests.swift 17 59d423ac97fba72e
 route_tests.swift 17 bcb37beb0419c7d5

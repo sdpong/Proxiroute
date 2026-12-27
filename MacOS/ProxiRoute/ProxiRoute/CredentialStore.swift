@@ -22,6 +22,10 @@ final class KeychainCredentialStore: CredentialStoring {
     static let shared = KeychainCredentialStore()
 
     private let lock = NSLock()
+    // The secrets that were read in this run of the app. A keychain item is
+    // read once: the second question about the same item is answered from
+    // here, so the person is not asked for the same item again and again.
+    private var cache: [String: String] = [:]
 
     private func baseQuery(for ref: CredentialRef) -> [String: Any] {
         return [
@@ -44,6 +48,7 @@ final class KeychainCredentialStore: CredentialStoring {
         try check(ref)
         lock.lock()
         defer { lock.unlock() }
+        if let known = cache[ref.storageKey] { return known }
         var query = baseQuery(for: ref)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -57,6 +62,7 @@ final class KeychainCredentialStore: CredentialStoring {
               let text = String(data: data, encoding: .utf8) else {
             throw CredentialStoreError(operation: "decode", status: errSecDecode)
         }
+        cache[ref.storageKey] = text
         return text
     }
 
@@ -85,6 +91,7 @@ final class KeychainCredentialStore: CredentialStoring {
         guard status == errSecSuccess else {
             throw CredentialStoreError(operation: "store", status: status)
         }
+        cache[ref.storageKey] = password
     }
 
     func remove(_ ref: CredentialRef) throws {
@@ -95,6 +102,7 @@ final class KeychainCredentialStore: CredentialStoring {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw CredentialStoreError(operation: "delete", status: status)
         }
+        cache.removeValue(forKey: ref.storageKey)
     }
 }
 
@@ -118,13 +126,20 @@ enum ProxyCredentialVault {
     }
 
     static func load(_ data: Data, store: CredentialStoring) -> LoadResult {
+        return load(data, store: store, readSecrets: true)
+    }
+
+    // readSecrets is false when a snapshot is only looked at for old plaintext
+    // passwords: the secret of a ref that is already in the keychain does not
+    // have to be read to move a plaintext password of the same snapshot.
+    static func load(_ data: Data, store: CredentialStoring, readSecrets: Bool) -> LoadResult {
         guard let decoded = try? JSONDecoder().decode([ProxyConfigRecord].self, from: data) else {
             return LoadResult(configs: [], migrated: false, errors: 1)
         }
-        return load(decoded, store: store)
+        return load(decoded, store: store, readSecrets: readSecrets)
     }
 
-    static func load(_ decoded: [ProxyConfigRecord], store: CredentialStoring) -> LoadResult {
+    static func load(_ decoded: [ProxyConfigRecord], store: CredentialStoring, readSecrets: Bool = true) -> LoadResult {
         var configs = decoded
         var migrated = false
         var errors = 0
@@ -149,7 +164,7 @@ enum ProxyCredentialVault {
                         legacyFailed = true
                     }
                 }
-            } else if configs[i].password == nil,
+            } else if readSecrets, configs[i].password == nil,
                       let ref = configs[i].credentialRef, ref.isValid {
                 do {
                     configs[i].password = try store.password(for: ref)
@@ -257,7 +272,11 @@ enum ProxyCredentialVault {
         }.sorted()
         for key in keys {
             guard let data = defaults.data(forKey: key) else { continue }
-            let result = load(data, store: store)
+            // Look only for old plaintext passwords here. A snapshot whose
+            // passwords are already references is left alone: reading every
+            // secret of every profile would ask the person for the keychain
+            // password once per item on every start.
+            let result = load(data, store: store, readSecrets: false)
             errors += result.errors
             if result.migrated, let encoded = encode(result.configs) {
                 defaults.set(encoded, forKey: key)

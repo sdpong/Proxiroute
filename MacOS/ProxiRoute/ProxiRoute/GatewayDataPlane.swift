@@ -1285,11 +1285,12 @@ final class GatewayDataPlane {
         let made = GatewayUDPSession(clientAddress: client,
                                      sender: { [weak self] payload, to in
                                          self?.sendBack(payload, to: to, generation: mine)
-                                     }) { [weak self] host, clientPort, question in
+                                     }) { [weak self] host, clientPort, question, serverName in
             guard let self else { return nil }
             return self.planForDatagram(clientAddress: host, clientPort: clientPort,
                                         redirectAddress: address, redirectPort: port,
-                                        question: question, generation: mine)
+                                        question: question, serverName: serverName,
+                                        generation: mine)
         }
         // the bytes of the flow go into the count of the terminal it came from
         made.counter = { [weak self] flow, up, down in
@@ -1422,7 +1423,8 @@ final class GatewayDataPlane {
     // redirected it, and the rules of the app say where it goes now.
     private func planForDatagram(clientAddress: String, clientPort: Int,
                                   redirectAddress: String, redirectPort: Int,
-                                  question: Data?, generation mine: Int) -> GatewayUDPSession.Plan? {
+                                  question: Data?, serverName: String?,
+                                  generation mine: Int) -> GatewayUDPSession.Plan? {
         let answer = askWhereItWasGoing(peer: (clientAddress, clientPort),
                                         local: (redirectAddress, redirectPort),
                                         transport: "UDP")
@@ -1446,18 +1448,61 @@ final class GatewayDataPlane {
             return nil
         }
 
+        // The name of the place a datagram is going to.
+        //
+        // The clients of the network are given the address of this machine,
+        // so a datagram of the web arrives with no name at all. The name is
+        // in the first datagram of QUIC, and the real address of the name is
+        // looked up again: the address of this machine is not a place any
+        // rule or any proxy can go to. For the datagrams that carry a name
+        // of their own, the names the dns of the clients taught the app are
+        // given to the rules as well.
+        var address = originalAddress
+        var names: [String] = []
+        var server: String?
+        let isDNSQuery = GatewayDNS.isDNS(port: originalPort)
+        if !isDNSQuery {
+            if originalPort == 443 {
+                server = serverName
+                if server == nil, let first = question {
+                    server = QUICInitial.serverName(in: first)
+                }
+            }
+            if let server {
+                if context.isOwnAddress(originalAddress) {
+                    let real = GatewayDNS.addresses(for: server)
+                    let familyIsV6 = originalAddress.contains(":")
+                    let sameFamily = real.filter { $0.contains(":") == familyIsV6 }
+                    if let picked = (sameFamily.isEmpty ? real : sameFamily).first {
+                        address = picked
+                    }
+                }
+                names.append(server)
+                for other in GatewayDNS.names(for: address) where other != server {
+                    names.append(other)
+                }
+            } else {
+                names = GatewayDNS.names(for: originalAddress)
+            }
+        }
+
         // The query for a name that was meant for this machine goes to a
         // resolver of the system instead. It cannot be answered here: the
         // answer would come back to where the query started, and the client
         // would wait for ever.
-        let destination = dnsDestination(for: originalAddress, port: originalPort,
+        let destination = dnsDestination(for: address, port: originalPort,
                                          ownAddresses: context.ownAddresses)
         let plan = GatewayDataPlane.plan(rules: context.rules, proxies: context.proxies, chains: context.chains,
                                          options: context.options,
                                          originalAddress: destination, originalPort: originalPort,
-                                         transport: .udp, clientAddress: clientAddress)
+                                         transport: .udp, names: names, clientAddress: clientAddress)
         if let note = plan.note {
             log(note, level: "WARN")
+        }
+        if !isDNSQuery {
+            log("The datagram of \(clientAddress) to \(server ?? "a place without a name") "
+                + "(\(destination):\(originalPort)) goes \(description(of: plan.upstream)) "
+                + "by \(context.rules.count) rule(s)", level: "INFO")
         }
         // A query for a name is answered by the dns of this app, when the
         // policy says the names are resolved from somewhere else. The window

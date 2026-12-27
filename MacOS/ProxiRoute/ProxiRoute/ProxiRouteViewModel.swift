@@ -1307,6 +1307,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     }
 
     func startLocalProxyServer() {
+        ensureReferencedProxyCredentials()
         localProxyServer.proxyConfigs = proxyConfigs.map { config in
             ProxyEndpoint(id: config.id, name: config.name, type: config.type,
                           host: config.host, port: config.port,
@@ -1718,7 +1719,12 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     private func loadProxyConfig() {
         if let data = UserDefaults.standard.data(forKey: "proxyConfigs") {
-            let result = ProxyCredentialVault.load(data, store: credentialStore)
+            // The secrets are read when a proxy is really needed (a rule, the
+            // global mode, the local server or the editor asks for one). The
+            // keychain asks the person after every rebuild of the app, so
+            // reading all secrets of the list on every start asks for the
+            // same item again and again even when no traffic uses it.
+            let result = ProxyCredentialVault.load(data, store: credentialStore, readSecrets: false)
             proxyConfigs = result.configs
             if result.migrated, let encoded = ProxyCredentialVault.encode(result.configs) {
                 UserDefaults.standard.set(encoded, forKey: "proxyConfigs")
@@ -1727,6 +1733,77 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             proxyConfigs = []
         }
         loadChains()
+    }
+
+    // Reads the secrets of the proxies the app is about to need.
+    //
+    // The keychain item of a proxy is read only when an enabled rule, a chain
+    // those rules walk, the global mode or the local proxy server names that
+    // proxy. A proxy whose password is only kept for another day is not read
+    // at the start, so the keychain does not ask for it after a rebuild.
+    @discardableResult
+    private func ensureReferencedProxyCredentials() -> Bool {
+        var needed: Set<String> = []
+        if routeSettings.globalMode, routeSettings.globalProxyId != "DIRECT" {
+            needed.insert(routeSettings.globalProxyId)
+        }
+        if case .proxy(let id) = localProxySettings.upstream {
+            needed.insert(id)
+        }
+        for rule in localProxyRules() where rule.enabled {
+            if let chainId = ProxyRuleEngine.chainId(from: rule.action),
+               let chain = chains.first(where: { $0.id == chainId }) {
+                needed.formUnion(chain.proxyIds)
+            } else {
+                needed.insert(rule.action)
+            }
+        }
+        var loaded = false
+        for index in proxyConfigs.indices
+        where needed.contains(proxyConfigs[index].id) && proxyConfigs[index].password == nil {
+            guard let ref = proxyConfigs[index].credentialRef, ref.isValid else { continue }
+            do {
+                if let secret = try credentialStore.password(for: ref) {
+                    proxyConfigs[index].password = secret
+                    loaded = true
+                }
+            } catch {
+                // The connection will fail its authentication and say so;
+                // nothing is written over the ref here.
+            }
+        }
+        return loaded
+    }
+
+    // The password of a proxy for the editor: read from the keychain when the
+    // list was loaded without the secrets, so saving the proxy does not clear
+    // a secret the person did not touch.
+    func proxyPasswordForEditing(id: String) -> String? {
+        guard let index = proxyConfigs.firstIndex(where: { $0.id == id }) else { return nil }
+        if let secret = proxyConfigs[index].password { return secret }
+        guard let ref = proxyConfigs[index].credentialRef, ref.isValid else { return nil }
+        do {
+            guard let secret = try credentialStore.password(for: ref) else { return nil }
+            proxyConfigs[index].password = secret
+            return secret
+        } catch {
+            return nil
+        }
+    }
+
+    // A proxy for the check button, with its secret read if the list did not
+    // read it at the start.
+    func proxyForChecking(_ config: ProxyConfig) -> ProxyConfig {
+        if config.password != nil { return config }
+        guard let ref = config.credentialRef, ref.isValid else { return config }
+        do {
+            guard let secret = try credentialStore.password(for: ref) else { return config }
+            var out = config
+            out.password = secret
+            return out
+        } catch {
+            return config
+        }
     }
 
     // the proxy chains: an ordered list of proxies a connection walks through
@@ -2608,6 +2685,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     
     // The rules and the proxy list, in the shape the extension reads them.
     private func tunnelStartOptions() -> [String: Any]? {
+        ensureReferencedProxyCredentials()
         let proxies: [[String: Any]] = proxyConfigs.map { config in
             var dict: [String: Any] = [
                 "id": config.id,
@@ -7189,6 +7267,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // over without the check. So when the channel is closed the tunnel is
     // restarted instead: the change lands, and the open connections drop.
     private func deliverChangeToExtension() {
+        ensureReferencedProxyCredentials()
         refreshUpstreamWaitFile()
         guard let session = tunnelSession else { return }
         if providerChannelAvailable {
@@ -7472,6 +7551,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     // The proxies of the app, in the shape the engine reads them.
     private func gatewayProxyEndpoints() -> [ProxyEndpoint] {
+        ensureReferencedProxyCredentials()
         return proxyConfigs.map { config in
             ProxyEndpoint(id: config.id, name: config.name, type: config.type,
                           host: config.host, port: config.port,
@@ -7506,6 +7586,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // the next generation begins: another window that still shows the
         // list of before must not write over this one.
         theGenerationsOfTheRules.aListWasTakenIn()
+        // A rule that was turned on may name a proxy whose secret the list
+        // did not need before. Read it now, and tell the extension about the
+        // proxy list as well when a secret was read.
+        let readSecretsForNewRules = ensureReferencedProxyCredentials()
         // The traffic of the terminals of the network is not the traffic of
         // this machine, and it does not go through the extension: it goes
         // through the gateway, which is in this process. So the new list is
@@ -7525,6 +7609,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // When it is not, another program wrote in between: the gateway was
         // given the list of this save, and nothing is sent to the extension
         // under it - the list that is there now was not written by this save.
+        if readSecretsForNewRules, let session = tunnelSession, providerChannelAvailable {
+            sendProxyConfigsToExtension(session: session)
+        }
         guard RuleListClaim.theSameList(theListThatWasWritten, theListOfThePreferences()) else {
             // What the gateway said is about a list that is not in the
             // preferences any more, so it is cleared: nothing is shown under
@@ -7964,6 +8051,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     private let tunnelDownWaitLimit: TimeInterval = 5
 
     func sendProxyConfigsToExtension(session: NETunnelProviderSession) {
+        ensureReferencedProxyCredentials()
         let configsArray: [[String: Any]] = proxyConfigs.map { config in
             var dict: [String: Any] = [
                 "id": config.id,

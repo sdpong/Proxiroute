@@ -173,6 +173,8 @@ check(!text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to any -> 
       "the traffic of the clients to any place is not redirected to the app")
 check(!text.contains("rdr pass on en0 proto udp from 192.168.254.0/24 to any -> 192.168.254.205 port 18081"),
       "the datagrams of the clients to any place are not redirected to the app either")
+check(text.contains("rdr pass on en0 proto udp from 192.168.254.0/24 to ! 192.168.254.0/24 port 443 -> 192.168.254.205 port 18081"),
+      "the datagrams of the web of the clients are taken in")
 check(text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to 192.168.254.205 port 443 -> 192.168.254.205 port 18081"),
       "the traffic of the clients that comes to this machine is taken in")
 check(text.contains("rdr pass on en0 proto tcp from 192.168.254.0/24 to 192.168.254.205 port 80 -> 192.168.254.205 port 18081"),

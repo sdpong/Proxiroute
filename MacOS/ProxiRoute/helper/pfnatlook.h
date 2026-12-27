@@ -17,6 +17,7 @@
 #define PROXIROUTE_PFNATLOOK_H
 
 #include <stdint.h>
+#include "ipv6forwarder_sys.h"
 
 /*
  * The answer of the kernel: where the connection was going before it was

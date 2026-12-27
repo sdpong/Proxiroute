@@ -169,6 +169,8 @@ struct RouteSettingsSections: View {
         GatewayAccessPolicySection(viewModel: viewModel)
 
         GatewayClientPolicySection(viewModel: viewModel)
+
+        GatewayRouterAdvertisementSection(viewModel: viewModel)
     }
 
     // The kinds of the interfaces that are of use right now. The loopback is
@@ -282,6 +284,77 @@ struct GatewayAccessPolicySection: View {
             }
         } header: {
             Text(L10n.t("Access Control"))
+        }
+    }
+}
+
+// The IPv6 Router Advertisements of the gateway.
+//
+// A client keeps the router of the network as its IPv6 default gateway until
+// it is told that this machine is its IPv6 default router. The Router
+// Advertisement is sent to the named clients only, unicast, and only while
+// the gateway is on. A setting is saved with its own button, the same way
+// the access policy is.
+struct GatewayRouterAdvertisementSection: View {
+    @ObservedObject private var loc = LocalizationManager.shared
+    @ObservedObject var viewModel: ProxiRouteViewModel
+
+    @State private var enabled: Bool
+    @State private var clientsText: String
+
+    init(viewModel: ProxiRouteViewModel) {
+        self.viewModel = viewModel
+        let loaded = GatewayRouterAdvertisementStore.load()
+        _enabled = State(initialValue: loaded.enabled)
+        _clientsText = State(initialValue: GatewayRouterAdvertisementStore.formatClients(loaded.clients))
+    }
+
+    private var invalid: [String] {
+        return GatewayRouterAdvertisementStore.invalidClients(clientsText)
+    }
+
+    var body: some View {
+        Section {
+            Toggle(L10n.t("Send IPv6 Router Advertisements to Listed Clients"), isOn: $enabled)
+
+            Text(L10n.t("Router Advertisement Clients"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextEditor(text: $clientsText)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 56, maxHeight: 90)
+
+            Text(L10n.t("One client per line: a MAC address, an IPv4 address, or an IPv6 link-local address. For example: 192.168.1.10, 00:11:22:33:44:55, or fe80::1. Only these clients receive a Router Advertisement; other devices of the network are not changed."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(L10n.t("The Router Advertisement offers this Mac as the IPv6 default router while the gateway is on. It does not send a prefix or DNS server; the client keeps its addresses and DNS."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !invalid.isEmpty {
+                Text(L10n.f("These clients are not valid and will be left out: %@", invalid.joined(separator: ", ")))
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.t("Save")) {
+                    let settings = GatewayProtocol.RouterAdvertisement(
+                        enabled: enabled,
+                        clients: GatewayRouterAdvertisementStore.parseClients(clientsText))
+                    viewModel.gateway.updateRouterAdvertisement(settings)
+                    let stored = GatewayRouterAdvertisementStore.load()
+                    enabled = stored.enabled
+                    clientsText = GatewayRouterAdvertisementStore.formatClients(stored.clients)
+                }
+            }
+        } header: {
+            Text(L10n.t("IPv6 Router Advertisement"))
         }
     }
 }

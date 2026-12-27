@@ -116,12 +116,20 @@ enum GatewayHelperClient {
                        redirectAddress: String? = nil,
                        redirectAddressV6: String? = nil,
                        proxyHosts: [String] = [],
+                       routerAdvertisement: GatewayProtocol.RouterAdvertisement? = nil,
                        accessPolicy: GatewayAccessControl? = nil) -> Result {
         return ask(.enable(interface: interface, redirectPort: redirectPort,
                            redirectAddress: redirectAddress,
                            redirectAddressV6: redirectAddressV6,
                            proxyHosts: proxyHosts,
-                           accessPolicy: accessPolicy))
+                           accessPolicy: accessPolicy,
+                           routerAdvertisement: routerAdvertisement))
+    }
+
+    // Puts the ipv6 Router Advertisement settings in place while the
+    // gateway is on, or takes the advertisements back when they are off.
+    static func routerAdvertisement(_ settings: GatewayProtocol.RouterAdvertisement) -> Result {
+        return ask(.routerAdvertisement(settings))
     }
 
     // Turns the gateway off.

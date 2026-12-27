@@ -50,6 +50,14 @@ SWIFT_SOURCES=(
     "$HELPER_DIR/GatewayFilter.swift"
     "$HELPER_DIR/GatewayAnchor.swift"
     "$HELPER_DIR/GatewayNetwork.swift"
+    # The ipv6 Router Advertisement service: the pure packet and the raw
+    # socket that sends it to the clients of the gateway.
+    "$HELPER_DIR/../shared/IPv6RouterAdvertisement.swift"
+    "$HELPER_DIR/GatewayRouterAdvertisement.swift"
+    # The user-space IPv6 forwarder: the packet rewrite in Swift and the
+    # utun/BPF sockets that carry the corrected copy to the gateway.
+    "$HELPER_DIR/IPv6WebPacketRewriter.swift"
+    "$HELPER_DIR/GatewayIPv6UserForwarder.swift"
     "$HELPER_DIR/DNSResolvers.swift"
     "$HELPER_DIR/GatewayRulesKeeper.swift"
     "$HELPER_DIR/GatewayRulesPlan.swift"
@@ -95,6 +103,16 @@ for ARCH in $ARCHS; do
         -o "$WORK/pfnatlook-$ARCH.o" \
         "$HELPER_DIR/pfnatlook.c"
 
+    clang \
+        -c \
+        -arch "$ARCH" \
+        -mmacosx-version-min=11.0 \
+        -Wall \
+        -Wextra \
+        -O2 \
+        -o "$WORK/ipv6forwarder_sys-$ARCH.o" \
+        "$HELPER_DIR/ipv6forwarder_sys.c"
+
     swiftc \
         -O \
         -target "$ARCH-apple-macos11" \
@@ -102,7 +120,8 @@ for ARCH in $ARCHS; do
         -import-objc-header "$HELPER_DIR/pfnatlook.h" \
         -o "$WORK/helper-$ARCH" \
         "${SWIFT_SOURCES[@]}" \
-        "$WORK/pfnatlook-$ARCH.o"
+        "$WORK/pfnatlook-$ARCH.o" \
+        "$WORK/ipv6forwarder_sys-$ARCH.o"
 
     SLICES+=("$WORK/helper-$ARCH")
 done

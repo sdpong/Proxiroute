@@ -390,13 +390,20 @@ enum GatewayFilter {
                 for port in GatewayFilter.Rules.webPorts {
                     out += "rdr pass on \(interface) proto tcp from \(source) to ! \(subnet) port \(port) -> \(address) port \(redirectPort)\n"
                 }
+                // The datagrams of the web: QUIC is the web over udp, and a
+                // client that uses another resolver would otherwise send it
+                // around the app through the translation rule below. The
+                // program reads the name out of the greeting of QUIC the
+                // same way it reads it out of the handshake of tls.
+                out += "rdr pass on \(interface) proto udp from \(source) to ! \(subnet) port 443 -> \(address) port \(redirectPort)\n"
             }
 
             // The traffic that is not the web keeps its destination and goes
             // out through the translation rule below: the filter fixes the
             // checksum of that one, because it changes the source of the
             // packet and not its destination. The traffic of clients that is
-            // not TCP web traffic is not read by the app.
+            // neither TCP web traffic nor the datagrams of QUIC is not read
+            // by the app.
 
             // The traffic of the clients goes out with the address of this
             // machine, so that the way back comes through this machine.
@@ -456,6 +463,14 @@ enum GatewayFilter {
                         out += "rdr pass on \(interface) inet6 proto tcp from \(source) to \(addressV6) port \(port) -> \(addressV6) port \(redirectPort)\n"
                     }
                     out += "rdr pass on \(interface) inet6 proto udp from \(source) to \(addressV6) port 443 -> \(addressV6) port \(redirectPort)\n"
+                    // The same wildcard as the ipv4 family: a client whose
+                    // ipv6 gateway is this machine reaches the real places
+                    // without the dns of this app, and the web of both
+                    // protocols is taken in.
+                    for port in GatewayFilter.Rules.webPorts {
+                        out += "rdr pass on \(interface) inet6 proto tcp from \(source) to ! \(subnetV6) port \(port) -> \(addressV6) port \(redirectPort)\n"
+                    }
+                    out += "rdr pass on \(interface) inet6 proto udp from \(source) to ! \(subnetV6) port 443 -> \(addressV6) port \(redirectPort)\n"
                 }
                 for own in guardedAddresses(ipv6: true) {
                     out += "no rdr on \(interface) inet6 to \(own)\n"

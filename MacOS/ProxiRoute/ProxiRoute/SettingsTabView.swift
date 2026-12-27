@@ -311,6 +311,20 @@ struct SettingsTabView: View {
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    // The gateway addresses of this machine, both families.
+                    //
+                    // A client that uses IPv6 needs the IPv6 address of this
+                    // machine as its default gateway; the IPv4 address alone
+                    // does not bring its IPv6 traffic here. The card says the
+                    // IPv6 address and where the client has to point it, and
+                    // it says so when the card has no IPv6 address either.
+                    if let notice = gatewayIPv6Notice {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } footer: {
                     Text(L10n.t("The other terminals of the network point at this machine as their gateway. Their traffic goes out by the rules of the app, the same rules as the traffic of this machine, except that a rule naming a program does not apply to them: they have no program."))
                 }
@@ -362,6 +376,25 @@ struct SettingsTabView: View {
         guard !name.isEmpty else { return nil }
         let address = LocalAddresses.address(ofInterface: name) ?? ""
         return L10n.f("The DNS of the clients is taken over: the names they look up are learned from it, so that the rules that name a host can match their traffic. Point the DNS of the clients at this machine (%@) or at a resolver outside their own network - a client that asks the router of its own network never comes through here.", address)
+    }
+
+    // What the card says about the gateway address of the IPv6 family.
+    //
+    // The IPv4 address of the gateway is the one the client points at and
+    // the DNS notice names it as the resolver. A client that uses IPv6 also
+    // needs the IPv6 address of this machine as its default gateway: without
+    // that, its IPv6 traffic goes straight to the router. The card shows the
+    // IPv6 address beside the IPv4 one, and says what a client has to do to
+    // use it. When the card has no usable IPv6 address, the card says that
+    // there is no IPv6 gateway instead of leaving the person to guess.
+    private var gatewayIPv6Notice: String? {
+        let name = viewModel.gateway.interface.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let addressV4 = viewModel.gateway.gatewayAddress ?? LocalAddresses.address(ofInterface: name) ?? ""
+        if let addressV6 = viewModel.gateway.gatewayAddressV6, !addressV6.isEmpty {
+            return L10n.f("Gateway addresses: IPv4 %@, IPv6 %@. IPv6 clients have to use the IPv6 address as their default gateway: enable IPv6 Router Advertisement for them in the routing settings, or set a static IPv6 gateway on the client. IPv6 traffic whose gateway is the router does not come through this machine.", addressV4, addressV6)
+        }
+        return L10n.f("Gateway address: IPv4 %@. No usable IPv6 address was found on this interface, so no IPv6 gateway can be offered; the IPv6 traffic of the clients goes straight to the router.", addressV4)
     }
 
     // What kind of network card a name is.

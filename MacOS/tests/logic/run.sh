@@ -594,6 +594,11 @@ run_test manualoverride_tests.swift "$APP/ManualOverride.swift" "$APP/ProxyRuleE
 # dns answers of both families, the ipv6 resolvers of the dns policy, the keys
 # of the datagram flows and the ends of an ipv6 connection.
 run_test gateway_ipv6udp_tests.swift "$APP/GatewayProtocol.swift" "$APP/GatewayAccessPolicyStore.swift" "$HELPER/GatewayFilter.swift" "$HELPER/GatewayAnchor.swift" "$APP/ToolRunner.swift" "$HELPER/GatewayNetwork.swift" "$HELPER/GatewayEnablePlan.swift" "$HELPER/GatewayRulesPlan.swift" "$APP/GatewayClientPolicy.swift" "$APP/GatewayTableIdentity.swift" "$APP/GatewayDataPlane.swift" "$APP/GatewayDNSChannel.swift" "$APP/DNSPolicySettings.swift" "$APP/L10n.swift" "$APP/GatewayUDPSession.swift" "$APP/GatewayHelperClient.swift" "$APP/ProxyRuleEngine.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/GatewayRouting.swift" "$APP/RouteSettings.swift" "$APP/GatewayDNS.swift" "$APP/LocalAddresses.swift" "$DNSBRIDGE" "$DOORBOOK" "$APPLOG" "$APP/ProxyTLS.swift" "$APP/ProxyAuth.swift"
+run_test ipv6ra_tests.swift "$APP/GatewayProtocol.swift" "$APP/ToolRunner.swift" "$APP/GatewayRouterAdvertisementStore.swift" "$HELPER/GatewayNetwork.swift" "$HELPER/GatewayRouterAdvertisement.swift"
+run_test ipv6userforwarder_tests.swift "$HELPER/IPv6WebPacketRewriter.swift"
+# The name in the greeting of QUIC: the Initial packet of both versions, the
+# keys from the connection id, and the name in the first packet of a client.
+run_shared_test quicinitial_tests.swift
 
 # WP13a: the outbound network interface bound to one rule (the rule model,
 # the engine rules and the dry run, the payload and identity, the extension

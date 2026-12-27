@@ -118,7 +118,15 @@ final class GatewayUDPSession {
     // The question that is waiting is given with it: a query for a name says
     // which name it is for, and that is what decides whether the dns of this
     // app answers it.
-    let planner: (String, Int, Data?) -> Plan?
+    let planner: (String, Int, Data?, String?) -> Plan?
+
+    // The greeting of a quic connection is split over several Initial
+    // datagrams. The pieces are kept here until the name is whole.
+    private var quicStream = QUICInitial.Stream()
+    private var quicFed = 0
+    private var quicServerName: String?
+    private var quicWaitDeadline: Date?
+    private var quicSettled = false
 
     // What is said when the flow is over.
     //
@@ -205,7 +213,7 @@ final class GatewayUDPSession {
     // MARK: - the making
 
     init(clientAddress: sockaddr_storage, sender: @escaping (Data, sockaddr_storage) -> Void,
-         planner: @escaping (String, Int, Data?) -> Plan?) {
+         planner: @escaping (String, Int, Data?, String?) -> Plan?) {
         self.clientAddress = clientAddress
         self.key = GatewayUDPSession.key(for: clientAddress)
         self.sender = sender
@@ -366,6 +374,15 @@ final class GatewayUDPSession {
         return !pending.isEmpty
     }
 
+    // Empty the pipe that says that there is something to do. The pipe does
+    // not say how much there is: one read empties it, and the next datagram
+    // writes again.
+    private func drainWake() {
+        guard wakeRead >= 0 else { return }
+        var scratch = [UInt8](repeating: 0, count: 64)
+        _ = Darwin.read(wakeRead, &scratch, scratch.count)
+    }
+
     // How long the flow may say nothing before it is given up.
     //
     // A flow of dns is a question and an answer, and it does not wait five
@@ -399,6 +416,16 @@ final class GatewayUDPSession {
                     timeout = SocketTimeout.milliseconds(max(left, 0.01))
                 }
             }
+            if !opened, let deadline = quicWaitDeadline {
+                let left = deadline.timeIntervalSinceNow
+                if left <= 0 {
+                    // A poll of zero would wait for ever: one millisecond is
+                    // the shortest wait there is.
+                    timeout = 1
+                } else if left < Double(timeout) / 1000 {
+                    timeout = SocketTimeout.milliseconds(left)
+                }
+            }
             let ready = poll(&fds, nfds_t(fds.count), timeout)
             if ready < 0 {
                 if errno == EINTR { continue }
@@ -411,6 +438,19 @@ final class GatewayUDPSession {
                 if let deadline = channelDeadline, Date() >= deadline {
                     askNextResolver()
                     continue
+                }
+                if !opened, let deadline = quicWaitDeadline, Date() >= deadline {
+                    quicWaitDeadline = nil
+                    switch open(force: true) {
+                    case .opened:
+                        opened = true
+                        continue
+                    case .waiting:
+                        continue
+                    case .failed:
+                        break
+                    }
+                    if !opened { break }
                 }
                 // A flow of dns that has given its answer waits a moment for
                 // the question that may come after it, and is over after
@@ -425,18 +465,26 @@ final class GatewayUDPSession {
                 continue
             }
 
+            var stop = false
             if fds[0].revents & Int16(POLLIN) != 0 {
                 if !opened {
-                    opened = open()
-                    if !opened {
-                        // the way out could not be opened: the datagrams of
-                        // this flow have nowhere to go
-                        break
+                    switch open(force: false) {
+                    case .opened:
+                        opened = true
+                        continue
+                    case .waiting:
+                        // The greeting is not whole yet: sleep until the next
+                        // datagram comes or the wait is over.
+                        drainWake()
+                        continue
+                    case .failed:
+                        stop = true
                     }
-                    continue
+                } else {
+                    sendPending()
                 }
-                sendPending()
             }
+            if stop { break }
 
             if fds.count > 1, fds[1].revents & Int16(POLLIN) != 0 {
                 receive(buffer: &buffer)
@@ -451,13 +499,44 @@ final class GatewayUDPSession {
     //
     // Where the datagrams were going is asked of the kernel, and the rules of
     // the app say where they go now.
-    private func open() -> Bool {
+    private enum OpenOutcome {
+        case opened
+        case waiting
+        case failed
+    }
+
+    private func open(force: Bool) -> OpenOutcome {
         let host = GatewayDataPlane.text(of: clientAddress)
         let port = GatewayDataPlane.port(of: clientAddress)
-        // the question that is waiting: a query for a name says which name it
-        // is for, and that is what the dns of this app decides on
-        let question = pending.first
-        guard let plan = planner(host, port, question) else { return false }
+        // The datagrams that have come in so far: the greeting of quic is
+        // read from them, and the first one is the question of the dns.
+        lock.lock()
+        let queue = pending
+        lock.unlock()
+        if quicFed < queue.count {
+            for index in quicFed..<queue.count {
+                switch quicStream.add(datagram: queue[index]) {
+                case .name(let name):
+                    quicServerName = name
+                case .waiting:
+                    if quicWaitDeadline == nil {
+                        quicWaitDeadline = Date().addingTimeInterval(0.35)
+                    }
+                case .notQUIC:
+                    // Not the beginning of quic: there is no greeting to
+                    // wait for.
+                    if quicServerName == nil { quicSettled = true }
+                }
+            }
+            quicFed = queue.count
+        }
+        if quicServerName != nil { quicWaitDeadline = nil }
+        if !force, quicServerName == nil, !quicSettled {
+            if quicWaitDeadline != nil { return .waiting }
+        }
+        quicWaitDeadline = nil
+        let question = queue.first
+        guard let plan = planner(host, port, question, quicServerName) else { return .failed }
 
         isDNS = GatewayDNS.isDNS(port: plan.target.port)
         flowID = plan.flow
@@ -469,7 +548,7 @@ final class GatewayUDPSession {
         case .blocked:
             // a rule blocks the traffic: the datagrams are dropped, and the
             // flow is not opened
-            return false
+            return .failed
         default:
             break
         }
@@ -495,7 +574,7 @@ final class GatewayUDPSession {
                 if port > 0,
                    let socket = LocalProxySocket.connectUDP(host: GatewayDNSBridge.host, port: port) {
                     upstreamSocket = socket
-                    return true
+                    return .opened
                 }
             }
             // there is no resolver that speaks tls: the question goes to the
@@ -510,27 +589,27 @@ final class GatewayUDPSession {
                 oneAnswerOnly = true
                 awaitingAnswer = true
                 channelDeadline = Date().addingTimeInterval(GatewayDNSChannel.resolverWait)
-                return true
+                return .opened
             }
             // There is no way out that keeps the name, and the question is not
             // asked at all. The resolver of the network is not asked either:
             // a name that goes out in plain text is a name the network knows,
             // and that is the one thing this way out exists to prevent.
             GatewayDNSChannel.sayAlways("The dns of this app has no way out that keeps the name: the question is not asked")
-            return false
+            return .failed
         }
 
         switch plan.upstream {
         case .blocked:
-            return false
+            return .failed
         case .direct:
             // the traffic goes straight out
             guard let socket = LocalProxySocket.connectUDP(host: plan.target.directHost,
                                                            port: plan.target.port) else {
-                return false
+                return .failed
             }
             upstreamSocket = socket
-            return true
+            return .opened
         case .proxy(let endpoint):
             let name = UpstreamHealth.name(of: endpoint.host, port: endpoint.port)
             let opened = LocalProxyDialer.udpAssociate(endpoint: endpoint)
@@ -548,7 +627,7 @@ final class GatewayUDPSession {
                     // while, so that it does not cost every datagram
                     UpstreamHealth.shared.noteGone(name)
                 }
-                return false
+                return .failed
             }
             UpstreamHealth.shared.noteReached(name)
             upstreamSocket = association.socket
@@ -556,16 +635,16 @@ final class GatewayUDPSession {
             relayAddress = GatewayUDPSession.address(host: association.host, port: association.port)
             headers = [LocalProxyDialer.udpHeader(host: plan.target.proxyHost, port: plan.target.port)]
             carriesHeader = true
-            return true
+            return .opened
         case .chain:
             // a chain cannot carry a datagram, and the engine has already said
             // so: the traffic goes straight out
             guard let socket = LocalProxySocket.connectUDP(host: plan.target.directHost,
                                                            port: plan.target.port) else {
-                return false
+                return .failed
             }
             upstreamSocket = socket
-            return true
+            return .opened
         }
     }
 
@@ -604,8 +683,7 @@ final class GatewayUDPSession {
     private func sendPending() {
         // the pipe is emptied first: it says that there is something to do,
         // and not how much of it there is
-        var scratch = [UInt8](repeating: 0, count: 64)
-        _ = Darwin.read(wakeRead, &scratch, scratch.count)
+        drainWake()
 
         lock.lock()
         let queue = pending

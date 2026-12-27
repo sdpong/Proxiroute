@@ -148,6 +148,18 @@ check("the traffic of the clients to any place is not redirected",
       !gatewayLines.contains("rdr pass on en0 proto tcp from 192.168.1.0/24 to any -> 192.168.1.134 port 18081"))
 check("the datagrams of the clients to any place are not redirected either",
       !gatewayLines.contains("rdr pass on en0 proto udp from 192.168.1.0/24 to any -> 192.168.1.134 port 18081"))
+let quic = line("rdr pass on en0 proto udp from 192.168.1.0/24 to ! 192.168.1.0/24 port 443")
+check("the datagrams of the web of a client that uses another resolver are taken in", quic != nil)
+if let quic {
+    check("the datagrams of the web are sent to the app",
+          after(quic).hasPrefix("192.168.1.134 port 18081"))
+    if let nat = line("nat on en0 from 192.168.1.0/24 to any -> (en0)"),
+       let indexQuic = gatewayLines.firstIndex(of: quic),
+       let indexNat = gatewayLines.firstIndex(of: nat) {
+        check("the datagrams of the web are taken in before the translation rule",
+              indexQuic < indexNat)
+    }
+}
 check("the traffic of the clients goes out with the address of this machine",
       gatewayLines.contains("nat on en0 from 192.168.1.0/24 to any -> (en0)"))
 

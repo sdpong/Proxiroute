@@ -108,6 +108,24 @@ enum GatewayProtocol {
         // names in them. So the card must not be given the ipv6 resolver
         // while the entry of the dns proxy is on.
         case resolvers
+        // Put the ipv6 Router Advertisement settings in place while the
+        // gateway is on, or take the advertisements back when they are off.
+        case routerAdvertisement
+    }
+
+    // The ipv6 Router Advertisement settings of the gateway.
+    //
+    // The clients are named by their MAC address, their IPv4 address or
+    // their IPv6 link-local address. The helper sends a Router Advertisement
+    // to each of them (unicast) and to nobody else.
+    struct RouterAdvertisement: Codable, Equatable {
+        var enabled: Bool
+        var clients: [String]
+
+        init(enabled: Bool = false, clients: [String] = []) {
+            self.enabled = enabled
+            self.clients = clients
+        }
     }
 
     // What the app asks.
@@ -139,6 +157,9 @@ enum GatewayProtocol {
         // app, and then the helper keeps the old behaviour: every client is
         // allowed.
         var accessPolicy: GatewayAccessControl? = nil
+        // the ipv6 Router Advertisement settings of the gateway. Absent in a
+        // question of an older app, and then no Router Advertisement is sent.
+        var routerAdvertisement: RouterAdvertisement? = nil
         // the address of the client that opened the connection
         var clientAddress: String?
         // the port the client opened the connection from
@@ -174,12 +195,20 @@ enum GatewayProtocol {
                            redirectAddress: String? = nil,
                            redirectAddressV6: String? = nil,
                            proxyHosts: [String] = [],
-                           accessPolicy: GatewayAccessControl? = nil) -> Request {
+                           accessPolicy: GatewayAccessControl? = nil,
+                           routerAdvertisement: RouterAdvertisement? = nil) -> Request {
             return Request(command: .enable, interface: interface, redirectPort: redirectPort,
                            redirectAddress: redirectAddress,
                            redirectAddressV6: redirectAddressV6,
                            proxyHosts: proxyHosts,
-                           accessPolicy: accessPolicy)
+                           accessPolicy: accessPolicy,
+                           routerAdvertisement: routerAdvertisement)
+        }
+
+        // the question of the ipv6 Router Advertisements while the gateway
+        // is already on
+        static func routerAdvertisement(_ settings: RouterAdvertisement) -> Request {
+            return Request(command: .routerAdvertisement, routerAdvertisement: settings)
         }
 
         // the question of turning the gateway off
@@ -259,6 +288,10 @@ enum GatewayProtocol {
         var supportsAccessControl: Bool?
         // WP05: the fingerprint of the policy the rules were armed with.
         var accessPolicyFingerprint: String?
+        // whether the helper speaks the ipv6 Router Advertisement language,
+        // and whether the service is sending advertisements right now
+        var supportsRouterAdvertisement: Bool?
+        var routerAdvertisementActive: Bool?
 
         // an answer that says it worked
         static func success(message: String? = nil, version: String? = nil) -> Response {

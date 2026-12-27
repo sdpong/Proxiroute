@@ -92,6 +92,17 @@ final class GatewayHelper {
     // in, so the files are watched as well.
     private var pfFileWatch = PfFileWatch()
 
+    // The IPv6 Router Advertisement service, when it is sending.
+    //
+    // It is guarded by stateLock, like the state of the gateway: the
+    // service is started when the gateway is turned on and stopped when the
+    // gateway is turned off or taken back.
+    private var routerAdvertisementService: GatewayRouterAdvertisementService?
+
+    // The user-space IPv6 forwarder, when it is carrying the web traffic of
+    // the ipv6 clients with the corrected checksum.
+    private var ipv6UserForwarder: GatewayIPv6UserForwarder?
+
     // The version of the helper, which is in every answer. It is the same
     // number as GatewayProtocol.version: version 2 speaks the access
     // control language of the gateway.
@@ -591,6 +602,8 @@ final class GatewayHelper {
             return lookup(request)
         case .resolvers:
             return resolvers(request)
+        case .routerAdvertisement:
+            return routerAdvertisement(request)
         }
     }
 
@@ -606,6 +619,7 @@ final class GatewayHelper {
         let currentAddress = redirectAddress
         let currentAddressV6 = redirectAddressV6
         let armedPolicy = armedRules?.accessPolicy
+        let routerAdvertisementActive = routerAdvertisementService != nil
         stateLock.unlock()
 
         var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
@@ -617,6 +631,8 @@ final class GatewayHelper {
         answer.accessControlVersion = GatewayProtocol.accessControlVersion
         answer.supportsAccessControl = true
         answer.accessPolicyFingerprint = GatewayProtocol.accessPolicyFingerprint(armedPolicy)
+        answer.supportsRouterAdvertisement = true
+        answer.routerAdvertisementActive = routerAdvertisementActive
         answer.gatewayEnabled = enabled
         answer.filterEnabled = GatewayFilter.filterEnabled()
         answer.forwardingEnabled = GatewayFilter.forwardingEnabled()
@@ -820,6 +836,15 @@ final class GatewayHelper {
             // the watchdog starts here: from now on the port is watched, and
             // the gateway is taken back if nobody is waiting on it
             startWatchdogLocked()
+            // The IPv6 Router Advertisement service starts only after the
+            // gateway carries the IPv6 traffic: a client whose default route
+            // is moved to a machine that is not carrying IPv6 would have no
+            // IPv6 network at all.
+            _ = startRouterAdvertisementLocked(request.routerAdvertisement)
+            // The user-space forwarder gives the ipv6 web traffic of the
+            // clients a copy with a correct checksum before the wildcard
+            // redirect of the filter changes the destination.
+            startIPv6UserForwarderLocked()
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = true
             answer.interface = interface
@@ -830,6 +855,8 @@ final class GatewayHelper {
             answer.accessControlVersion = GatewayProtocol.accessControlVersion
             answer.supportsAccessControl = true
             answer.accessPolicyFingerprint = GatewayProtocol.accessPolicyFingerprint(accessPolicy)
+            answer.supportsRouterAdvertisement = true
+            answer.routerAdvertisementActive = routerAdvertisementService != nil
             return answer
         case .failure(let failure):
             // The gateway could not be turned on.
@@ -884,8 +911,134 @@ final class GatewayHelper {
             answer.redirectAddress = redirectAddress
             answer.redirectAddressV6 = redirectAddressV6
             answer.supportsIPv6 = true
+            answer.supportsRouterAdvertisement = true
+            answer.routerAdvertisementActive = routerAdvertisementService != nil
             return answer
         }
+    }
+
+    // Put the IPv6 Router Advertisement settings in place while the gateway
+    // is on, or take the advertisements back when they are off.
+    private func routerAdvertisement(_ request: GatewayProtocol.Request) -> GatewayProtocol.Response {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let settings = request.routerAdvertisement
+        if let settings, settings.enabled, gatewayEnabled {
+            if let failure = startRouterAdvertisementLocked(settings) {
+                var answer = GatewayProtocol.Response.failure(message: failure)
+                answer.supportsRouterAdvertisement = true
+                answer.routerAdvertisementActive = false
+                answer.gatewayEnabled = gatewayEnabled
+                return answer
+            }
+        } else {
+            stopRouterAdvertisementLocked()
+        }
+        var answer = GatewayProtocol.Response.success(version: GatewayHelper.version)
+        answer.supportsRouterAdvertisement = true
+        answer.routerAdvertisementActive = routerAdvertisementService != nil
+        answer.gatewayEnabled = gatewayEnabled
+        if let settings, settings.enabled, !gatewayEnabled {
+            answer.message = "The gateway is off; the IPv6 Router Advertisement service is not running."
+        }
+        return answer
+    }
+
+    // Starts the IPv6 Router Advertisement service for the clients named in
+    // the settings. The lock is held by the caller. Returns nil on success,
+    // or the reason the service could not start.
+    //
+    // The service never sends to the all-nodes multicast address: every
+    // advertisement goes to the link-local address of one named client.
+    private func startRouterAdvertisementLocked(_ settings: GatewayProtocol.RouterAdvertisement?) -> String? {
+        stopRouterAdvertisementLocked()
+        guard let settings, settings.enabled else { return nil }
+        guard gatewayEnabled else {
+            return "The gateway is off, so no IPv6 Router Advertisement is sent."
+        }
+        guard let interface, !interface.isEmpty else {
+            return "No interface is known for the gateway, so no IPv6 Router Advertisement is sent."
+        }
+        guard redirectAddressV6 != nil else {
+            let reason = "The gateway is not carrying IPv6 traffic, so no IPv6 Router Advertisement is sent."
+            log(reason)
+            return reason
+        }
+        guard let linkLocal = GatewayNetwork.linkLocalIPv6(ofInterface: interface) else {
+            let reason = "The interface \(interface) has no link-local IPv6 address, so no IPv6 Router Advertisement is sent."
+            log(reason)
+            return reason
+        }
+        guard let linkLayer = GatewayNetwork.linkLayerAddress(ofInterface: interface) else {
+            let reason = "The interface \(interface) has no link-layer address, so no IPv6 Router Advertisement is sent."
+            log(reason)
+            return reason
+        }
+        let clients = IPv6RouterAdvertisement.parseClients(settings.clients.joined(separator: "\n"))
+        guard !clients.isEmpty else {
+            let reason = "No IPv6 Router Advertisement client was named, so no Router Advertisement is sent."
+            log(reason)
+            return reason
+        }
+        guard let service = GatewayRouterAdvertisementService(interface: interface,
+                                                             sourceLinkLocal: linkLocal,
+                                                             linkLayerAddress: linkLayer,
+                                                             clients: clients,
+                                                             log: { [weak self] message in self?.log(message) }) else {
+            let reason = "The IPv6 Router Advertisement service could not be made for \(interface)."
+            log(reason)
+            return reason
+        }
+        if let failure = service.start() {
+            log(failure)
+            return failure
+        }
+        routerAdvertisementService = service
+        return nil
+    }
+
+    // Stops the IPv6 Router Advertisement service and withdraws the default
+    // route through this machine from the clients it had reached. The lock
+    // is held by the caller.
+    private func stopRouterAdvertisementLocked() {
+        guard let service = routerAdvertisementService else { return }
+        service.stop()
+        routerAdvertisementService = nil
+    }
+
+    // Starts the user-space IPv6 forwarder for the wildcard redirect rules
+    // of the gateway. The lock is held by the caller. A failure is written
+    // down and does not keep the gateway off.
+    private func startIPv6UserForwarderLocked() {
+        stopIPv6UserForwarderLocked()
+        guard gatewayEnabled,
+              let interface, !interface.isEmpty,
+              let port = redirectPort,
+              let addressV6 = redirectAddressV6,
+              let rules = armedRules,
+              let subnetV6 = rules.subnetV6 else { return }
+        guard let forwarder = GatewayIPv6UserForwarder(interface: interface,
+                                                       redirectAddressV6: addressV6,
+                                                       redirectPort: port,
+                                                       subnetV6: subnetV6,
+                                                       accessPolicy: rules.accessPolicy,
+                                                       ownAddresses: rules.ownAddresses,
+                                                       log: { [weak self] message in self?.log(message) }) else {
+            log("The IPv6 user-space forwarder could not be made for \(interface).")
+            return
+        }
+        if let failure = forwarder.start() {
+            log(failure)
+            return
+        }
+        ipv6UserForwarder = forwarder
+    }
+
+    // Stops the user-space IPv6 forwarder. The lock is held by the caller.
+    private func stopIPv6UserForwarderLocked() {
+        guard let forwarder = ipv6UserForwarder else { return }
+        forwarder.stop()
+        ipv6UserForwarder = nil
     }
 
     // Writes down everything that is known about a gateway that could not be
@@ -935,6 +1088,11 @@ final class GatewayHelper {
     private func disableLocked() -> GatewayProtocol.Response {
         switch GatewayFilter.disable() {
         case .success(let message):
+            // The clients are told that this machine is not their IPv6
+            // default router any more before the gateway forgets which
+            // clients it had reached.
+            stopRouterAdvertisementLocked()
+            stopIPv6UserForwarderLocked()
             gatewayEnabled = false
             interface = nil
             redirectPort = nil

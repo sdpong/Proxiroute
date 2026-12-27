@@ -36,6 +36,17 @@ enum TLSClientHello {
 
         // the handshake: the greeting of the client
         guard b.count >= i + 4, b[i] == 0x01 else { return nil }
+        return serverName(inHandshake: Data(b[i..<(i + recordLength)]))
+    }
+
+    // The name in a handshake message without the record around it.
+    //
+    // QUIC carries the same tls ClientHello inside CRYPTO frames of an
+    // Initial packet, with no tls record header in front of it.
+    static func serverName(inHandshake data: Data) -> String? {
+        let b = [UInt8](data)
+        var i = 0
+        guard b.count >= 4, b[i] == 0x01 else { return nil }
         i += 1
         let helloLength = (Int(b[i]) << 16) | (Int(b[i + 1]) << 8) | Int(b[i + 2])
         i += 3
