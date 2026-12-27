@@ -77,7 +77,7 @@ gateway_dnsresolver_tests.swift 34 85e7318c077b2e81
 gateway_doorbook_tests.swift 36 249508634c5d0aae
 gateway_enableplan_tests.swift 22 0186e292c75ceb76
 gateway_fakedns_tests.swift 32 5b0608e2c82f3baa
-gateway_filterorder_tests.swift 11 7a486a8d1950d271
+gateway_filterorder_tests.swift 13 467eb96137e7b3a2
 gateway_flowrows_tests.swift 22 ad6b7f4c494f602a
 gateway_hotrules_tests.swift 196 f29f001af61b9f75
 gateway_installer_tests.swift 63 da0390e06ccd5b26

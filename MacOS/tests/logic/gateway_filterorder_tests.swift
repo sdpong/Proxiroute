@@ -38,6 +38,17 @@ func body(of source: String, named name: String) -> String {
     return ""
 }
 
+// The body of a static function that is not private.
+func plainBody(of source: String, named name: String) -> String {
+    let pieces = source.components(separatedBy: "static func ")
+    for piece in pieces {
+        if piece.hasPrefix(name + "(") {
+            return piece
+        }
+    }
+    return ""
+}
+
 // Where something is in a piece of text.
 func place(of needle: String, in text: String) -> Int? {
     guard let range = text.range(of: needle) else { return nil }
@@ -106,6 +117,19 @@ check("the step that turns the filter on is called in both ways in",
       countOfCalls("turnTheFilterOn(", in: helperSource) >= 2)
 check("the step that turns the forwarding on is called in both ways in",
       countOfCalls("turnTheForwardingOn(", in: helperSource) >= 2)
+
+// ---------------------------------------------------------------------------
+// The forwarding that was on before the gateway is not the gateway's to turn
+// off again: the same rule for ipv4 as for ipv6.
+// ---------------------------------------------------------------------------
+
+check("the gateway remembers that it turned the ipv4 forwarding on",
+      body(of: helperSource, named: "turnTheForwardingOn")
+        .contains("if !wasOn { forwardingEnabledByTheGateway = true }"))
+let disable = plainBody(of: helperSource, named: "disable")
+check("the ipv4 forwarding is turned off only when the gateway turned it on",
+      disable.contains("if forwardingEnabledByTheGateway {")
+        && disable.contains("net.inet.ip.forwarding=0"))
 
 if fails > 0 {
     print("gateway filter order tests: \(fails) FAIL")

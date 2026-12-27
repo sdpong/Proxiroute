@@ -636,6 +636,11 @@ enum GatewayFilter {
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
+    // Whether the ipv4 forwarding was turned on by the gateway mode. It is
+    // turned off again only when this gateway turned it on, the same rule as
+    // the filter of the machine and the ipv6 forwarding.
+    static var forwardingEnabledByTheGateway = false
+
     // Whether the ipv6 forwarding was turned on by the gateway mode. It is
     // turned off again only when this attempt turned it on, the same rule as
     // the filter of the machine.
@@ -946,6 +951,7 @@ enum GatewayFilter {
             return .failure(Failure("The forwarding of the machine could not be turned on: \(forward?.text ?? "the machine could not be asked.")",
                                     theFileOfTheRules: file))
         }
+        if !wasOn { forwardingEnabledByTheGateway = true }
         // WP14: the ipv6 forwarding goes on with the ipv4 one when the rules
         // of the gateway carry an ipv6 family. A gateway whose rules have no
         // ipv6 redirect leaves the ipv6 switch as it was, so that an ipv6
@@ -959,6 +965,7 @@ enum GatewayFilter {
             // The ipv4 switch was just turned on here: it is put back so
             // that a failed attempt leaves no half-open forwarding behind.
             if !wasOn {
+                forwardingEnabledByTheGateway = false
                 _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
             }
             return .failure(Failure("The ipv6 forwarding of the machine could not be turned on: \(forward6?.text ?? "the machine could not be asked.")",
@@ -1015,7 +1022,10 @@ enum GatewayFilter {
                 filterEnabledByTheGateway = false
                 done.append("the filter of the machine")
             case .theForwardingOfTheMachine:
-                _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+                if forwardingEnabledByTheGateway {
+                    forwardingEnabledByTheGateway = false
+                    _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+                }
                 if forwarding6EnabledByTheGateway {
                     forwarding6EnabledByTheGateway = false
                     _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet6.ip6.forwarding=0"])
@@ -1081,10 +1091,13 @@ enum GatewayFilter {
             _ = ToolRunner.run("/sbin/pfctl", ["-f", baseRulesPath])
         }
 
-        // the forwarding goes off, unless something else turned it on
-        // in the meantime
-        if forwardingEnabled() {
-            _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+        // the forwarding goes off only when this gateway turned it on. A
+        // switch that was on before is left the way it was.
+        if forwardingEnabledByTheGateway {
+            forwardingEnabledByTheGateway = false
+            if forwardingEnabled() {
+                _ = ToolRunner.run("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=0"])
+            }
         }
         // WP14: the ipv6 forwarding goes off too when this gateway turned it
         // on. A switch that was on before is left the way it was.
