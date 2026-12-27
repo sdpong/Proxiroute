@@ -367,42 +367,36 @@ enum GatewayFilter {
                 }
             }
 
-            // The traffic of the clients that is meant for a place of the
-            // internet is not redirected to the app.
+            // The traffic of the clients that is meant for the web is taken
+            // in even when the client did not use the DNS of this machine.
             //
-            // It used to be, and the rule was here to keep that traffic from
-            // going around the rules of the app: it is lost rather than let
-            // out into the world without being read. The rule could not do
-            // that, because it could not take the traffic in: a rule that
-            // changes the address of a packet leaves the checksum of the
-            // transport wrong - the checksum carries the address and not the
-            // port - and the machine throws such a packet away without a
-            // word. The rule could only lose the traffic.
+            // A client may ask another resolver - the router over IPv6, for
+            // example - and it then gets the real address of the web server,
+            // or even a poisoned address from the network it is on. Without
+            // a rule here that traffic goes out through the translation
+            // below unread, and the client is not carried by the proxy.
             //
-            // It was measured on the nineteenth of November: a phone of the
-            // network sent a hundred and forty syns to twelve places of the
-            // internet in eighteen seconds, and not one of them was answered.
-            // The filter had a state for those flows - eleven of them, every
-            // one of them stopped at CLOSED:SYN_SENT - and the kernel had
-            // none of them: the packet was translated and then thrown away.
-            // The checksum says the same thing - the syn of the phone carries
-            // 0xd8dc, which is the checksum for the address it was sent to,
-            // and the filter would have to make it 0x3923 for the address it
-            // gives the packet, and it did not touch it.
+            // The rule sits after the exceptions above, so the local network
+            // and the proxies are not redirected. The filter changes the
+            // address and the port of the packet; the program that takes it
+            // in asks the filter where the connection was really going and
+            // reads the name from the TLS handshake when it is there.
             //
-            // So the traffic is not redirected any more: it goes out through
-            // the translation rule below, and the filter fixes the checksum
-            // of that one - it changes the source of the packet and not its
-            // destination. It was measured the same way: with the rule taken
-            // away the phone got eight hundred and thirteen answers and
-            // sixty acknowledgements of its syns in thirty seconds.
-            //
-            // The cost of it is said here, because it is a real one: the
-            // traffic that goes out this way is not read by the app, and the
-            // app does not proxy it. The traffic of the clients that comes to
-            // the address of this machine - the name they asked for became
-            // this address - is still taken in above, and that traffic is
-            // proxied.
+            // This was measured again on the twenty seventh of December
+            // with the current system: a phone with its gateway pointed at
+            // this machine and a different DNS server was carried by the
+            // proxy and answered on the web through this rule.
+            for source in sources {
+                for port in GatewayFilter.Rules.webPorts {
+                    out += "rdr pass on \(interface) proto tcp from \(source) to ! \(subnet) port \(port) -> \(address) port \(redirectPort)\n"
+                }
+            }
+
+            // The traffic that is not the web keeps its destination and goes
+            // out through the translation rule below: the filter fixes the
+            // checksum of that one, because it changes the source of the
+            // packet and not its destination. The traffic of clients that is
+            // not TCP web traffic is not read by the app.
 
             // The traffic of the clients goes out with the address of this
             // machine, so that the way back comes through this machine.

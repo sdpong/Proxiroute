@@ -195,6 +195,10 @@ check(text.contains("nat on en0 from 192.168.254.0/24 to any -> (en0)"),
 // one exception, and they say why they are there.
 for line in text.components(separatedBy: "\n") where line.hasPrefix("rdr ") {
     if line.contains("port 53") { continue }             // the rules of the dns
+    // The wildcard web redirects for clients that use another DNS change
+    // the address on purpose; the original place is recovered from the
+    // filter when the connection is taken in.
+    if line.contains(" to ! 192.168.254.0/24 port ") { continue }
     guard let arrow = line.range(of: " -> "), let to = line.range(of: " to ") else { continue }
     let destination = String(line[to.upperBound..<arrow.lowerBound])
     check(destination.hasPrefix("192.168.254.205 "),
