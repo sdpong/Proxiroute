@@ -1249,6 +1249,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // it, or the clients of the network are sent to a port where nobody
         // listens.
         AppDelegate.viewModel?.shutDownGateway()
+        AppDelegate.viewModel?.shutDownWLoc()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

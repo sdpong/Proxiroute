@@ -105,7 +105,7 @@ ipv4userforwarder_tests.swift 104 337fdf52d261c325
 ipv6_tests.swift 25 28a2ce91092d971f
 ipv6ra_tests.swift 73 a2fe380d1ec9218c
 ipv6userforwarder_tests.swift 85 0358044956ed6200
-l10n_tests.swift 15 dbff1e30343ebcea
+l10n_tests.swift 15 dc3595c0a7d791d4
 liveflow_tests.swift 30 2d6895590768b3bd
 liveflowrows_tests.swift 20 84f7b7283d36fa0a
 localaddress_tests.swift 46 83fa4e64165587ff
@@ -160,6 +160,7 @@ udprule_tests.swift 35 c508e2860a0bfcbc
 upstreamhealth_tests.swift 27 ce99761e2d7d5fe0
 upstreamwait_tests.swift 104 b7ff54d6513cabdf
 windowdrawing_tests.swift 33 ecbeb37146ad10cc
+wloc_tests.swift 186 8ad6f4ba6374062a
 wp00_contracts_tests.swift 120 1f8e0ba3682f146b
 wp01_broker_tests.swift 16 965057d5ca7ccb85
 wp01_credentials_tests.swift 40 934d51d47fc37d36

@@ -31,15 +31,12 @@ struct SettingsTabView: View {
         ScrollView {
             VStack(spacing: 16) {
                 modeCard
-                // The helper of the gateway mode is a program of root, and
-                // the running mode used to say whether it could be
-                // installed at all: the button that puts it in place was in
-                // the card of the gateway, and that card was only shown in
-                // the gateway mode. The card of the helper is here in every
-                // mode, because the helper is also the one that takes the
-                // ipv6 resolver of the card away, and a machine that ran the
-                // tunnel had no way to get it.
-                helperCard
+                // The helper of the gateway mode is not needed in the local
+                // mode. It is shown in the gateway and proxy server modes,
+                // where the network service of the app is configured.
+                if viewModel.runtimeMode != .local {
+                    helperCard
+                }
                 // the gateway mode has a card of its own: the switch that
                 // turns it on, the interface the other terminals reach this
                 // machine through, and the routing options that say where
@@ -52,6 +49,9 @@ struct SettingsTabView: View {
                 // network, so it is only of use in its own mode
                 if viewModel.runtimeMode == .server {
                     serverCard
+                    WLocSettingsCard(wloc: viewModel.wloc) {
+                        viewModel.syncWLoc()
+                    }
                 }
                 loggingCard
             }

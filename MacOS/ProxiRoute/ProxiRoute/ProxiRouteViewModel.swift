@@ -866,6 +866,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // unix socket.
     let gateway = GatewayController()
 
+    // The WLOC local portal: the first phase serves the PAC file, the root CA
+    // and the configuration profile of the certificate to the phone.
+    let wloc = WLocController()
+
     // How many times the app took a list of rules in since it started.
     //
     // It is counted at the places that really take a list in - a profile that
@@ -1241,6 +1245,21 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         gateway.shutDown()
     }
 
+    func shutDownWLoc() {
+        if wloc.isEnabled || wloc.isRunning {
+            wloc.stop()
+        }
+        localProxyServer.setWLocConfiguration(nil)
+    }
+
+    // The WLOC portal and the interception of the proxy server follow the
+    // proxy server mode and the listening proxy server.
+    func syncWLoc() {
+        let shouldRun = runtimeMode == .server && localProxyRunning
+        wloc.updateProxy(settings: localProxySettings, running: shouldRun)
+        localProxyServer.setWLocConfiguration(shouldRun ? wloc.proxyConfiguration() : nil)
+    }
+
     // The mode is the one switch: the server listens when the mode says so,
     // and it is quiet otherwise. The setting is kept in step with the mode,
     // so that the two never say different things about the same server.
@@ -1330,12 +1349,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                 case .started(let address):
                     self.localProxyRunning = true
                     self.localProxyStatus = L10n.f("The proxy server listens on %@", address)
+                    self.syncWLoc()
                     // the traffic of the clients is shown in the tables of the
                     // window, and the server is the one that has it
                     self.startServerTrafficTimer()
                 case .failed(let reason):
                     self.localProxyRunning = false
                     self.localProxyStatus = reason
+                    self.syncWLoc()
                 }
             }
         }
@@ -1350,6 +1371,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         serverTotals = []
         publishTraffic()
         localProxyStatus = L10n.t("The proxy server is off")
+        syncWLoc()
     }
 
     // The traffic of the server is asked for once a second.

@@ -453,7 +453,7 @@ run_test l10n_tests.swift "$APP/L10n.swift"
 run_test route_tests.swift "$EXT/RouteOptions.swift"
 run_shared_test localaddress_tests.swift
 run_test proxyhandshake_tests.swift "$APP/LocalProxyUpstream.swift" "$APP/LocalProxySocket.swift" "$APP/ProxyRuleEngine.swift" "$APP/ProxyTLS.swift" "$APP/ProxyAuth.swift"
-run_test localproxy_tests.swift "$APP/LocalProxyServer.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/LocalProxyUDPRelay.swift" "$APP/UDPRelayClients.swift" "$APP/LocalProxySettings.swift" "$APP/LocalProxyAccess.swift" "$APP/CredentialStore.swift" "$APP/ProxyConfig.swift" "$APP/LocalAddresses.swift" "$APP/ToolRunner.swift" "$APP/ProxyRuleEngine.swift" "$APP/ProxyTLS.swift" "$APP/ProxyAuth.swift"
+run_test localproxy_tests.swift "$APP/LocalProxyServer.swift" "$APP/WLocProtocol.swift" "$APP/WLocResponseBuilder.swift" "$APP/WLocPACPortal.swift" "$APP/WLocHTTPSProxy.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/LocalProxyUDPRelay.swift" "$APP/UDPRelayClients.swift" "$APP/LocalProxySettings.swift" "$APP/LocalProxyAccess.swift" "$APP/CredentialStore.swift" "$APP/ProxyConfig.swift" "$APP/LocalAddresses.swift" "$APP/ToolRunner.swift" "$APP/ProxyRuleEngine.swift" "$APP/ProxyTLS.swift" "$APP/ProxyAuth.swift"
 run_test ruleengine_tests.swift "$APP/ProxyRuleEngine.swift"
 run_test rule_agreement_tests.swift "$APP/ProxyRuleEngine.swift" "$APP/EngineRulesFromPreferences.swift" "$EXT/AppProxyProvider.swift" "$EXT/RuleHitCollector.swift" "$OLDNET" "$EXT/ProxyTargetName.swift" "$EXT/UDPRouteTable.swift" "$EXT/DNSRelayStore.swift" "$EXT/RemoteDNS.swift" "$EXT/Socks5DNSOverTCP.swift" "$EXT/Socks5UDPRelay.swift" "$EXT/DNSPolicy.swift" "$EXT/DNSQueueGate.swift" "$EXT/ChainAction.swift" "$EXT/Socks4Request.swift" "$EXT/FlowFailure.swift" "$EXT/ProviderDiagnostics.swift" "$EXT/LiveFlowRegistry.swift" "$EXT/ProxyAppIdentity.swift" "$EXT/ChainHealth.swift" "$EXT/ChainHealthProbe.swift" "$EXT/RouteOptions.swift" "$EXT/UpstreamConnection.swift" "$EXT/InterfaceWatcher.swift" "$EXT/DirectUDPSession.swift" "$EXT/TrafficDumpRuntime.swift"
 run_test runtimemode_tests.swift "$APP/RuntimeMode.swift"
@@ -526,7 +526,7 @@ run_test wp01_credentials_tests.swift "$APP/CredentialStore.swift" "$APP/ProxyCo
 run_shared_test wp01_broker_tests.swift
 # WP02: the source whitelist and the authentication of the proxy server, the
 # protocol answers, the credential store reads and the udp sender policy.
-run_test wp02_server_acl_tests.swift "$APP/LocalProxyServer.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/LocalProxyUDPRelay.swift" "$APP/UDPRelayClients.swift" "$APP/LocalProxySettings.swift" "$APP/LocalProxyAccess.swift" "$APP/CredentialStore.swift" "$APP/ProxyConfig.swift" "$APP/LocalAddresses.swift" "$APP/ToolRunner.swift" "$APP/ProxyRuleEngine.swift" "$APP/ProxyTLS.swift" "$APP/ProxyAuth.swift"
+run_test wp02_server_acl_tests.swift "$APP/LocalProxyServer.swift" "$APP/WLocProtocol.swift" "$APP/WLocResponseBuilder.swift" "$APP/WLocPACPortal.swift" "$APP/WLocHTTPSProxy.swift" "$APP/LocalProxySocket.swift" "$APP/LocalProxyUpstream.swift" "$APP/LocalProxyUDPRelay.swift" "$APP/UDPRelayClients.swift" "$APP/LocalProxySettings.swift" "$APP/LocalProxyAccess.swift" "$APP/CredentialStore.swift" "$APP/ProxyConfig.swift" "$APP/LocalAddresses.swift" "$APP/ToolRunner.swift" "$APP/ProxyRuleEngine.swift" "$APP/ProxyTLS.swift" "$APP/ProxyAuth.swift"
 # WP03: the read-only diagnostics doctor, the redacted diagnostics bundle
 # and the --doctor command line option.
 run_test wp03_doctor_tests.swift "$APP/DiagnosticsBundle.swift" "$APP/CLIArguments.swift"
@@ -597,6 +597,7 @@ run_test gateway_ipv6udp_tests.swift "$APP/GatewayProtocol.swift" "$APP/GatewayA
 run_test ipv6ra_tests.swift "$APP/GatewayProtocol.swift" "$APP/ToolRunner.swift" "$APP/GatewayRouterAdvertisementStore.swift" "$HELPER/GatewayNetwork.swift" "$HELPER/GatewayRouterAdvertisement.swift"
 run_test ipv6userforwarder_tests.swift "$HELPER/IPv6WebPacketRewriter.swift"
 run_test ipv4userforwarder_tests.swift "$SHARED/AccessControlPolicy.swift" "$HELPER/IPv4WebPacketRewriter.swift" "$HELPER/GatewayNetwork.swift" "$APP/LocalAddresses.swift"
+run_test wloc_tests.swift "$APP/WLocProtocol.swift" "$APP/WLocSettings.swift" "$APP/WLocNetwork.swift" "$APP/WLocCertificateStore.swift" "$APP/WLocPACPortal.swift" "$APP/WLocResponseBuilder.swift" "$APP/WLocHTTPSProxy.swift" "$APP/LocalAddresses.swift" "$APP/LocalProxySocket.swift" "$APP/ToolRunner.swift"
 # The name in the greeting of QUIC: the Initial packet of both versions, the
 # keys from the connection id, and the name in the first packet of a client.
 run_shared_test quicinitial_tests.swift

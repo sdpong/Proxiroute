@@ -167,7 +167,7 @@ struct LocalProxyServerForm: View {
                 HStack {
                     Text(L10n.t("Port"))
                     Spacer()
-                    TextField("8888", value: $settings.port, format: .number)
+                    TextField("", value: $settings.port, format: .number)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                 }
@@ -270,7 +270,7 @@ struct LocalProxyServerForm: View {
                 HStack {
                     Text(L10n.t("Most Connections"))
                     Spacer()
-                    TextField("64", value: $settings.maxConnections, format: .number)
+                    TextField("", value: $settings.maxConnections, format: .number)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                 }
@@ -278,7 +278,7 @@ struct LocalProxyServerForm: View {
                 HStack {
                     Text(L10n.t("Close Quiet Connections After"))
                     Spacer()
-                    TextField("300", value: $settings.idleTimeout, format: .number)
+                    TextField("", value: $settings.idleTimeout, format: .number)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                     Text(L10n.t("seconds"))
