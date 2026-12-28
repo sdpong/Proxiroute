@@ -995,37 +995,92 @@ enum TrafficDumpExport {
         ]
     }
 
+    // Writes an export chunk by chunk into a temporary file in the same
+    // folder. finish() closes it, gives it the owner-only mode and renames it
+    // into place, so an existing export is either the old file or the new one
+    // and never a half one. cancel() and deinit remove the temporary file and
+    // leave the destination as it was.
+    final class Writer {
+        private let destination: URL
+        private let temporary: URL
+        private var handle: FileHandle?
+        private var closed = false
+
+        init(destination: URL) throws {
+            self.destination = destination
+            let folder = destination.deletingLastPathComponent()
+            self.temporary = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+            guard FileManager.default.createFile(atPath: temporary.path, contents: nil,
+                                                 attributes: [.posixPermissions: NSNumber(value: TrafficDumpExport.filePermissions)]) else {
+                throw NSError(domain: "TrafficDumpExport", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Could not create the export file"])
+            }
+            do {
+                self.handle = try FileHandle(forWritingTo: temporary)
+            } catch {
+                try? FileManager.default.removeItem(at: temporary)
+                throw error
+            }
+        }
+
+        func write(_ data: Data) throws {
+            guard let handle, !closed else {
+                throw NSError(domain: "TrafficDumpExport", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "The export file is closed"])
+            }
+            try handle.write(contentsOf: data)
+        }
+
+        func finish() throws {
+            guard let handle, !closed else {
+                throw NSError(domain: "TrafficDumpExport", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "The export file is closed"])
+            }
+            do {
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                self.handle = nil
+                self.closed = true
+                try? FileManager.default.removeItem(at: temporary)
+                throw error
+            }
+            self.handle = nil
+            self.closed = true
+            _ = Darwin.chmod(temporary.path, TrafficDumpExport.filePermissions)
+            if Darwin.rename(temporary.path, destination.path) != 0 {
+                let failure = NSError(domain: "TrafficDumpExport", code: 2,
+                                      userInfo: [NSLocalizedDescriptionKey: "Could not move the export file into place"])
+                try? FileManager.default.removeItem(at: temporary)
+                throw failure
+            }
+            _ = Darwin.chmod(destination.path, TrafficDumpExport.filePermissions)
+        }
+
+        func cancel() {
+            guard !closed else { return }
+            closed = true
+            try? handle?.close()
+            handle = nil
+            try? FileManager.default.removeItem(at: temporary)
+        }
+
+        deinit {
+            cancel()
+        }
+    }
+
     // Writes through a temporary file in the same folder and renames it into
     // place, so an existing export is either the old file or the new one and
     // never a half one. The file is 0600. On any failure the temporary file
     // is removed and the destination is left as it was.
     static func write(_ data: Data, to url: URL) throws {
-        let manager = FileManager.default
-        let folder = url.deletingLastPathComponent()
-        let temporary = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        guard manager.createFile(atPath: temporary.path, contents: nil,
-                                 attributes: [.posixPermissions: NSNumber(value: filePermissions)]) else {
-            throw NSError(domain: "TrafficDumpExport", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Could not create the export file"])
-        }
+        let writer = try Writer(destination: url)
         do {
-            let handle = try FileHandle(forWritingTo: temporary)
-            do {
-                try handle.write(contentsOf: data)
-                try handle.synchronize()
-                try handle.close()
-            } catch {
-                try? handle.close()
-                throw error
-            }
-            _ = Darwin.chmod(temporary.path, filePermissions)
-            if Darwin.rename(temporary.path, url.path) != 0 {
-                throw NSError(domain: "TrafficDumpExport", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "Could not move the export file into place"])
-            }
-            _ = Darwin.chmod(url.path, filePermissions)
+            try writer.write(data)
+            try writer.finish()
         } catch {
-            try? manager.removeItem(at: temporary)
+            writer.cancel()
             throw error
         }
     }

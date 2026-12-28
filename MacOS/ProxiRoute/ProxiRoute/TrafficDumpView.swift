@@ -19,6 +19,7 @@ struct TrafficDumpView: View {
     @State private var note = ""
     @State private var capturing = false
     @State private var exporting = false
+    @State private var exportRun: TrafficDumpExportRun?
 
     // canTerminateFlows is set with the channel: true when the handshake was
     // answered, false when the channel is closed or another build answered.
@@ -252,29 +253,66 @@ struct TrafficDumpView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         exporting = true
         note = L10n.t("Preparing the export...")
-        fetchChunk(format: format, offset: 0, accumulated: Data(), chunks: 0) { data in
-            self.exporting = false
-            guard let data = data else { return }
-            do {
-                try TrafficDumpExport.write(data, to: url)
-                self.note = L10n.t("The traffic dump was saved.")
-            } catch {
-                self.note = L10n.f("The traffic dump could not be saved: %@", error.localizedDescription)
-            }
+        let writer: TrafficDumpExport.Writer
+        do {
+            writer = try TrafficDumpExport.Writer(destination: url)
+        } catch {
+            exporting = false
+            note = L10n.f("The traffic dump could not be saved: %@", error.localizedDescription)
+            return
         }
+        let run = TrafficDumpExportRun(format: format, writer: writer,
+                                       send: { message, finish in
+                                           viewModel.sendTrafficDumpMessage(message, completion: finish)
+                                       },
+                                       finish: { failure in
+                                           self.exporting = false
+                                           self.exportRun = nil
+                                           self.note = failure ?? L10n.t("The traffic dump was saved.")
+                                       })
+        exportRun = run
+        run.start()
+    }
+}
+
+// One export, run in the background: every chunk is written to the temporary
+// file as it comes and is not kept in memory. The request of the next chunk
+// goes back through the main thread, because the provider channel is held by
+// the view model there; the file write and the decoding of the base64 are
+// done on the private queue.
+final class TrafficDumpExportRun {
+    private let format: String
+    private let writer: TrafficDumpExport.Writer
+    private let send: ([String: Any], @escaping ([String: Any]?) -> Void) -> Void
+    private let finish: (String?) -> Void
+    private let queue = DispatchQueue(label: "com.sdpong.proxiroute.trafficdump.export", qos: .userInitiated)
+    private var chunks = 0
+    private var cancelled = false
+
+    init(format: String,
+         writer: TrafficDumpExport.Writer,
+         send: @escaping ([String: Any], @escaping ([String: Any]?) -> Void) -> Void,
+         finish: @escaping (String?) -> Void) {
+        self.format = format
+        self.writer = writer
+        self.send = send
+        self.finish = finish
     }
 
-    // Asks for one chunk at a time. The extension answers raw bytes as base64;
-    // the decoded bytes are appended and the next offset is asked for until
-    // the answer says done.
-    private func fetchChunk(format: String,
-                            offset: Int,
-                            accumulated: Data,
-                            chunks: Int,
-                            finish: @escaping (Data?) -> Void) {
+    func start() {
+        request(offset: 0)
+    }
+
+    func cancel() {
+        guard !cancelled else { return }
+        cancelled = true
+        writer.cancel()
+    }
+
+    private func request(offset: Int) {
+        guard !cancelled else { return }
         guard chunks < 20_000 else {
-            note = L10n.t("The export was too large.")
-            finish(nil)
+            complete(L10n.t("The export was too large."))
             return
         }
         let message: [String: Any] = [
@@ -283,28 +321,51 @@ struct TrafficDumpView: View {
             "offset": offset,
             "limit": TrafficDumpWire.defaultChunkBytes
         ]
-        viewModel.sendTrafficDumpMessage(message) { response in
-            guard let response = response, response["status"] as? String == "ok",
-                  let encoded = response["dataBase64"] as? String,
-                  let piece = Data(base64Encoded: encoded) else {
-                self.note = L10n.t("The traffic dump could not be read from the extension.")
-                finish(nil)
-                return
+        send(message) { [weak self] response in
+            guard let self else { return }
+            self.queue.async { self.handle(response, offset: offset) }
+        }
+    }
+
+    private func handle(_ response: [String: Any]?, offset: Int) {
+        guard !cancelled else { return }
+        guard let response = response, response["status"] as? String == "ok",
+              let encoded = response["dataBase64"] as? String,
+              let piece = Data(base64Encoded: encoded) else {
+            complete(L10n.t("The traffic dump could not be read from the extension."))
+            return
+        }
+        do {
+            try writer.write(piece)
+        } catch {
+            complete(L10n.f("The traffic dump could not be saved: %@", error.localizedDescription))
+            return
+        }
+        chunks += 1
+        if response["done"] as? Bool ?? false {
+            do {
+                try writer.finish()
+                complete(nil)
+            } catch {
+                complete(L10n.f("The traffic dump could not be saved: %@", error.localizedDescription))
             }
-            self.applyStatus(response)
-            var all = accumulated
-            all.append(piece)
-            if response["done"] as? Bool ?? false {
-                finish(all)
-                return
-            }
-            guard !piece.isEmpty else {
-                self.note = L10n.t("The traffic dump could not be read from the extension.")
-                finish(nil)
-                return
-            }
-            self.fetchChunk(format: format, offset: offset + piece.count,
-                            accumulated: all, chunks: chunks + 1, finish: finish)
+            return
+        }
+        guard !piece.isEmpty else {
+            complete(L10n.t("The traffic dump could not be read from the extension."))
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.request(offset: offset + piece.count)
+        }
+    }
+
+    private func complete(_ failure: String?) {
+        guard !cancelled else { return }
+        cancelled = true
+        if failure != nil { writer.cancel() }
+        DispatchQueue.main.async { [weak self] in
+            self?.finish(failure)
         }
     }
 }

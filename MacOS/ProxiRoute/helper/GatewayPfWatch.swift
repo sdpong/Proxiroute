@@ -287,6 +287,17 @@ final class PfToolWatch {
     private var burstProcess: Process?
     private var burstWatchPipe: Pipe?
 
+    // whether the watch of the programs is wanted, and the mode it watches
+    private var watching = false
+    private var watchMode: [String] = []
+
+    // How long one fs_usage instance is allowed to live.
+    //
+    // fs_usage keeps growing in memory while it runs on this system, so the
+    // watch is made of short instances that are replaced one after another
+    // while the watch is wanted. The memory of the watch stays bounded.
+    static let instanceSeconds = 60
+
     private let lock = NSLock()
 
     // where the lines go as they are seen
@@ -310,10 +321,24 @@ final class PfToolWatch {
     func startWatching(mode: [String]) {
         lock.lock()
         defer { lock.unlock() }
-        guard process == nil else { return }
+        guard !watching else { return }
 
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/fs_usage") else {
             lines.append("the tool that watches the system is not there")
+            return
+        }
+        watching = true
+        watchMode = mode
+        launchWatchLocked(mode: mode)
+        let monitor = Thread { [weak self] in self?.monitorWatch() }
+        monitor.start()
+    }
+
+    // Starts one bounded instance of fs_usage. The lock is held by the caller.
+    private func launchWatchLocked(mode: [String]) {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/fs_usage") else {
+            lines.append("the tool that watches the system is not there")
+            watching = false
             return
         }
 
@@ -323,6 +348,7 @@ final class PfToolWatch {
         // the programs and not for the events of the files, or it would say
         // what every program of the machine reads and writes
         watcher.arguments = ["-w", "-f", mode.joined(separator: ",")]
+        watcher.arguments?.append(contentsOf: ["-t", "\(PfToolWatch.instanceSeconds)"])
         watcher.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         watcher.standardOutput = pipe
@@ -332,6 +358,7 @@ final class PfToolWatch {
             try watcher.run()
         } catch {
             lines.append("the watch of the system could not be started: \(error.localizedDescription)")
+            watching = false
             return
         }
 
@@ -348,6 +375,33 @@ final class PfToolWatch {
         let reader = PfWatchReader(handle: pipe.fileHandleForReading)
         let thread = Thread { [weak self] in reader.read { line in self?.record(line) } }
         thread.start()
+    }
+
+    // Replaces the instance when its short life is over, while the watch is
+    // still wanted. The lock is not held while the tool is waited for.
+    private func monitorWatch() {
+        while true {
+            lock.lock()
+            let active = watching
+            let current = process
+            let mode = watchMode
+            lock.unlock()
+            guard active, let current else { return }
+            current.waitUntilExit()
+            lock.lock()
+            if !watching || process !== current {
+                lock.unlock()
+                return
+            }
+            if let pipe = watchPipe {
+                ToolRunner.close(pipe.fileHandleForWriting)
+            }
+            process = nil
+            watchPipe = nil
+            launchWatchLocked(mode: mode)
+            lock.unlock()
+            Thread.sleep(forTimeInterval: 0.2)
+        }
     }
 
     // Watches the files of the machine for a short while.
@@ -415,6 +469,7 @@ final class PfToolWatch {
         let pipe = watchPipe
         process = nil
         watchPipe = nil
+        watching = false
         lock.unlock()
 
         PfToolWatch.stopTheWatch(watcher: watcher, pipe: pipe)

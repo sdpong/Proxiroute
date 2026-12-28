@@ -25,6 +25,10 @@ final class TrafficDumpRuntime {
 
     private let lock = NSLock()
     private var buffer: TrafficDumpBuffer?
+    // The encoded bytes of the export that is being read in chunks. Encoding
+    // the whole capture once and slicing the cached bytes keeps every chunk
+    // request from encoding the whole dump again.
+    private var exportCache: (format: String, data: Data, ipv6Skipped: Int?)?
 
     // Starts a new capture, dropping any previous one. Settings with enabled
     // false mean "off": the buffer is released and the flag is cleared. The
@@ -33,6 +37,7 @@ final class TrafficDumpRuntime {
     func start(_ raw: TrafficDumpSettings) -> TrafficDumpSettings {
         let settings = raw.clamped()
         lock.lock()
+        exportCache = nil
         if settings.enabled {
             buffer = TrafficDumpBuffer(settings: settings)
             isCapturing = true
@@ -49,6 +54,7 @@ final class TrafficDumpRuntime {
         isCapturing = false
         lock.lock()
         buffer?.stop(now: now)
+        exportCache = nil
         lock.unlock()
     }
 
@@ -57,6 +63,7 @@ final class TrafficDumpRuntime {
         isCapturing = false
         lock.lock()
         buffer = nil
+        exportCache = nil
         lock.unlock()
     }
 
@@ -128,19 +135,36 @@ final class TrafficDumpRuntime {
             response["dataBase64"] = ""
             return response
         }
-        let data: Data
-        switch format {
-        case TrafficDumpWire.formatPcap:
-            let built = TrafficDumpPCAP.encode(snapshot)
-            data = built.data
-            response["ipv6Skipped"] = built.skippedIPv6
-        case TrafficDumpWire.formatJSONL:
-            data = TrafficDumpJSONL.encode(snapshot)
-        default:
-            return ["status": "error", "message": "Unknown traffic dump format"]
-        }
         let requestedOffset = (message["offset"] as? NSNumber)?.intValue ?? 0
         let requestedLimit = (message["limit"] as? NSNumber)?.intValue ?? TrafficDumpWire.defaultChunkBytes
+        // Offset zero starts a new export and asks for a fresh snapshot. The
+        // other chunks of the same export read the encoded bytes that were
+        // made for the first one.
+        lock.lock()
+        let cached = requestedOffset > 0 && exportCache?.format == format ? exportCache : nil
+        lock.unlock()
+        let data: Data
+        if let cached {
+            data = cached.data
+            if let skipped = cached.ipv6Skipped { response["ipv6Skipped"] = skipped }
+        } else {
+            switch format {
+            case TrafficDumpWire.formatPcap:
+                let built = TrafficDumpPCAP.encode(snapshot)
+                data = built.data
+                response["ipv6Skipped"] = built.skippedIPv6
+                lock.lock()
+                exportCache = (format: format, data: data, ipv6Skipped: built.skippedIPv6)
+                lock.unlock()
+            case TrafficDumpWire.formatJSONL:
+                data = TrafficDumpJSONL.encode(snapshot)
+                lock.lock()
+                exportCache = (format: format, data: data, ipv6Skipped: nil)
+                lock.unlock()
+            default:
+                return ["status": "error", "message": "Unknown traffic dump format"]
+            }
+        }
         let offset = min(max(requestedOffset, 0), data.count)
         let limit = min(max(requestedLimit, TrafficDumpWire.minChunkBytes), TrafficDumpWire.maxChunkBytes)
         let piece = TrafficDumpExport.chunk(data, offset: offset, limit: limit)

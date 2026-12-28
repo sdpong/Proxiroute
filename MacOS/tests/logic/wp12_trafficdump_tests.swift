@@ -673,6 +673,26 @@ do {
 t("export to a missing folder throws", threw)
 t("export to a missing folder leaves nothing behind", !FileManager.default.fileExists(atPath: folder.appendingPathComponent("missing").path))
 
+let streamURL = folder.appendingPathComponent("stream.jsonl")
+let streamWriter = try! TrafficDumpExport.Writer(destination: streamURL)
+try! streamWriter.write(Data("first-line\n".utf8))
+try! streamWriter.write(Data("second-line\n".utf8))
+try! streamWriter.finish()
+t("the streaming writer joins its chunks into the export",
+  (try? Data(contentsOf: streamURL)) == Data("first-line\nsecond-line\n".utf8))
+var streamInfo = stat()
+_ = lstat(streamURL.path, &streamInfo)
+t("the streaming writer keeps the export owner-only (0600)", (streamInfo.st_mode & 0o777) == 0o600)
+let streamLeftovers = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+t("the streaming writer leaves no temporary file behind", !streamLeftovers.contains { $0.hasSuffix(".tmp") })
+let cancelURL = folder.appendingPathComponent("cancelled.jsonl")
+let cancelWriter = try! TrafficDumpExport.Writer(destination: cancelURL)
+try! cancelWriter.write(Data("partial".utf8))
+cancelWriter.cancel()
+t("a cancelled writer leaves no export and no temporary file behind",
+  !FileManager.default.fileExists(atPath: cancelURL.path)
+  && !((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).contains { $0.hasSuffix(".tmp") })
+
 // ---------------------------------------------------------------- source guards
 
 let sharedSource = source(env("PROXIRoute_SHARED") + "/TrafficDump.swift")
@@ -744,7 +764,8 @@ t("the view checks the provider channel", viewSource.contains("private var chann
     && viewSource.contains("The provider channel is not available"))
 t("the view starts from the closed defaults", viewSource.contains("@State private var settings = TrafficDumpSettings()")
     && !viewSource.contains("enabled: true"))
-t("the view writes exports atomically through the shared writer", viewSource.contains("TrafficDumpExport.write(data, to: url)"))
+t("the view streams exports through the shared writer", viewSource.contains("TrafficDumpExport.Writer(destination: url)")
+    && viewSource.contains("TrafficDumpExportRun") && !viewSource.contains("var all = accumulated"))
 t("the view asks for chunks by offset", viewSource.contains("offset: offset + piece.count") && viewSource.contains("TrafficDumpWire.defaultChunkBytes"))
 t("the view model helper guards the provider channel", viewModelSource.contains("func sendTrafficDumpMessage")
     && viewModelSource.contains("guard providerChannelAvailable, let session = tunnelSession"))
