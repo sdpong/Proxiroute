@@ -1014,17 +1014,19 @@ final class GatewayHelper {
         guard gatewayEnabled,
               let interface, !interface.isEmpty,
               let port = redirectPort,
-              let addressV6 = redirectAddressV6,
-              let rules = armedRules,
-              let subnetV6 = rules.subnetV6 else { return }
+              let address = redirectAddress,
+              let rules = armedRules else { return }
         guard let forwarder = GatewayIPv6UserForwarder(interface: interface,
-                                                       redirectAddressV6: addressV6,
+                                                       redirectAddressV4: address,
+                                                       redirectAddressV6: redirectAddressV6,
                                                        redirectPort: port,
-                                                       subnetV6: subnetV6,
+                                                       subnetV4: rules.subnet,
+                                                       subnetV6: rules.subnetV6,
+                                                       proxyAddresses: rules.proxyAddresses,
                                                        accessPolicy: rules.accessPolicy,
                                                        ownAddresses: rules.ownAddresses,
                                                        log: { [weak self] message in self?.log(message) }) else {
-            log("The IPv6 user-space forwarder could not be made for \(interface).")
+            log("The user-space web forwarder could not be made for \(interface).")
             return
         }
         if let failure = forwarder.start() {

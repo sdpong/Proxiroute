@@ -56,6 +56,7 @@ SWIFT_SOURCES=(
     "$HELPER_DIR/GatewayRouterAdvertisement.swift"
     # The user-space IPv6 forwarder: the packet rewrite in Swift and the
     # utun/BPF sockets that carry the corrected copy to the gateway.
+    "$HELPER_DIR/IPv4WebPacketRewriter.swift"
     "$HELPER_DIR/IPv6WebPacketRewriter.swift"
     "$HELPER_DIR/GatewayIPv6UserForwarder.swift"
     "$HELPER_DIR/DNSResolvers.swift"

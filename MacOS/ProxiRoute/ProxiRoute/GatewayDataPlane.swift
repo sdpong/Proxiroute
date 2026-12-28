@@ -1695,7 +1695,26 @@ final class GatewayDataPlane {
             // The names the address is known by. They were learned from the
             // dns of the clients, and they are what a rule that names a host
             // is matched against.
+            //
+            // A client that did not use the dns of this machine (HTTPDNS,
+            // DoH, a hard-coded address) sends to the real address, and the
+            // dns map has no name for it. The name is still in the first
+            // message of the connection: the server name of the TLS
+            // handshake or the Host line of an HTTP request. It is read
+            // here, before the rules are asked, and the first message is
+            // kept to be sent on. A connection that says no name is carried
+            // by the rules of its address as before.
             names = GatewayDNS.names(for: originalAddress)
+            if !GatewayDNS.isDNS(port: originalPort) {
+                if let first = peek(fd: fd) {
+                    head = first
+                    if let name = GatewayDataPlane.name(in: first) {
+                        let lowered = name.lowercased()
+                        names = [name] + names.filter { $0.lowercased() != lowered }
+                        GatewayDNS.remember(name: name, addresses: [originalAddress])
+                    }
+                }
+            }
         }
 
         // A query for a name that was meant for this machine goes to a

@@ -23,21 +23,31 @@
 int proxiroute_utun_create(char *name, size_t name_size);
 
 /*
+ * Writes one packet of the given address family (AF_INET or AF_INET6) into
+ * the kernel as a packet that arrived on the tunnel. The four-byte address
+ * family header the tunnel wants is put in front here. Returns 0 when the
+ * whole packet was written, -1 on an error.
+ */
+int proxiroute_utun_write_family(int fd, int family,
+                                 const uint8_t *packet, size_t length);
+
+/*
  * Writes one IPv6 packet into the kernel as a packet that arrived on the
- * tunnel. The four-byte address family header the tunnel wants is put in
- * front here. Returns 0 when the whole packet was written, -1 on an error.
+ * tunnel. Kept for the IPv6 path; uses proxiroute_utun_write_family.
  */
 int proxiroute_utun_write(int fd, const uint8_t *packet, size_t length);
 
 /*
- * Opens the packet filter device on one interface and keeps only the IPv6
- * packets whose source address begins with the given prefix bytes. The
- * read length is the exact size a read() of the device needs.
+ * Opens the packet filter device on one interface and keeps the IPv4 and
+ * IPv6 packets whose source address begins with the given prefix bytes.
+ * A prefix length of zero turns that family off. The read length is the
+ * exact size a read() of the device needs.
  *
  * Returns the descriptor, or -1 on an error.
  */
 int proxiroute_bpf_open(const char *interface,
-                        const uint8_t *source_prefix, int prefix_length,
+                        const uint8_t *source_prefix_v4, int prefix_length_v4,
+                        const uint8_t *source_prefix_v6, int prefix_length_v6,
                         uint32_t *read_length);
 
 /*

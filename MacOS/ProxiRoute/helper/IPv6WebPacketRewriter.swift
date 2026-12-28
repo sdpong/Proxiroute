@@ -154,10 +154,12 @@ enum IPv6WebPacketRewriter {
     // second copy would be taken in twice.
     static func destinationNeedsUserForwarder(_ destination: [UInt8],
                                               subnet: IPv6CIDR?,
-                                              ownAddresses: [[UInt8]]) -> Bool {
+                                              ownAddresses: [[UInt8]],
+                                              proxyAddresses: [[UInt8]] = []) -> Bool {
         guard destination.count == 16 else { return false }
         if let subnet, subnet.matches(destination) { return false }
         if ownAddresses.contains(destination) { return false }
+        if proxyAddresses.contains(destination) { return false }
         // the wildcard redirect of the filter does not name a link-local or
         // a multicast address: those are not places of the web
         if destination[0] == 0xff { return false }

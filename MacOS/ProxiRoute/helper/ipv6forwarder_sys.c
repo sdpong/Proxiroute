@@ -67,12 +67,14 @@ int proxiroute_utun_create(char *name, size_t name_size) {
     return fd;
 }
 
-int proxiroute_utun_write(int fd, const uint8_t *packet, size_t length) {
-    if (fd < 0 || packet == NULL || length == 0) {
+int proxiroute_utun_write_family(int fd, int family,
+                                 const uint8_t *packet, size_t length) {
+    if (fd < 0 || packet == NULL || length == 0 ||
+        (family != AF_INET && family != AF_INET6)) {
         errno = EINVAL;
         return -1;
     }
-    uint8_t header[4] = { 0, 0, 0, (uint8_t)AF_INET6 };
+    uint8_t header[4] = { 0, 0, 0, (uint8_t)family };
     struct iovec parts[2];
     parts[0].iov_base = header;
     parts[0].iov_len = sizeof(header);
@@ -90,6 +92,10 @@ int proxiroute_utun_write(int fd, const uint8_t *packet, size_t length) {
         return -1;
     }
     return 0;
+}
+
+int proxiroute_utun_write(int fd, const uint8_t *packet, size_t length) {
+    return proxiroute_utun_write_family(fd, AF_INET6, packet, length);
 }
 
 static struct bpf_insn bpf_instruction(unsigned short code, unsigned char jt,
@@ -116,11 +122,15 @@ static void forgetReadBuffer(void) {
 }
 
 int proxiroute_bpf_open(const char *interface,
-                        const uint8_t *source_prefix, int prefix_length,
+                        const uint8_t *source_prefix_v4, int prefix_length_v4,
+                        const uint8_t *source_prefix_v6, int prefix_length_v6,
                         uint32_t *read_length) {
     if (interface == NULL || read_length == NULL ||
-        prefix_length < 0 || prefix_length > 16 ||
-        (prefix_length > 0 && source_prefix == NULL)) {
+        prefix_length_v4 < 0 || prefix_length_v4 > 4 ||
+        prefix_length_v6 < 0 || prefix_length_v6 > 16 ||
+        (prefix_length_v4 > 0 && source_prefix_v4 == NULL) ||
+        (prefix_length_v6 > 0 && source_prefix_v6 == NULL) ||
+        (prefix_length_v4 == 0 && prefix_length_v6 == 0)) {
         errno = EINVAL;
         return -1;
     }
@@ -161,8 +171,14 @@ int proxiroute_bpf_open(const char *interface,
         errno = saved;
         return -1;
     }
-    /* EtherType 0x86dd, then the bytes of the source address prefix. */
-    int accept = 2 + 2 * prefix_length;
+    /* EtherType 0x0800 or 0x86dd, then the source address prefix of the
+     * family. The source of an IPv4 frame starts at 14 + 12 = 26 and the
+     * source of an IPv6 frame at 14 + 8 = 22. */
+    int v4_start = 3;
+    int v4_instructions = prefix_length_v4 > 0 ? (2 * prefix_length_v4 + 1) : 0;
+    int v6_start = v4_start + v4_instructions;
+    int v6_instructions = prefix_length_v6 > 0 ? (2 * prefix_length_v6) : 0;
+    int accept = v6_start + v6_instructions;
     int drop = accept + 1;
     int count = drop + 1;
     struct bpf_insn *program = calloc((size_t)count, sizeof(struct bpf_insn));
@@ -173,16 +189,37 @@ int proxiroute_bpf_open(const char *interface,
         return -1;
     }
     program[0] = bpf_instruction(BPF_LD | BPF_H | BPF_ABS, 0, 0, 12);
-    program[1] = bpf_instruction(BPF_JMP | BPF_JEQ | BPF_K, 0, (unsigned char)(drop - 2), 0x86dd);
-    for (int index = 0; index < prefix_length; index++) {
-        int load_index = 2 + 2 * index;
-        int jump_index = load_index + 1;
-        program[load_index] =
-            bpf_instruction(BPF_LD | BPF_B | BPF_ABS, 0, 0, (unsigned int)(22 + index));
-        program[jump_index] =
-            bpf_instruction(BPF_JMP | BPF_JEQ | BPF_K, 0,
-                            (unsigned char)(drop - (jump_index + 1)),
-                            source_prefix[index]);
+    program[1] = bpf_instruction(BPF_JMP | BPF_JEQ | BPF_K,
+                                 (unsigned char)(prefix_length_v4 > 0 ? (v4_start - 2) : (drop - 2)),
+                                 0, 0x0800);
+    program[2] = bpf_instruction(BPF_JMP | BPF_JEQ | BPF_K,
+                                 (unsigned char)(prefix_length_v6 > 0 ? (v6_start - 3) : (drop - 3)),
+                                 (unsigned char)(drop - 3), 0x86dd);
+    if (prefix_length_v4 > 0) {
+        int index = v4_start;
+        for (int byte = 0; byte < prefix_length_v4; byte++) {
+            program[index] =
+                bpf_instruction(BPF_LD | BPF_B | BPF_ABS, 0, 0, (unsigned int)(26 + byte));
+            program[index + 1] =
+                bpf_instruction(BPF_JMP | BPF_JEQ | BPF_K, 0,
+                                (unsigned char)(drop - (index + 2)),
+                                source_prefix_v4[byte]);
+            index += 2;
+        }
+        program[index] = bpf_instruction(BPF_JMP | BPF_JA, 0, 0,
+                                         (unsigned int)(accept - (index + 1)));
+    }
+    if (prefix_length_v6 > 0) {
+        int index = v6_start;
+        for (int byte = 0; byte < prefix_length_v6; byte++) {
+            program[index] =
+                bpf_instruction(BPF_LD | BPF_B | BPF_ABS, 0, 0, (unsigned int)(22 + byte));
+            program[index + 1] =
+                bpf_instruction(BPF_JMP | BPF_JEQ | BPF_K, 0,
+                                (unsigned char)(drop - (index + 2)),
+                                source_prefix_v6[byte]);
+            index += 2;
+        }
     }
     program[accept] = bpf_instruction(BPF_RET | BPF_K, 0, 0, 65535);
     program[drop] = bpf_instruction(BPF_RET | BPF_K, 0, 0, 0);

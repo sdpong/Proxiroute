@@ -101,6 +101,7 @@ helperoffer_tests.swift 35 f6edddbd61955b8b
 helperquestions_tests.swift 49 f4e9aeee9e077a27
 installedextension_tests.swift 39 a636a0a1b01a279a
 interfacelist_tests.swift 11 f2f9fcf063589d19
+ipv4userforwarder_tests.swift 104 337fdf52d261c325
 ipv6_tests.swift 25 28a2ce91092d971f
 ipv6ra_tests.swift 73 a2fe380d1ec9218c
 ipv6userforwarder_tests.swift 85 0358044956ed6200

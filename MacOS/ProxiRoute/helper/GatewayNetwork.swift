@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // The addresses of this machine, in the form the rules of the filter want.
 //
@@ -53,8 +54,8 @@ enum GatewayNetwork {
 
         var address: String?
         var mask: String?
-        var addressV6: String?
-        var maskV6: String?
+        var candidatesV6: [IPv6Candidate] = []
+        var masksV6: [String: String] = [:]
 
         var current: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = current {
@@ -66,12 +67,12 @@ enum GatewayNetwork {
                     mask = host(of: netmask)
                 }
             }
-            if name == interface, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6),
-               addressV6 == nil {
+            if name == interface, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6) {
                 if let found = ipv6Host(of: ifa.ifa_addr), isUsableIPv6(found) {
-                    addressV6 = found
-                    if let netmask = ifa.ifa_netmask {
-                        maskV6 = ipv6Host(of: netmask)
+                    let flags = ipv6AddressFlags(of: found, on: interface) ?? 0
+                    candidatesV6.append(IPv6Candidate(address: found, flags: flags))
+                    if let netmask = ifa.ifa_netmask, let maskText = ipv6Host(of: netmask) {
+                        masksV6[found] = maskText
                     }
                 }
             }
@@ -80,9 +81,11 @@ enum GatewayNetwork {
 
         guard let address, let mask else { return nil }
         guard let subnet = subnet(address: address, mask: mask) else { return nil }
+        var addressV6: String?
         var subnetV6: String?
-        if let addressV6, let maskV6 {
-            subnetV6 = GatewayNetwork.subnetV6(address: addressV6, mask: maskV6)
+        if let chosenV6 = preferredIPv6(candidatesV6), let maskV6 = masksV6[chosenV6] {
+            addressV6 = chosenV6
+            subnetV6 = GatewayNetwork.subnetV6(address: chosenV6, mask: maskV6)
         }
         return Info(address: address, subnet: subnet,
                     addressV6: subnetV6 == nil ? nil : addressV6,
@@ -168,17 +171,89 @@ enum GatewayNetwork {
         guard getifaddrs(&pointer) == 0, let first = pointer else { return nil }
         defer { freeifaddrs(pointer) }
 
+        var candidates: [IPv6Candidate] = []
         var current: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = current {
             let ifa = entry.pointee
             let interface = String(cString: ifa.ifa_name)
             if interface == name, ifa.ifa_addr.pointee.sa_family == UInt8(AF_INET6),
                let address = ipv6Host(of: ifa.ifa_addr), isUsableIPv6(address) {
-                return address
+                let flags = ipv6AddressFlags(of: address, on: name) ?? 0
+                candidates.append(IPv6Candidate(address: address, flags: flags))
             }
             current = ifa.ifa_next
         }
-        return nil
+        return preferredIPv6(candidates)
+    }
+
+    // One ipv6 address of a card and the flags the system keeps for it.
+    struct IPv6Candidate: Equatable {
+        let address: String
+        let flags: UInt32
+    }
+
+    // The best ipv6 address for the rules of the gateway.
+    //
+    // An address that is deprecated, tentative or duplicated is left out.
+    // A global unicast address is preferred over a unique local one, a
+    // stable address over a temporary one, and a secured one over one that
+    // is not. The order of the cards does not say which address is current:
+    // after a prefix change the old deprecated address can still come first.
+    static func preferredIPv6(_ candidates: [IPv6Candidate]) -> String? {
+        let deprecated: UInt32 = 0x0010
+        let tentative: UInt32 = 0x0002
+        let duplicated: UInt32 = 0x0004
+        var best: String? = nil
+        var bestScore = -1
+        for candidate in candidates {
+            guard let bytes = ipv6Bytes(candidate.address), isUsableIPv6(candidate.address) else {
+                continue
+            }
+            if candidate.flags & (deprecated | tentative | duplicated) != 0 { continue }
+            var score = 0
+            let first = bytes[0]
+            if first & 0xe0 == 0x20 {
+                score += 1000
+            } else if first & 0xfe == 0xfc {
+                score += 100
+            } else {
+                score += 10
+            }
+            if candidate.flags & 0x0080 == 0 { score += 100 }
+            if candidate.flags & 0x0400 != 0 { score += 20 }
+            if candidate.flags & 0x0100 == 0 { score += 5 }
+            if score > bestScore {
+                bestScore = score
+                best = candidate.address
+            }
+        }
+        return best
+    }
+
+    // The flags of one ipv6 address of a card (SIOCGIFAFLAG_IN6). The C
+    // macro of the header is not imported by Swift, so the number of the
+    // request is built the way the header builds it.
+    private static func ipv6AddressFlags(of address: String, on interface: String) -> UInt32? {
+        var storage = in6_addr()
+        guard address.withCString({ inet_pton(AF_INET6, $0, &storage) }) == 1 else { return nil }
+        let fd = socket(AF_INET6, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var request = in6_ifreq()
+        withUnsafeMutableBytes(of: &request) { raw in
+            let name = interface.utf8CString
+            for index in 0..<min(16, max(0, name.count - 1)) {
+                raw[index] = UInt8(bitPattern: name[index])
+            }
+        }
+        request.ifr_ifru.ifru_addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        request.ifr_ifru.ifru_addr.sin6_family = sa_family_t(AF_INET6)
+        request.ifr_ifru.ifru_addr.sin6_addr = storage
+        let sizeBits = UInt(MemoryLayout<in6_ifreq>.size) << 16
+        let groupBits = UInt(UInt8(ascii: "i")) << 8
+        let code = UInt(0xC0000000) | sizeBits | groupBits | UInt(73)
+        guard ioctl(fd, code, &request) == 0 else { return nil }
+        return UInt32(bitPattern: request.ifr_ifru.ifru_flags6)
     }
 
     // The link-local ipv6 address of one interface.
