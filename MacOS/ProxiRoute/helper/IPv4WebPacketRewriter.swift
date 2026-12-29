@@ -263,6 +263,14 @@ enum IPv4WebPacketRewriter {
         return false
     }
 
+    // The ePDG datagrams of Wi-Fi Calling: UDP 500 (IKE) and UDP 4500
+    // (NAT-T). They are carried by the same user-space forwarder because the
+    // filter does not fix the checksum when it changes the destination
+    // address of the wildcard redirect.
+    static func isWifiCallingDestination(protocolNumber: UInt8, destinationPort: Int) -> Bool {
+        return protocolNumber == udpProtocol && (destinationPort == 500 || destinationPort == 4500)
+    }
+
     // MARK: - the checksums and the rewrite
 
     // The one's complement checksum of a TCP or UDP segment over the IPv4
@@ -315,11 +323,15 @@ enum IPv4WebPacketRewriter {
     // what they were, and both checksums are written again.
     static func rewriteForRedirect(packet: [UInt8],
                                    redirectAddress: [UInt8],
-                                   redirectPort: UInt16) -> [UInt8]? {
+                                   redirectPort: UInt16,
+                                   wifiCalling: Bool = false) -> [UInt8]? {
         guard redirectAddress.count == 4,
               let info = packetInfo(of: packet),
-              isWebDestination(protocolNumber: info.protocolNumber,
-                               destinationPort: info.destinationPort),
+              wifiCalling
+                ? isWifiCallingDestination(protocolNumber: info.protocolNumber,
+                                           destinationPort: info.destinationPort)
+                : isWebDestination(protocolNumber: info.protocolNumber,
+                                   destinationPort: info.destinationPort),
               let header = addresses(of: packet) else { return nil }
         let headerLength = header.headerLength
         let total = header.totalLength

@@ -559,6 +559,13 @@ final class LocalProxyServer {
         }
     }
 
+    // Where a datagram of the proxy server goes. The udp relay asks this for
+    // every target so that WFC (UDP 500/4500) can use a socks5 association.
+    func upstreamForUDP(host: String, port: Int, peer: String) -> RuleUpstream {
+        let target = FlowTarget(host: host, port: port, transport: .udp)
+        return upstreamChoice(for: target, peer: peer)
+    }
+
     // The connection to the far side: straight out, or through a proxy.
     private func dial(_ upstream: RuleUpstream, target: FlowTarget) -> ProxyUpstream? {
         switch upstream {

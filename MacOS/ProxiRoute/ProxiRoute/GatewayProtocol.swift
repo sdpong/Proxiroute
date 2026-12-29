@@ -177,6 +177,12 @@ enum GatewayProtocol {
         // resolvers it had. "state" - nothing is to be done, the helper is
         // asked what it knows.
         var resolverMode: String?
+        // The IPv4 address of the client whose Wi-Fi Calling datagrams are
+        // redirected in the proxy server mode. When it is present the helper
+        // only redirects UDP 500 and 4500 of this client and keeps the
+        // forwarding and NAT of its traffic; the web and DNS of the gateway
+        // mode are not taken over.
+        var wfcClient: String?
 
         // the question of where a connection was going
         static func lookup(clientAddress: String, clientPort: Int,
@@ -209,6 +215,15 @@ enum GatewayProtocol {
         // is already on
         static func routerAdvertisement(_ settings: RouterAdvertisement) -> Request {
             return Request(command: .routerAdvertisement, routerAdvertisement: settings)
+        }
+
+        // the question of turning on only the Wi-Fi Calling redirect for one
+        // client in the proxy server mode
+        static func enableForWFC(interface: String, redirectPort: Int,
+                                 redirectAddress: String? = nil,
+                                 clientAddress: String) -> Request {
+            return Request(command: .enable, interface: interface, redirectPort: redirectPort,
+                           redirectAddress: redirectAddress, wfcClient: clientAddress)
         }
 
         // the question of turning the gateway off
@@ -292,6 +307,8 @@ enum GatewayProtocol {
         // and whether the service is sending advertisements right now
         var supportsRouterAdvertisement: Bool?
         var routerAdvertisementActive: Bool?
+        // whether the helper understands the Wi-Fi Calling client redirect
+        var supportsWFC: Bool?
 
         // an answer that says it worked
         static func success(message: String? = nil, version: String? = nil) -> Response {

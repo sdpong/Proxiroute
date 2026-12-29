@@ -1250,6 +1250,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // listens.
         AppDelegate.viewModel?.shutDownGateway()
         AppDelegate.viewModel?.shutDownWLoc()
+        AppDelegate.viewModel?.shutDownWfc()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

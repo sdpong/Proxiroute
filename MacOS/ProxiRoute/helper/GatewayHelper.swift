@@ -633,6 +633,7 @@ final class GatewayHelper {
         answer.accessPolicyFingerprint = GatewayProtocol.accessPolicyFingerprint(armedPolicy)
         answer.supportsRouterAdvertisement = true
         answer.routerAdvertisementActive = routerAdvertisementActive
+        answer.supportsWFC = true
         answer.gatewayEnabled = enabled
         answer.filterEnabled = GatewayFilter.filterEnabled()
         answer.forwardingEnabled = GatewayFilter.forwardingEnabled()
@@ -681,6 +682,20 @@ final class GatewayHelper {
                 return GatewayProtocol.Response.failure(
                     message: "The access control policy is not valid: \(errors.joined(separator: "; "))")
             }
+        }
+
+        let wfcClient = request.wfcClient?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeWFC: String?
+        if let wfcClient, !wfcClient.isEmpty {
+            guard GatewayNetwork.isIPv4Address(wfcClient) else {
+                var answer = GatewayProtocol.Response.failure(
+                    message: "The Wi-Fi Calling client is not an IPv4 address.")
+                answer.supportsWFC = true
+                return answer
+            }
+            activeWFC = wfcClient
+        } else {
+            activeWFC = nil
         }
 
         guard let interface = request.interface, !interface.isEmpty else {
@@ -740,8 +755,10 @@ final class GatewayHelper {
         } else if let named = network.addressV6 {
             redirectAddressV6 = named
         }
-        if let candidate = redirectAddressV6,
-           isListening(address: candidate, port: port) == false {
+        if activeWFC != nil {
+            redirectAddressV6 = nil
+        } else if let candidate = redirectAddressV6,
+                  isListening(address: candidate, port: port) == false {
             log("Nobody is listening on \(candidate):\(port), so the ipv6 traffic of the clients is dropped.")
             redirectAddressV6 = nil
         }
@@ -795,6 +812,7 @@ final class GatewayHelper {
                                          proxyAddresses: proxyAddresses,
                                          addressV6: redirectAddressV6,
                                          subnetV6: network.subnetV6,
+                                         wfcClient: activeWFC,
                                          accessPolicy: accessPolicy)
         switch GatewayFilter.enable(rules: rules) {
         case .success(let message):
@@ -841,9 +859,11 @@ final class GatewayHelper {
             // is moved to a machine that is not carrying IPv6 would have no
             // IPv6 network at all.
             _ = startRouterAdvertisementLocked(request.routerAdvertisement)
-            // The user-space forwarder gives the ipv6 web traffic of the
-            // clients a copy with a correct checksum before the wildcard
-            // redirect of the filter changes the destination.
+            // The forwarder carries the web traffic of the gateway and the
+            // Wi-Fi Calling datagrams of the proxy server mode: the filter
+            // does not fix the transport checksum when it changes the
+            // destination address of the wildcard redirect, so the corrected
+            // copy is put into the kernel here.
             startIPv6UserForwarderLocked()
             var answer = GatewayProtocol.Response.success(message: message, version: GatewayHelper.version)
             answer.gatewayEnabled = true
@@ -857,6 +877,7 @@ final class GatewayHelper {
             answer.accessPolicyFingerprint = GatewayProtocol.accessPolicyFingerprint(accessPolicy)
             answer.supportsRouterAdvertisement = true
             answer.routerAdvertisementActive = routerAdvertisementService != nil
+            answer.supportsWFC = true
             return answer
         case .failure(let failure):
             // The gateway could not be turned on.
@@ -1025,7 +1046,8 @@ final class GatewayHelper {
                                                        proxyAddresses: rules.proxyAddresses,
                                                        accessPolicy: rules.accessPolicy,
                                                        ownAddresses: rules.ownAddresses,
-                                                       log: { [weak self] message in self?.log(message) }) else {
+                                                       log: { [weak self] message in self?.log(message) },
+                                                       wfcClient: rules.wfcClient) else {
             log("The user-space web forwarder could not be made for \(interface).")
             return
         }
@@ -1562,13 +1584,14 @@ final class GatewayHelper {
                                         // been given another one
                                         ownAddresses: GatewayNetwork.addresses(),
                                         proxyAddresses: armed.proxyAddresses,
-                                        addressV6: cardV6,
+                                        addressV6: armed.wfcClient == nil ? cardV6 : nil,
                                         subnetV6: subnetV6,
                                         // the access policy is kept with the
                                         // rules: the watchdog puts the rules
                                         // back on its own, and a gateway that
                                         // came back without its policy would
                                         // take in the clients it must refuse
+                                        wfcClient: armed.wfcClient,
                                         accessPolicy: armed.accessPolicy)
             what = "rules made again for \(newAddress)"
         case .nothing(let reason):

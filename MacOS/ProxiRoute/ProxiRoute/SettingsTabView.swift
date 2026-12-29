@@ -49,8 +49,15 @@ struct SettingsTabView: View {
                 // network, so it is only of use in its own mode
                 if viewModel.runtimeMode == .server {
                     serverCard
+                    WifiCallingCombinedCard(wloc: viewModel.wloc, wfc: viewModel.wfc) {
+                        viewModel.syncWLoc()
+                        viewModel.syncWfc()
+                    }
                     WLocSettingsCard(wloc: viewModel.wloc) {
                         viewModel.syncWLoc()
+                    }
+                    WfcSettingsCard(wfc: viewModel.wfc) {
+                        viewModel.syncWfc()
                     }
                 }
                 loggingCard

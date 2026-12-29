@@ -394,6 +394,48 @@ check(GatewayNetwork.preferredIPv6([localULA, globalWithoutSecured]) == globalWi
 check(LocalAddresses.preferredIPv6(localCandidates([localULA, globalWithoutSecured])) == globalWithoutSecured.address,
       "the app prefers a global address over a unique local one")
 
+print("the Wi-Fi Calling datagrams:")
+check(IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: 17, destinationPort: 500),
+      "IKE over UDP 500 is a Wi-Fi Calling destination")
+check(IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: 17, destinationPort: 4500),
+      "NAT-T over UDP 4500 is a Wi-Fi Calling destination")
+check(!IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: 6, destinationPort: 4500),
+      "TCP 4500 is not a Wi-Fi Calling destination")
+check(!IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: 17, destinationPort: 443),
+      "QUIC is not a Wi-Fi Calling destination")
+let ePDG = ipv4Packet(source: phoneBytes, destination: publicBytes, protocolNumber: 17,
+                      payload: udpSegment(sourcePort: 50000, destinationPort: 4500,
+                                          checksum: 0),
+                      headerChecksum: 0)
+check(IPv4WebPacketRewriter.rewriteForRedirect(packet: ePDG, redirectAddress: machineBytes,
+                                               redirectPort: 18081) == nil,
+      "a Wi-Fi Calling datagram is not taken for a web packet")
+let rewrittenEPDG = IPv4WebPacketRewriter.rewriteForRedirect(packet: ePDG,
+                                                             redirectAddress: machineBytes,
+                                                             redirectPort: 18081,
+                                                             wifiCalling: true)
+check(rewrittenEPDG != nil, "the Wi-Fi Calling datagram is rewritten")
+if let out = rewrittenEPDG {
+    check(Array(out[12..<16]) == phoneBytes, "the source of the ePDG datagram is kept")
+    check(Array(out[16..<20]) == machineBytes, "the ePDG datagram goes to this machine")
+    check(Int(out[22]) << 8 | Int(out[23]) == 18081, "the ePDG datagram goes to the gateway port")
+    check(out.count == ePDG.count, "the ePDG datagram keeps its length")
+    var segment = Array(out[20..<out.count])
+    segment[6] = 0; segment[7] = 0
+    let expected = IPv4WebPacketRewriter.checksum(source: phoneBytes, destination: machineBytes,
+                                                  segment: segment, protocolNumber: 17)
+    let stored = UInt16(out[26]) << 8 | UInt16(out[27])
+    check(stored == expected && stored != 0, "the UDP checksum of the ePDG datagram is rewritten")
+    var headerBytes = Array(out[0..<20])
+    headerBytes[10] = 0; headerBytes[11] = 0
+    check(UInt16(out[10]) << 8 | UInt16(out[11])
+            == IPv4WebPacketRewriter.headerChecksum(headerBytes),
+          "the IPv4 header checksum of the ePDG datagram is rewritten")
+}
+check(IPv4WebPacketRewriter.rewriteForRedirect(packet: udp, redirectAddress: machineBytes,
+                                               redirectPort: 18081, wifiCalling: true) == nil,
+      "a QUIC packet is not rewritten as a Wi-Fi Calling datagram")
+
 print("the wiring of the helper:")
 let helperSource = source(helperDir + "/GatewayHelper.swift")
 let forwarderSource = source(helperDir + "/GatewayIPv6UserForwarder.swift")
@@ -423,6 +465,12 @@ check(forwarderSource.contains("\"/usr/sbin/ndp\""),
       "the forwarder sets the IPv6 neighbor entry of the client")
 check(forwarderSource.contains("GatewayAccessControl"),
       "the forwarder takes the access policy")
+check(forwarderSource.contains("isWifiCallingDestination"),
+      "the forwarder carries the Wi-Fi Calling datagrams")
+check(forwarderSource.contains("wfcClient"),
+      "the forwarder takes the one Wi-Fi Calling client")
+check(helperSource.contains("wfcClient: rules.wfcClient"),
+      "the helper gives the forwarder the Wi-Fi Calling client")
 check(sysSource.contains("proxiroute_utun_write_family(int fd, int family"),
       "the system layer writes a packet of the family that is named")
 check(sysSource.contains("0x0800"),

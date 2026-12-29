@@ -22,6 +22,7 @@ final class WLocController: ObservableObject {
     private var proxySettings = LocalProxySettings.default
     private var proxyReady = false
     private var activeProxyConfiguration: WLocProxyConfiguration?
+    private var listeningAddress: String?
 
     init() {
         let loaded = WLocSettings.load()
@@ -89,7 +90,24 @@ final class WLocController: ObservableObject {
         return true
     }
 
+    // The address of this Mac on the network changed: the portal URL, the
+    // PAC and profile links point at the old address. Start the portal again
+    // on the new address so that WLOC and WFC keep the same phone network.
+    func networkChanged() {
+        guard isEnabled, proxyReady else { return }
+        let preferred = UserDefaults.standard
+            .string(forKey: GatewayController.interfaceStorageKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let address = WLocNetwork.chooseLANAddress(entries: LocalAddresses.all(),
+                                                          preferredInterface: preferred) else {
+            return
+        }
+        guard address != listeningAddress else { return }
+        start()
+    }
+
     func start() {
+        listeningAddress = nil
         let snapshot = settings.normalized()
         if let problem = snapshot.problem() {
             fail(WLocController.message(for: problem))
@@ -150,6 +168,7 @@ final class WLocController: ObservableObject {
                 portal: portal)
             portalBaseURL = "http://\(proxyEndpoint)"
             fingerprint = material.fingerprint
+            listeningAddress = address
             isRunning = true
             isWorking = false
             status = L10n.t("The WLOC portal is served by the proxy server.")
@@ -163,6 +182,7 @@ final class WLocController: ObservableObject {
 
     func stop() {
         activeProxyConfiguration = nil
+        listeningAddress = nil
         isRunning = false
         isWorking = false
         portalBaseURL = ""
@@ -173,6 +193,7 @@ final class WLocController: ObservableObject {
 
     private func fail(_ message: String) {
         activeProxyConfiguration = nil
+        listeningAddress = nil
         isRunning = false
         isWorking = false
         portalBaseURL = ""

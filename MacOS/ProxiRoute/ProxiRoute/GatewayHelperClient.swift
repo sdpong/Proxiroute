@@ -126,6 +126,17 @@ enum GatewayHelperClient {
                            routerAdvertisement: routerAdvertisement))
     }
 
+    // Turns on only the Wi-Fi Calling redirect of one client in the proxy
+    // server mode.
+    static func enableForWFC(interface: String, redirectPort: Int,
+                             redirectAddress: String? = nil,
+                             clientAddress: String) -> Result {
+        return ask(.enableForWFC(interface: interface,
+                                 redirectPort: redirectPort,
+                                 redirectAddress: redirectAddress,
+                                 clientAddress: clientAddress))
+    }
+
     // Puts the ipv6 Router Advertisement settings in place while the
     // gateway is on, or takes the advertisements back when they are off.
     static func routerAdvertisement(_ settings: GatewayProtocol.RouterAdvertisement) -> Result {

@@ -129,6 +129,9 @@ enum GatewayFilter {
         // them. Nil keeps the rules of the old shape: ipv4 only.
         let addressV6: String?
         let subnetV6: String?
+        // The client whose UDP 500/4500 are redirected in the WFC-only mode
+        // of the proxy server. Nil keeps the full gateway rules.
+        let wfcClient: String?
 
         init(interface: String,
              address: String,
@@ -138,6 +141,7 @@ enum GatewayFilter {
              proxyAddresses: [String] = [],
              addressV6: String? = nil,
              subnetV6: String? = nil,
+             wfcClient: String? = nil,
              accessPolicy: GatewayAccessControl? = nil) {
             self.interface = interface
             self.address = address
@@ -148,6 +152,7 @@ enum GatewayFilter {
             self.accessPolicy = accessPolicy
             self.addressV6 = addressV6
             self.subnetV6 = subnetV6
+            self.wfcClient = wfcClient
         }
 
         // The policy that is really enforced, or nil when the old behaviour is
@@ -230,6 +235,9 @@ enum GatewayFilter {
         // out of the redirect comes first, because the rule that redirects
         // would otherwise catch it too.
         var text: String {
+            if let client = wfcClient {
+                return wfcOnlyText(client: client)
+            }
             var out = ""
 
             // The traffic of this machine is not redirected, or the machine
@@ -518,6 +526,30 @@ enum GatewayFilter {
             if let subnetV6, addressV6 == nil {
                 out += "block drop in quick on \(interface) inet6 from \(subnetV6) to any\n"
             }
+            return out
+        }
+
+        // The rules of the Wi-Fi Calling redirect in the proxy server mode.
+        //
+        // Only the ePDG datagrams of the one client are taken in (UDP 500 and
+        // 4500); the rest of its traffic is forwarded and translated as a
+        // normal client of this machine, without taking over the web or DNS.
+        private func wfcOnlyText(client: String) -> String {
+            var out = ""
+            for own in guardedAddresses(ipv6: false) {
+                out += "no rdr on \(interface) from \(own) to any\n"
+                out += "no nat on \(interface) from \(own) to any\n"
+            }
+            // The traffic meant for this machine is not redirected. The
+            // rule sits before the redirect rules, the same order the full
+            // gateway rules use for the wildcard web rule of the redirect.
+            for own in guardedAddresses(ipv6: false) {
+                out += "no rdr on \(interface) to \(own)\n"
+            }
+            for port in [500, 4500] {
+                out += "rdr pass on \(interface) proto udp from \(client) to ! \(subnet) port \(port) -> \(address) port \(redirectPort)\n"
+            }
+            out += "nat on \(interface) from \(client) to any -> (\(interface))\n"
             return out
         }
     }

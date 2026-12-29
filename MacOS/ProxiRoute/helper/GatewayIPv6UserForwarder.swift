@@ -30,6 +30,9 @@ final class GatewayIPv6UserForwarder {
     private let interface: String
     private let redirectAddress4: [UInt8]
     private let redirectPort: UInt16
+    // The one client whose ePDG datagrams are carried, when the forwarder is
+    // the Wi-Fi Calling one. Nil keeps the web traffic of the gateway.
+    private let wfcClient4: [UInt8]?
     private let subnet4: IPv4WebPacketRewriter.IPv4CIDR
     private let allowedSources4: [IPv4WebPacketRewriter.IPv4CIDR]
     private let deniedSources4: [IPv4WebPacketRewriter.IPv4CIDR]
@@ -68,7 +71,8 @@ final class GatewayIPv6UserForwarder {
           proxyAddresses: [String],
           accessPolicy: GatewayAccessControl?,
           ownAddresses: [String],
-          log: @escaping (String) -> Void) {
+          log: @escaping (String) -> Void,
+          wfcClient: String? = nil) {
         guard !interface.isEmpty,
               redirectPort > 0, redirectPort < 65536,
               let address4 = IPv4WebPacketRewriter.ipv4Bytes(redirectAddressV4),
@@ -88,6 +92,7 @@ final class GatewayIPv6UserForwarder {
         self.redirectAddress4 = address4
         self.redirectPort = UInt16(redirectPort)
         self.subnet4 = subnet4
+        self.wfcClient4 = wfcClient.flatMap { IPv4WebPacketRewriter.ipv4Bytes($0) }
         let sources4 = IPv4WebPacketRewriter.policySourcesV4(subnetV4: subnetV4, policy: accessPolicy)
         self.allowedSources4 = sources4.allowed
         self.deniedSources4 = sources4.denied
@@ -294,19 +299,30 @@ final class GatewayIPv6UserForwarder {
     private func processIPv4(frame: [UInt8]) {
         guard let packet = IPv4WebPacketRewriter.ethernetIPv4Packet(from: frame),
               let addresses = IPv4WebPacketRewriter.addresses(of: packet) else { return }
-        guard IPv4WebPacketRewriter.sourceIsAllowed(addresses.sourceBytes,
-                                                    allowed: allowedSources4,
-                                                    denied: deniedSources4) else { return }
+        if let client = wfcClient4 {
+            // The Wi-Fi Calling forwarder only takes the datagrams of the
+            // one client that the rules name.
+            guard addresses.sourceBytes == client else { return }
+        } else {
+            guard IPv4WebPacketRewriter.sourceIsAllowed(addresses.sourceBytes,
+                                                        allowed: allowedSources4,
+                                                        denied: deniedSources4) else { return }
+        }
         guard IPv4WebPacketRewriter.destinationNeedsUserForwarder(addresses.destinationBytes,
                                                                   subnet: subnet4,
                                                                   ownAddresses: ownAddresses4,
                                                                   proxyAddresses: proxyAddresses4) else { return }
+        let isWifiCalling = wfcClient4 != nil
         guard let info = IPv4WebPacketRewriter.packetInfo(of: packet),
-              IPv4WebPacketRewriter.isWebDestination(protocolNumber: info.protocolNumber,
-                                                     destinationPort: info.destinationPort) else { return }
+              isWifiCalling
+                ? IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: info.protocolNumber,
+                                                                 destinationPort: info.destinationPort)
+                : IPv4WebPacketRewriter.isWebDestination(protocolNumber: info.protocolNumber,
+                                                         destinationPort: info.destinationPort) else { return }
         guard let rewritten = IPv4WebPacketRewriter.rewriteForRedirect(packet: packet,
                                                                        redirectAddress: redirectAddress4,
-                                                                       redirectPort: redirectPort) else { return }
+                                                                       redirectPort: redirectPort,
+                                                                       wifiCalling: isWifiCalling) else { return }
         stateLock.lock()
         let fd = utunFD
         stateLock.unlock()
@@ -324,11 +340,16 @@ final class GatewayIPv6UserForwarder {
         }
         if injectedSources4.insert(addresses.source).inserted {
             let destination = IPv4WebPacketRewriter.ipv4Text(redirectAddress4) ?? "this machine"
-            logHandler("The user-space forwarder carries the IPv4 web traffic of \(addresses.source) to \(destination):\(redirectPort).")
+            if isWifiCalling {
+                logHandler("The user-space forwarder carries the Wi-Fi Calling datagrams of \(addresses.source) to \(destination):\(redirectPort).")
+            } else {
+                logHandler("The user-space forwarder carries the IPv4 web traffic of \(addresses.source) to \(destination):\(redirectPort).")
+            }
         }
     }
 
     private func processIPv6(frame: [UInt8]) {
+        guard wfcClient4 == nil else { return }
         guard let redirectAddress = redirectAddress6, subnet6 != nil else { return }
         guard let packet = IPv6WebPacketRewriter.ethernetIPv6Packet(from: frame),
               let addresses = IPv6WebPacketRewriter.addresses(of: packet) else { return }

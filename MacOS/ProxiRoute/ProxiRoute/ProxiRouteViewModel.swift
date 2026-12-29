@@ -870,6 +870,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // and the configuration profile of the certificate to the phone.
     let wloc = WLocController()
 
+    // The Wi-Fi Calling UDP redirect of the proxy server mode.
+    let wfc = WfcController()
+
     // How many times the app took a list of rules in since it started.
     //
     // It is counted at the places that really take a list in - a profile that
@@ -1252,12 +1255,34 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         localProxyServer.setWLocConfiguration(nil)
     }
 
+    func shutDownWfc() {
+        wfc.update(proxyServer: nil, settings: localProxySettings, proxies: proxyEndpoints())
+    }
+
+    // The proxies of the app as the engine and the Wi-Fi Calling controller
+    // read them.
+    private func proxyEndpoints() -> [ProxyEndpoint] {
+        return proxyConfigs.map { config in
+            ProxyEndpoint(id: config.id, name: config.name, type: config.type,
+                          host: config.host, port: config.port,
+                          username: config.username, password: config.password,
+                          tls: config.tls, auth: config.auth, authLabel: config.authLabel)
+        }
+    }
+
     // The WLOC portal and the interception of the proxy server follow the
     // proxy server mode and the listening proxy server.
     func syncWLoc() {
         let shouldRun = runtimeMode == .server && localProxyRunning
         wloc.updateProxy(settings: localProxySettings, running: shouldRun)
         localProxyServer.setWLocConfiguration(shouldRun ? wloc.proxyConfiguration() : nil)
+    }
+
+    // The Wi-Fi Calling redirect also follows the proxy server mode and the
+    // listening proxy server.
+    func syncWfc() {
+        let server = runtimeMode == .server && localProxyRunning ? localProxyServer : nil
+        wfc.update(proxyServer: server, settings: localProxySettings, proxies: proxyEndpoints())
     }
 
     // The mode is the one switch: the server listens when the mode says so,
@@ -1285,8 +1310,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // The proxy server binds its listener to one of the interfaces of the
     // machine, and it has to know which ones are there.
     func startLocalProxyInterfaceWatch() {
-        InterfaceList.shared.onChange = { list in
+        InterfaceList.shared.onChange = { [weak self] list in
             LocalProxyServer.setInterfaces(list)
+            self?.wloc.networkChanged()
+            self?.wfc.networkChanged()
         }
         // The rules of the filter belong to the machine, and the machine takes
         // its own rules back when the network comes and goes. The rules of the
@@ -1301,6 +1328,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             DNSOverTLS.forgetTheRoad()
             DNSCache.clear()
             self?.gateway.networkChanged()
+            self?.wloc.networkChanged()
+            self?.wfc.networkChanged()
             // The way out of the machine is asked right away: the network has
             // changed, and the machine may be in the dark for a moment - it
             // was in the dark after it woke up on the 22nd of November 2026.
@@ -1350,6 +1379,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     self.localProxyRunning = true
                     self.localProxyStatus = L10n.f("The proxy server listens on %@", address)
                     self.syncWLoc()
+                    self.syncWfc()
                     // the traffic of the clients is shown in the tables of the
                     // window, and the server is the one that has it
                     self.startServerTrafficTimer()
@@ -1357,6 +1387,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     self.localProxyRunning = false
                     self.localProxyStatus = reason
                     self.syncWLoc()
+                    self.syncWfc()
                 }
             }
         }
@@ -1372,6 +1403,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         publishTraffic()
         localProxyStatus = L10n.t("The proxy server is off")
         syncWLoc()
+        syncWfc()
     }
 
     // The traffic of the server is asked for once a second.
