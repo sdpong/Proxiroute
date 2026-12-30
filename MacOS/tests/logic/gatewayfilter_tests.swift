@@ -185,60 +185,57 @@ if let web, let again = line("no rdr on en0 to 192.168.1.134"),
 
 // ---------------------------------------------------------------- wi-fi calling
 //
-// The Wi-Fi Calling rules of the proxy server redirect only the ePDG
-// datagrams (UDP 500 and 4500) of one client. The web and the dns of the
-// client are not taken over and no ipv6 rule is added.
+// In the gateway mode the Wi-Fi Calling datagrams (UDP 500 and 4500) of the
+// one phone are taken into the same gateway data plane as the web. The full
+// gateway rules stay in place: the web and the dns of the clients are still
+// taken over, and the WFC redirect only names the phone.
 let wfcRules = GatewayFilter.Rules(interface: "en0",
                                    address: "192.168.1.134",
                                    subnet: "192.168.1.0/24",
-                                   redirectPort: 18085,
+                                   redirectPort: 18081,
                                    ownAddresses: ["192.168.1.134", "127.0.0.1"],
                                    proxyAddresses: ["203.0.113.10"],
                                    wfcClient: "192.168.1.50")
 let wfcText = wfcRules.text
-let wfcLines = wfcText.components(separatedBy: .newlines).filter { !$0.isEmpty }
-check("the WFC redirect of UDP 500 is written for the client",
-      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.50 to ! 192.168.1.0/24 port 500 -> 192.168.1.134 port 18085"))
-check("the WFC redirect of UDP 4500 is written for the client",
-      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.50 to ! 192.168.1.0/24 port 4500 -> 192.168.1.134 port 18085"))
-check("the WFC client traffic is translated",
-      wfcLines.contains("nat on en0 from 192.168.1.50 to any -> (en0)"))
-check("the WFC rules do not redirect the dns of the client",
-      !wfcText.contains("port 53"))
-check("the WFC rules do not redirect the web of the client",
-      !wfcText.contains("port 80") && !wfcText.contains("port 443") && !wfcText.contains("proto tcp"))
-check("the WFC rules do not take the whole subnet in",
-      !wfcText.contains("from 192.168.1.0/24"))
+check("the WFC redirect of UDP 500 is written for the phone",
+      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.50 to ! 192.168.1.0/24 port 500 -> 192.168.1.134 port 18081"))
+check("the WFC redirect of UDP 4500 is written for the phone",
+      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.50 to ! 192.168.1.0/24 port 4500 -> 192.168.1.134 port 18081"))
+check("the WFC redirect of UDP 500 meant for this machine is written for the phone",
+      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.50 to 192.168.1.134 port 500 -> 192.168.1.134 port 18081"))
+check("the WFC redirect of UDP 4500 meant for this machine is written for the phone",
+      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.50 to 192.168.1.134 port 4500 -> 192.168.1.134 port 18081"))
+check("the gateway web rules stay in place beside the WFC rules",
+      wfcText.contains("port 80") && wfcText.contains("port 443") && wfcText.contains("proto tcp"))
+check("the gateway dns rules stay in place beside the WFC rules",
+      wfcText.contains("port 53"))
+check("the gateway rules still take the whole subnet in",
+      wfcText.contains("from 192.168.1.0/24"))
+check("the WFC rules do not take UDP 500 of the whole subnet",
+      !wfcText.contains("rdr pass on en0 proto udp from 192.168.1.0/24 to ! 192.168.1.0/24 port 500"))
+check("the WFC rules do not take UDP 4500 of the whole subnet",
+      !wfcText.contains("rdr pass on en0 proto udp from 192.168.1.0/24 to ! 192.168.1.0/24 port 4500"))
 check("the WFC rules do not translate the machine itself",
       wfcText.contains("no nat on en0 from 192.168.1.134 to any"))
-check("the WFC rules do not write ipv6 rules",
-      !wfcText.contains("inet6"))
-check("the WFC rules do not drop ipv6 traffic",
-      !wfcText.contains("block drop"))
 check("the WFC rules keep the traffic to the machine out of the redirect",
       wfcText.contains("no rdr on en0 to 192.168.1.134"))
-if let noRedirectOwn = wfcLines.firstIndex(of: "no rdr on en0 to 192.168.1.134"),
-   let redirect500 = wfcLines.firstIndex(where: { $0.contains("port 500 -> 192.168.1.134 port 18085") }),
-   let redirect4500 = wfcLines.firstIndex(where: { $0.contains("port 4500 -> 192.168.1.134 port 18085") }) {
-    check("the WFC no rdr of the machine comes before the redirect of UDP 500",
-          noRedirectOwn < redirect500)
-    check("the WFC no rdr of the machine comes before the redirect of UDP 4500",
-          noRedirectOwn < redirect4500)
-} else {
-    check("the WFC rules name the machine and both ports", false)
-    check("the WFC rules name the machine and both ports", false)
-}
-let wfcRequest = GatewayProtocol.Request.enableForWFC(interface: "en0",
-                                                      redirectPort: 18085,
-                                                      redirectAddress: "192.168.1.134",
-                                                      clientAddress: "192.168.1.50")
+check("the WFC rules keep the full gateway wildcard web rule for QUIC",
+      wfcText.contains("rdr pass on en0 proto udp from 192.168.1.0/24 to ! 192.168.1.0/24 port 443 -> 192.168.1.134 port 18081"))
+check("the WFC rules keep the full gateway wildcard rule for TCP 443",
+      wfcText.contains("rdr pass on en0 proto tcp from 192.168.1.0/24 to ! 192.168.1.0/24 port 443 -> 192.168.1.134 port 18081"))
+check("the WFC rules do not write the old proxy server port",
+      !wfcText.contains("port 18085"))
+let wfcRequest = GatewayProtocol.Request.enable(interface: "en0",
+                                                redirectPort: 18081,
+                                                redirectAddress: "192.168.1.134",
+                                                wfcClient: "192.168.1.50")
 let wfcRequestData = (try? JSONEncoder().encode(wfcRequest)) ?? Data()
 let wfcRequestText = String(decoding: wfcRequestData, as: UTF8.self)
-check("the WFC request names the client and the enable command",
+check("the WFC request names the phone and the enable command",
       wfcRequestText.contains("\"wfcClient\":\"192.168.1.50\"") && wfcRequestText.contains("\"command\":\"enable\""))
 let wfcRequestDecoded = try? JSONDecoder().decode(GatewayProtocol.Request.self, from: wfcRequestData)
 check("the WFC request survives the wire",
-      wfcRequestDecoded == wfcRequest && wfcRequestDecoded?.interface == "en0" && wfcRequestDecoded?.redirectPort == 18085)
+      wfcRequestDecoded == wfcRequest && wfcRequestDecoded?.interface == "en0" && wfcRequestDecoded?.redirectPort == 18081)
 var wfcAnswer = GatewayProtocol.Response.success()
 wfcAnswer.supportsWFC = true
 let wfcAnswerDecoded = try? JSONDecoder().decode(GatewayProtocol.Response.self,

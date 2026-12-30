@@ -31,10 +31,10 @@ struct SettingsTabView: View {
         ScrollView {
             VStack(spacing: 16) {
                 modeCard
-                // The helper of the gateway mode is not needed in the local
-                // mode. It is shown in the gateway and proxy server modes,
-                // where the network service of the app is configured.
-                if viewModel.runtimeMode != .local {
+                // The helper belongs to the gateway mode. The proxy server
+                // mode is a plain IP:port proxy and does not need it; the
+                // virtual PAC proxy runs without it too.
+                if viewModel.runtimeMode == .gateway {
                     helperCard
                 }
                 // the gateway mode has a card of its own: the switch that
@@ -44,21 +44,15 @@ struct SettingsTabView: View {
                 // network. The other modes use the defaults.
                 if viewModel.runtimeMode == .gateway {
                     gatewayCard
+                    WfcSettingsCard(wfc: viewModel.wfc, gateway: viewModel.gateway) {
+                        viewModel.syncWfc()
+                    }
                 }
                 // the proxy server is the service for the clients of the
-                // network, so it is only of use in its own mode
+                // network, so it is only of use in its own mode; WLOC and
+                // WFC live in the virtual PAC proxy and the gateway mode.
                 if viewModel.runtimeMode == .server {
                     serverCard
-                    WifiCallingCombinedCard(wloc: viewModel.wloc, wfc: viewModel.wfc) {
-                        viewModel.syncWLoc()
-                        viewModel.syncWfc()
-                    }
-                    WLocSettingsCard(wloc: viewModel.wloc) {
-                        viewModel.syncWLoc()
-                    }
-                    WfcSettingsCard(wfc: viewModel.wfc) {
-                        viewModel.syncWfc()
-                    }
                 }
                 loggingCard
             }

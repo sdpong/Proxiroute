@@ -117,6 +117,7 @@ if let defaults = UserDefaults(suiteName: suiteName) {
     check(loaded == WLocSettings(), "an empty preference store gives the default settings")
     check(loaded.hosts == WLocProtocol.defaultHosts,
           "the default host list is the WLOC host list")
+    check(loaded.port == 18888, "the default virtual PAC proxy port is 18888")
 
     var changed = WLocSettings()
     changed.enabled = true
@@ -169,6 +170,11 @@ check(badLocation.problem() == .location, "a negative horizontal accuracy is ref
 badLocation = locationSettings
 badLocation.altitude = Double.nan
 check(badLocation.problem() == .location, "a NaN altitude is refused")
+var badPort = locationSettings
+badPort.port = 0
+check(badPort.problem() == .port, "a zero PAC proxy port is refused")
+badPort.port = 65536
+check(badPort.problem() == .port, "a PAC proxy port above 65535 is refused")
 
 let oldSettingsJSON = Data("{\"enabled\":true,\"portalPort\":18082,\"proxyPort\":18083,\"hosts\":[\"gs-loc.apple.com\"]}".utf8)
 if let oldSettings = try? JSONDecoder().decode(WLocSettings.self, from: oldSettingsJSON) {
@@ -176,6 +182,8 @@ if let oldSettings = try? JSONDecoder().decode(WLocSettings.self, from: oldSetti
           "a settings blob without the location fields still decodes")
     check(!oldSettings.rewriteLocation && oldSettings.latitude == 39.9042,
           "the missing location fields get safe defaults")
+    check(oldSettings.port == 18888,
+          "a settings blob without the port field gets the default virtual PAC proxy port")
     check((try? JSONEncoder().encode(oldSettings)) != nil,
           "the decoded settings encode again")
 } else {

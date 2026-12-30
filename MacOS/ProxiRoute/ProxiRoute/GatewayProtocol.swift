@@ -177,11 +177,10 @@ enum GatewayProtocol {
         // resolvers it had. "state" - nothing is to be done, the helper is
         // asked what it knows.
         var resolverMode: String?
-        // The IPv4 address of the client whose Wi-Fi Calling datagrams are
-        // redirected in the proxy server mode. When it is present the helper
-        // only redirects UDP 500 and 4500 of this client and keeps the
-        // forwarding and NAT of its traffic; the web and DNS of the gateway
-        // mode are not taken over.
+        // The IPv4 address of the phone whose Wi-Fi Calling datagrams
+        // (UDP 500/4500) are taken into the gateway rules. When it is
+        // present, UDP 500/4500 of this client are redirected to the same
+        // gateway data plane as the web and go by the rules of the app.
         var wfcClient: String?
 
         // the question of where a connection was going
@@ -202,28 +201,21 @@ enum GatewayProtocol {
                            redirectAddressV6: String? = nil,
                            proxyHosts: [String] = [],
                            accessPolicy: GatewayAccessControl? = nil,
-                           routerAdvertisement: RouterAdvertisement? = nil) -> Request {
+                           routerAdvertisement: RouterAdvertisement? = nil,
+                           wfcClient: String? = nil) -> Request {
             return Request(command: .enable, interface: interface, redirectPort: redirectPort,
                            redirectAddress: redirectAddress,
                            redirectAddressV6: redirectAddressV6,
                            proxyHosts: proxyHosts,
                            accessPolicy: accessPolicy,
-                           routerAdvertisement: routerAdvertisement)
+                           routerAdvertisement: routerAdvertisement,
+                           wfcClient: wfcClient)
         }
 
         // the question of the ipv6 Router Advertisements while the gateway
         // is already on
         static func routerAdvertisement(_ settings: RouterAdvertisement) -> Request {
             return Request(command: .routerAdvertisement, routerAdvertisement: settings)
-        }
-
-        // the question of turning on only the Wi-Fi Calling redirect for one
-        // client in the proxy server mode
-        static func enableForWFC(interface: String, redirectPort: Int,
-                                 redirectAddress: String? = nil,
-                                 clientAddress: String) -> Request {
-            return Request(command: .enable, interface: interface, redirectPort: redirectPort,
-                           redirectAddress: redirectAddress, wfcClient: clientAddress)
         }
 
         // the question of turning the gateway off

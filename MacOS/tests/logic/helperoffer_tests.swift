@@ -205,20 +205,21 @@ let offer = source("HelperOffer.swift")
 check(!settings.isEmpty && !dnsSettings.isEmpty && !offer.isEmpty,
       "the sources of the app are there to be looked at")
 
-// The card of the helper is not behind the gate of the running mode.
-//
-// The gate is the line that shows the card of the gateway, and the card of
-// the helper has to come before it: a card that is inside the gate is a
-// card that a machine in the tunnel mode never sees, and that is the shape
-// the round 97 found.
-if let body = settings.range(of: "var body: some View {"),
-   let gate = settings.range(of: "if viewModel.runtimeMode == .gateway {") {
-    let beforeTheGate = settings[body.upperBound..<gate.lowerBound]
-    check(beforeTheGate.contains("helperCard"),
-          "the card of the helper is not behind the gate of the running mode")
+// The card of the helper belongs to the gateway mode. The proxy server
+// mode is a plain IP:port proxy and does not need the helper; the card is
+// inside a gateway-mode gate, not in the top of the settings body.
+let helperGate = """
+if viewModel.runtimeMode == .gateway {
+                    helperCard
+                }
+"""
+if let body = settings.range(of: "var body: some View {") {
+    let bodyText = String(settings[body.upperBound...])
+    check(bodyText.contains(helperGate),
+          "the card of the helper is only shown in the gateway mode")
 } else {
     check(false,
-          "the card of the helper is not behind the gate of the running mode")
+          "the card of the helper is only shown in the gateway mode")
 }
 
 // The button that installs the helper is in the card of the helper, and it

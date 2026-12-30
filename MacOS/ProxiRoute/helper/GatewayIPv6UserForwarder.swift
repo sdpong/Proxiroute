@@ -299,26 +299,24 @@ final class GatewayIPv6UserForwarder {
     private func processIPv4(frame: [UInt8]) {
         guard let packet = IPv4WebPacketRewriter.ethernetIPv4Packet(from: frame),
               let addresses = IPv4WebPacketRewriter.addresses(of: packet) else { return }
-        if let client = wfcClient4 {
-            // The Wi-Fi Calling forwarder only takes the datagrams of the
-            // one client that the rules name.
-            guard addresses.sourceBytes == client else { return }
-        } else {
-            guard IPv4WebPacketRewriter.sourceIsAllowed(addresses.sourceBytes,
-                                                        allowed: allowedSources4,
-                                                        denied: deniedSources4) else { return }
-        }
+        guard IPv4WebPacketRewriter.sourceIsAllowed(addresses.sourceBytes,
+                                                    allowed: allowedSources4,
+                                                    denied: deniedSources4) else { return }
         guard IPv4WebPacketRewriter.destinationNeedsUserForwarder(addresses.destinationBytes,
                                                                   subnet: subnet4,
                                                                   ownAddresses: ownAddresses4,
                                                                   proxyAddresses: proxyAddresses4) else { return }
-        let isWifiCalling = wfcClient4 != nil
-        guard let info = IPv4WebPacketRewriter.packetInfo(of: packet),
-              isWifiCalling
-                ? IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: info.protocolNumber,
-                                                                 destinationPort: info.destinationPort)
-                : IPv4WebPacketRewriter.isWebDestination(protocolNumber: info.protocolNumber,
+        guard let info = IPv4WebPacketRewriter.packetInfo(of: packet) else { return }
+        let isWifiCalling = IPv4WebPacketRewriter.isWifiCallingDestination(protocolNumber: info.protocolNumber,
+                                                                           destinationPort: info.destinationPort)
+        if isWifiCalling {
+            // The ePDG datagrams are taken only for the one phone whose
+            // address the Wi-Fi Calling rules name.
+            guard let client = wfcClient4, addresses.sourceBytes == client else { return }
+        } else {
+            guard IPv4WebPacketRewriter.isWebDestination(protocolNumber: info.protocolNumber,
                                                          destinationPort: info.destinationPort) else { return }
+        }
         guard let rewritten = IPv4WebPacketRewriter.rewriteForRedirect(packet: packet,
                                                                        redirectAddress: redirectAddress4,
                                                                        redirectPort: redirectPort,
@@ -349,7 +347,6 @@ final class GatewayIPv6UserForwarder {
     }
 
     private func processIPv6(frame: [UInt8]) {
-        guard wfcClient4 == nil else { return }
         guard let redirectAddress = redirectAddress6, subnet6 != nil else { return }
         guard let packet = IPv6WebPacketRewriter.ethernetIPv6Packet(from: frame),
               let addresses = IPv6WebPacketRewriter.addresses(of: packet) else { return }

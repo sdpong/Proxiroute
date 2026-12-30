@@ -755,10 +755,8 @@ final class GatewayHelper {
         } else if let named = network.addressV6 {
             redirectAddressV6 = named
         }
-        if activeWFC != nil {
-            redirectAddressV6 = nil
-        } else if let candidate = redirectAddressV6,
-                  isListening(address: candidate, port: port) == false {
+        if let candidate = redirectAddressV6,
+           isListening(address: candidate, port: port) == false {
             log("Nobody is listening on \(candidate):\(port), so the ipv6 traffic of the clients is dropped.")
             redirectAddressV6 = nil
         }
@@ -860,7 +858,7 @@ final class GatewayHelper {
             // IPv6 network at all.
             _ = startRouterAdvertisementLocked(request.routerAdvertisement)
             // The forwarder carries the web traffic of the gateway and the
-            // Wi-Fi Calling datagrams of the proxy server mode: the filter
+            // Wi-Fi Calling datagrams of the phone: the filter
             // does not fix the transport checksum when it changes the
             // destination address of the wildcard redirect, so the corrected
             // copy is put into the kernel here.
@@ -1584,7 +1582,7 @@ final class GatewayHelper {
                                         // been given another one
                                         ownAddresses: GatewayNetwork.addresses(),
                                         proxyAddresses: armed.proxyAddresses,
-                                        addressV6: armed.wfcClient == nil ? cardV6 : nil,
+                                        addressV6: cardV6,
                                         subnetV6: subnetV6,
                                         // the access policy is kept with the
                                         // rules: the watchdog puts the rules

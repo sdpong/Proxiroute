@@ -119,12 +119,24 @@ enum WLocProxyHTTP {
     }
 }
 
+// The upstream proxy of a WLOC host, as the WLOC tunnel needs it.
+struct WLocUpstreamProxy {
+    let type: String
+    let host: String
+    let port: Int
+}
+
 // What the local proxy server needs to intercept the WLOC HTTPS requests.
 struct WLocProxyConfiguration {
     let hosts: [String]
     let tlsCertificates: [Any]
     let location: WLocLockedLocation?
     let portal: WLocPortalContent
+    // The upstream proxy chosen for a WLOC host, or nil when the request
+    // goes straight out. The local proxy server sets this from its own
+    // "The Way Out" setting, so a forwarded WLOC request follows the same
+    // route as the rest of the traffic of the phone.
+    var upstreamProxy: ((String) -> WLocUpstreamProxy?)? = nil
 }
 
 // Terminates TLS for one CONNECT connection that was accepted by the local
@@ -241,7 +253,22 @@ final class WLocProxyTunnel {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
+        var proxyDictionary: [AnyHashable: Any] = [:]
+        if let endpoint = configuration.upstreamProxy?(host) {
+            switch endpoint.type.lowercased() {
+            case "socks5":
+                proxyDictionary[kCFNetworkProxiesSOCKSEnable as String] = 1
+                proxyDictionary[kCFNetworkProxiesSOCKSProxy as String] = endpoint.host
+                proxyDictionary[kCFNetworkProxiesSOCKSPort as String] = endpoint.port
+            case "http", "https":
+                proxyDictionary[kCFNetworkProxiesHTTPSEnable as String] = 1
+                proxyDictionary[kCFNetworkProxiesHTTPSProxy as String] = endpoint.host
+                proxyDictionary[kCFNetworkProxiesHTTPSPort as String] = endpoint.port
+            default:
+                break
+            }
+        }
+        config.connectionProxyDictionary = proxyDictionary
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 20
         let session = URLSession(configuration: config)

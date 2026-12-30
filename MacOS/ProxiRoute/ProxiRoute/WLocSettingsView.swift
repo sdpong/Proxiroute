@@ -19,7 +19,7 @@ struct WLocSettingsCard: View {
     }
 
     var body: some View {
-        SettingsCard(icon: "location.circle", title: L10n.t("Wi-Fi Calling Location (WLOC)")) {
+        SettingsCard(icon: "location.circle", title: L10n.t("Virtual PAC Proxy (WLOC)")) {
             Form {
                 statusSection
                 pacSection
@@ -44,7 +44,7 @@ struct WLocSettingsCard: View {
 
     private var statusSection: some View {
         Section {
-            Toggle(L10n.t("Enable WLOC Portal"), isOn: Binding(
+            Toggle(L10n.t("Enable Virtual PAC Proxy"), isOn: Binding(
                 get: { wloc.isEnabled },
                 set: {
                     wloc.setEnabled($0)
@@ -80,12 +80,20 @@ struct WLocSettingsCard: View {
         } header: {
             Text(L10n.t("Local Portal"))
         } footer: {
-            Text(L10n.t("The portal listens on the LAN IPv4 address of this Mac and serves only the PAC, the root CA and its configuration profile."))
+            Text(L10n.t("The virtual PAC proxy listens on its own port on this Mac and serves only the PAC, the root CA and its configuration profile. It works in every running mode and does not use the proxy server."))
         }
     }
 
     private var pacSection: some View {
         Section {
+            HStack {
+                Text(L10n.t("PAC Proxy Port"))
+                Spacer()
+                TextField("", value: $draft.port, format: .number)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 130)
+            }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text(L10n.t("WLOC Hosts"))
                 TextField("", text: $hostsText)
@@ -102,14 +110,14 @@ struct WLocSettingsCard: View {
                     }
             }
 
-            Text(L10n.t("The PAC sends the WLOC hosts to the local proxy server, with DIRECT as fallback. The proxy server must speak HTTP and have authentication off so the phone can use the PAC automatically."))
+            Text(L10n.t("The PAC sends the WLOC hosts to the virtual PAC proxy, with DIRECT as fallback. The virtual PAC proxy speaks HTTP without authentication so the phone can use the PAC automatically."))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } header: {
             Text(L10n.t("PAC and Proxy"))
         } footer: {
-            Text(L10n.t("The phone downloads the PAC from the portal port; the PAC uses the listen address and port of the proxy server. Host names are separated by commas, semicolons or spaces."))
+            Text(L10n.t("The phone downloads the PAC from the virtual PAC proxy port; the PAC uses the LAN IPv4 address of this Mac and the port above. Host names are separated by commas, semicolons or spaces."))
         }
     }
 

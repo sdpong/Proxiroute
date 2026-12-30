@@ -274,6 +274,11 @@ struct ContentView: View {
             TabButton(title: L10n.t("Options"), isSelected: selectedTab == 4) {
                 selectedTab = 4
             }
+            // The virtual PAC proxy: the iPhone automatic proxy and the WLOC
+            // portal. It has a listener of its own and runs in every mode.
+            TabButton(title: L10n.t("Virtual PAC Proxy"), isSelected: selectedTab == 5) {
+                selectedTab = 5
+            }
             // WP13b: the door to the temporary manual override. It is a sheet
             // and not a tab: it is an action on the rules of the moment, not
             // a page of the app.
@@ -318,6 +323,8 @@ struct ContentView: View {
                 SettingsTabView(viewModel: viewModel)
             case 4:
                 OptionsTabView(viewModel: viewModel)
+            case 5:
+                VirtualPacProxyView(viewModel: viewModel)
             default:
                 ActivityLogsView(
                     logs: filteredActivityLogs,

@@ -1113,6 +1113,27 @@ nonisolated enum L10n {
         "Only one of WLOC and Wi-Fi Calling is enabled. Turn both on for carriers that require them together.": "当前仅启用了 WLOC 和 Wi-Fi 通话中的一项。若运营商要求两者同时激活，请同时开启两项。",
         "Both Together": "同时启用",
         "Some carriers require WLOC and Wi-Fi Calling to be active together. Turn both on here, then set the phone IPv4 gateway to this Mac, keep the phone DNS on the router or a public resolver, and set its HTTP proxy to the PAC URL above. The proxy server must speak HTTP with authentication off for the PAC, and use a SOCKS5 proxy in The Way Out for UDP 500 and 4500.": "部分运营商要求 WLOC 与 Wi-Fi 通话同时激活。请在此同时开启两项，然后将手机 IPv4 网关设为这台 Mac，保持手机 DNS 指向路由器或公共 DNS，并将手机 HTTP 代理设为上面的 PAC URL。代理服务器必须支持 HTTP 且关闭认证以提供 PAC，同时在“流量走向”中选择 SOCKS5 代理以承载 UDP 500 和 4500。",
+        // Virtual PAC proxy and gateway Wi-Fi Calling
+        "Virtual PAC Proxy": "虚拟PAC代理",
+        "Virtual PAC Proxy (WLOC)": "虚拟PAC代理（WLOC）",
+        "Enable Virtual PAC Proxy": "启用虚拟PAC代理",
+        "PAC Proxy Port": "PAC 代理端口",
+        "Currently only for iPhone terminals. On the iPhone, set the Wi-Fi HTTP proxy to Automatic and enter the PAC URL below, then install and trust the root CA profile. Other terminals are not supported yet.": "目前仅对 iPhone 终端有效。请在 iPhone 的 Wi-Fi 设置中将 HTTP 代理设为自动并填写下方 PAC URL，然后安装并信任根证书描述文件；暂不支持其他终端。",
+        "The virtual PAC proxy listens on its own port on this Mac and serves only the PAC, the root CA and its configuration profile. It works in every running mode and does not use the proxy server.": "虚拟PAC代理使用本机独立端口监听，仅提供 PAC、根证书及其描述文件。它在所有运行模式下均可工作，不依赖代理服务器。",
+        "The PAC sends the WLOC hosts to the virtual PAC proxy, with DIRECT as fallback. The virtual PAC proxy speaks HTTP without authentication so the phone can use the PAC automatically.": "PAC 会把 WLOC 主机名指向虚拟PAC代理，失败时回退到 DIRECT。虚拟PAC代理支持 HTTP 且无需认证，手机可以自动使用该 PAC。",
+        "The phone downloads the PAC from the virtual PAC proxy port; the PAC uses the LAN IPv4 address of this Mac and the port above. Host names are separated by commas, semicolons or spaces.": "手机会从虚拟PAC代理端口下载 PAC；PAC 使用这台 Mac 的局域网 IPv4 地址和上方填写的端口。主机名可用逗号、分号或空格分隔。",
+        "The virtual PAC proxy is not running.": "虚拟PAC代理未在运行。",
+        "The WLOC portal is served by the virtual PAC proxy.": "WLOC 门户由虚拟PAC代理提供。",
+        "The PAC proxy port must be between 1 and 65535.": "PAC 代理端口必须在 1 到 65535 之间。",
+        "The port %@ is in use by the proxy server. Choose another port for the virtual PAC proxy.": "端口 %@ 正被代理服务器使用，请为虚拟PAC代理选择其他端口。",
+        "Wi-Fi Calling (WFC)": "Wi-Fi 通话（WFC）",
+        "Also Enable WFC": "同时开启 WFC",
+        "Only switches the WFC setting on or off. The WFC phone address and detailed settings are in Settings > Gateway mode; WFC takes effect only when the gateway mode is running.": "这里只负责联动开关 WFC；WFC 的手机 IP 地址和详细设置位于「设置 → 网关」模式中，且仅当网关模式运行时生效。",
+        "WFC takes effect only in the gateway mode.": "WFC 仅在网关模式下生效。",
+        "Wi-Fi Calling (Gateway)": "Wi-Fi 通话（网关模式）",
+        "Enable Wi-Fi Calling Forwarding": "启用 Wi-Fi 通话转发",
+        "Takes effect in the gateway mode. Turn the gateway mode on for this phone's Wi-Fi Calling traffic to be carried.": "需在网关模式下生效。请开启网关模式，以便承载这台手机的 Wi-Fi 通话流量。",
+        "In the gateway mode the UDP 500 and 4500 datagrams of this phone are taken in by the gateway rules and go by the rules of the app to the upstream. No separate listening port is used. The phone must use this Mac as its IPv4 gateway.": "在网关模式下，这台手机的 UDP 500 和 4500 报文会由网关规则接管，并按照应用规则转发到上游，不再使用独立监听端口。手机需将这台 Mac 设为 IPv4 网关。",
     ]
 }
 

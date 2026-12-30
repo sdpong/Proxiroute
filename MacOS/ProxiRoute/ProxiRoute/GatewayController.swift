@@ -194,6 +194,11 @@ final class GatewayController: ObservableObject {
     // changed.
     private(set) var routerAdvertisement = GatewayRouterAdvertisementStore.load()
 
+    // The phone whose Wi-Fi Calling datagrams (UDP 500/4500) go through the
+    // gateway rules, or nil when Wi-Fi Calling is off. The app supplies it
+    // when the rules are put in place.
+    var wifiCallingClientProvider: (() -> String?)?
+
     // The proxies that the helper has taken in.
     //
     // The filter of the machine has to leave the traffic to those proxies
@@ -431,6 +436,24 @@ final class GatewayController: ObservableObject {
             // is worse than a gateway that is off.
             log("The access control policy could not be put in place; the gateway is turned off", level: "ERROR")
             isEnabled = false
+        }
+    }
+
+    // The Wi-Fi Calling setting of the app changed.
+    //
+    // When the gateway is on, the rules of the filter are put in place again
+    // at once so the ePDG datagrams of the phone come in or stay outside the
+    // gateway. The provider above supplies the phone address of the moment.
+    func wifiCallingChanged() {
+        guard isEnabled else { return }
+        guard localGatewayIsUp else {
+            apply()
+            return
+        }
+        lastReapply = Date.distantPast
+        rulesDistrustedUntil = Date.distantPast
+        if !reapplyRules() {
+            log("The Wi-Fi Calling rules could not be put in place; the gateway keeps the rules it had", level: "ERROR")
         }
     }
 
@@ -875,11 +898,14 @@ final class GatewayController: ObservableObject {
         // question that was made and whose answer was lost leaves the rules
         // of the filter in the machine, and nobody knows it.
         theFilterMayStillHaveTheRules = true
+        let wfcClient = wifiCallingClientProvider?()?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let result = GatewayHelperClient.enable(interface: name, redirectPort: GatewayDataPlane.redirectPort,
                                                 redirectAddress: redirectAddress,
                                                 redirectAddressV6: dataPlane.boundAddressV6,
                                                 proxyHosts: proxyHosts,
                                                 routerAdvertisement: routerAdvertisement,
+                                                wfcClient: wfcClient.isEmpty ? nil : wfcClient,
                                                 accessPolicy: accessPolicy)
         // WP14: the app waits on an ipv6 address of the card, and a helper
         // that does not speak the ipv6 language would leave the ipv6 traffic

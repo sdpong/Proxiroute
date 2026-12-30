@@ -4,14 +4,16 @@ import Foundation
 enum WLocSettingsProblem: Equatable {
     case hosts
     case location
+    case port
 }
 
-// The settings of the WLOC portal and the location rewrite.
+// The settings of the virtual PAC proxy and the WLOC location rewrite.
 //
-// The portal shares the listening address and port of the proxy server, so
-// there is no port of its own here.
+// The virtual PAC proxy has a listener of its own, so it can run beside the
+// proxy server and the gateway mode.
 struct WLocSettings: Codable, Equatable {
     var enabled: Bool = false
+    var port: Int = 18888
     var hosts: [String] = WLocProtocol.defaultHosts
     var rewriteLocation: Bool = false
     var latitude: Double = 39.9042
@@ -24,6 +26,7 @@ struct WLocSettings: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case enabled
+        case port
         case hosts
         case rewriteLocation
         case latitude
@@ -38,6 +41,7 @@ struct WLocSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 18888
         hosts = try container.decodeIfPresent([String].self, forKey: .hosts) ?? WLocProtocol.defaultHosts
         rewriteLocation = try container.decodeIfPresent(Bool.self, forKey: .rewriteLocation) ?? false
         latitude = try container.decodeIfPresent(Double.self, forKey: .latitude) ?? 39.9042
@@ -50,6 +54,7 @@ struct WLocSettings: Codable, Equatable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(enabled, forKey: .enabled)
+        try container.encode(port, forKey: .port)
         try container.encode(hosts, forKey: .hosts)
         try container.encode(rewriteLocation, forKey: .rewriteLocation)
         try container.encode(latitude, forKey: .latitude)
@@ -87,6 +92,7 @@ struct WLocSettings: Codable, Equatable {
               altitude.isFinite, horizontalAccuracy >= 0, verticalAccuracy >= 0 else {
             return .location
         }
+        guard (1...65535).contains(port) else { return .port }
         return nil
     }
 

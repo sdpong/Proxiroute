@@ -92,8 +92,25 @@ final class LocalProxyServer {
     private var wlocConfiguration: WLocProxyConfiguration?
 
     func setWLocConfiguration(_ configuration: WLocProxyConfiguration?) {
+        // The forwarded WLOC requests take the same way out as the other
+        // traffic of the phone: the upstream proxy of the server settings.
+        var prepared = configuration
+        if prepared != nil {
+            prepared?.upstreamProxy = { [weak self] host in
+                guard let self else { return nil }
+                let target = FlowTarget(host: host, port: 443, transport: .tcp)
+                switch self.upstreamChoice(for: target, peer: "") {
+                case .proxy(let endpoint):
+                    return WLocUpstreamProxy(type: endpoint.type,
+                                             host: endpoint.host,
+                                             port: endpoint.port)
+                case .direct, .blocked, .chain:
+                    return nil
+                }
+            }
+        }
         wlocLock.lock()
-        wlocConfiguration = configuration
+        wlocConfiguration = prepared
         wlocLock.unlock()
     }
 

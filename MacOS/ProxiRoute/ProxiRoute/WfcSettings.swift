@@ -4,7 +4,7 @@ enum WfcSettingsProblem: Equatable {
     case clientAddress
 }
 
-// The settings of the Wi-Fi Calling redirect in the proxy server mode.
+// The settings of Wi-Fi Calling in the gateway mode.
 struct WfcSettings: Codable, Equatable {
     var enabled: Bool = false
     var clientAddress: String = ""

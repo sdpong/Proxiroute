@@ -1,12 +1,11 @@
 import Foundation
 import Combine
 
-// The WLOC portal of this Mac.
+// The WLOC portal of the virtual PAC proxy.
 //
-// The portal shares the listening address and port of the local proxy server:
-// the proxy server serves the PAC file, the root CA and the profile, and also
-// intercepts the WLOC CONNECT requests. The WLOC feature only runs in the
-// proxy server mode.
+// The virtual PAC proxy is a listener of its own: it serves the PAC file,
+// the root CA and the profile, and intercepts the WLOC CONNECT requests. It
+// runs in every mode and does not depend on the proxy server.
 @MainActor
 final class WLocController: ObservableObject {
 
@@ -60,7 +59,7 @@ final class WLocController: ObservableObject {
             if proxyReady {
                 start()
             } else {
-                status = L10n.t("The proxy server is not running.")
+                status = L10n.t("The virtual PAC proxy is not running.")
             }
         } else {
             stop()
@@ -82,7 +81,7 @@ final class WLocController: ObservableObject {
             if proxyReady {
                 start()
             } else {
-                status = L10n.t("The proxy server is not running.")
+                status = L10n.t("The virtual PAC proxy is not running.")
             }
         } else {
             stop()
@@ -114,7 +113,7 @@ final class WLocController: ObservableObject {
             return
         }
         guard proxyReady else {
-            fail(L10n.t("The proxy server is not running."))
+            fail(L10n.t("The virtual PAC proxy is not running."))
             return
         }
         guard proxySettings.protocolMode.speaksHTTP else {
@@ -171,7 +170,7 @@ final class WLocController: ObservableObject {
             listeningAddress = address
             isRunning = true
             isWorking = false
-            status = L10n.t("The WLOC portal is served by the proxy server.")
+            status = L10n.t("The WLOC portal is served by the virtual PAC proxy.")
             AppLog.write("The WLOC portal is served on \(proxyEndpoint) [\(material.fingerprint)]")
         } catch let error as WLocCertificateError {
             fail(L10n.f("The certificates could not be prepared: %@", error.message))
@@ -189,6 +188,12 @@ final class WLocController: ObservableObject {
         fingerprint = ""
         status = L10n.t("The WLOC portal is stopped.")
         AppLog.write("The WLOC portal stopped")
+    }
+
+    // The virtual PAC proxy of the app could not listen or stopped. The
+    // window shows the reason in the card of the WLOC portal.
+    func reportServerFailure(_ message: String) {
+        fail(message)
     }
 
     private func fail(_ message: String) {
@@ -223,6 +228,8 @@ final class WLocController: ObservableObject {
             return L10n.t("At least one valid WLOC host name is required.")
         case .location:
             return L10n.t("The latitude and longitude must be between -90/90 and -180/180, and the accuracy values must be zero or more.")
+        case .port:
+            return L10n.t("The PAC proxy port must be between 1 and 65535.")
         }
     }
 }
