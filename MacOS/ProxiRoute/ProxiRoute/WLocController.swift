@@ -3,9 +3,10 @@ import Combine
 
 // The WLOC portal of the virtual PAC proxy.
 //
-// The virtual PAC proxy is a listener of its own: it serves the PAC file,
-// the root CA and the profile, and intercepts the WLOC CONNECT requests. It
-// runs in every mode and does not depend on the proxy server.
+// The virtual PAC proxy is a listener of its own: it serves only the PAC
+// file and a status page. The Reloc2 relay is a child process on this Mac and
+// intercepts the WLOC requests of the phone. It runs in every mode and does
+// not depend on the proxy server.
 @MainActor
 final class WLocController: ObservableObject {
 
@@ -14,40 +15,55 @@ final class WLocController: ObservableObject {
     @Published private(set) var isWorking = false
     @Published private(set) var status = ""
     @Published private(set) var portalBaseURL = ""
-    @Published private(set) var fingerprint = ""
+    @Published private(set) var relayAddress = ""
     @Published private(set) var settings: WLocSettings
 
-    private let store = WLocCertificateStore()
+    private let engine = WLocRelocEngine()
     private var proxySettings = LocalProxySettings.default
     private var proxyReady = false
-    private var activeProxyConfiguration: WLocProxyConfiguration?
     private var listeningAddress: String?
+    private var portalContentStorage: WLocPortalContent?
+    private var activeRelayKey: RelayKey?
+    private var targetApplyGeneration = 0
+    private var hasAppliedTarget = false
+    private var appliedTarget: WLocRelocTarget?
+
+    private struct RelayKey: Equatable {
+        let lanIP: String
+        let relayPort: Int
+    }
 
     init() {
         let loaded = WLocSettings.load()
         settings = loaded
         isEnabled = loaded.enabled
+        engine.logHandler = { message, level in
+            AppLog.write("[Reloc2] \(message)", level: level)
+        }
+        engine.stateHandler = { [weak self] state in
+            self?.relayStateChanged(state)
+        }
     }
 
-    // Called by the view model when the proxy server starts, stops or changes
-    // its settings. The portal follows the proxy server and the running mode.
+    // Called by the view model when the virtual PAC server starts, stops or
+    // changes its settings. The portal serves the PAC file and the relay
+    // follows the WLOC settings.
     func updateProxy(settings newSettings: LocalProxySettings, running: Bool) {
-        let changed = newSettings != proxySettings
         proxySettings = newSettings
         proxyReady = running
         if !running {
-            if isRunning || isWorking { stop() }
+            stopAll(status: isEnabled ? L10n.t("The virtual PAC proxy is not running.") : L10n.t("WLOC is off."))
             return
         }
-        if isEnabled {
-            if changed || !isRunning { start() }
-        } else if isRunning {
-            stop()
+        guard isEnabled else {
+            stopAll(status: L10n.t("WLOC is off."))
+            return
         }
+        start()
     }
 
-    func proxyConfiguration() -> WLocProxyConfiguration? {
-        return isRunning ? activeProxyConfiguration : nil
+    func portalContent() -> WLocPortalContent? {
+        return portalContentStorage
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -89,24 +105,17 @@ final class WLocController: ObservableObject {
         return true
     }
 
-    // The address of this Mac on the network changed: the portal URL, the
-    // PAC and profile links point at the old address. Start the portal again
-    // on the new address so that WLOC and WFC keep the same phone network.
+    // The address of this Mac on the network changed: the portal URL, the PAC
+    // and the relay address point at the old address. Start the portal and
+    // the relay again on the new address.
     func networkChanged() {
         guard isEnabled, proxyReady else { return }
-        let preferred = UserDefaults.standard
-            .string(forKey: GatewayController.interfaceStorageKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let address = WLocNetwork.chooseLANAddress(entries: LocalAddresses.all(),
-                                                          preferredInterface: preferred) else {
-            return
-        }
+        guard let address = chooseLANAddress() else { return }
         guard address != listeningAddress else { return }
         start()
     }
 
     func start() {
-        listeningAddress = nil
         let snapshot = settings.normalized()
         if let problem = snapshot.problem() {
             fail(WLocController.message(for: problem))
@@ -116,77 +125,40 @@ final class WLocController: ObservableObject {
             fail(L10n.t("The virtual PAC proxy is not running."))
             return
         }
-        guard proxySettings.protocolMode.speaksHTTP else {
-            fail(L10n.t("The proxy server must speak HTTP for the phone to use the PAC file."))
+        guard let address = chooseLANAddress() else {
+            fail(L10n.t("No usable LAN IPv4 address was found. Connect this Mac to the network the phone uses."))
             return
         }
-        guard proxySettings.accessControl.authentication.mode == .none else {
-            fail(L10n.t("Turn off proxy server authentication before using the WLOC PAC; the automatic proxy of the phone cannot answer the 407 challenge."))
+        guard let pac = WLocProtocol.pacScript(proxyHost: address,
+                                               proxyPort: snapshot.relocPort,
+                                               hosts: snapshot.hosts) else {
+            fail(L10n.t("The PAC script could not be generated from the WLOC host list."))
             return
         }
-
-        activeProxyConfiguration = nil
-        isRunning = false
-        isWorking = true
-        portalBaseURL = ""
-        fingerprint = ""
-        status = L10n.t("Starting the WLOC portal…")
-
-        let preferred = UserDefaults.standard
-            .string(forKey: GatewayController.interfaceStorageKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        do {
-            let material = try store.ensureCertificates(hosts: snapshot.hosts)
-            let tlsChain = try store.loadTLSIdentityChain()
-            guard let address = WLocNetwork.chooseLANAddress(entries: LocalAddresses.all(),
-                                                              preferredInterface: preferred) else {
-                fail(L10n.t("No usable LAN IPv4 address was found. Connect this Mac to the network the phone uses."))
-                return
-            }
-            guard let proxyHost = resolvedProxyHost(lanAddress: address) else {
-                fail(L10n.t("The proxy server listens on an address the phone cannot reach."))
-                return
-            }
-            let proxyEndpoint = "\(proxyHost):\(proxySettings.port)"
-            guard let pac = WLocProtocol.pacScript(proxyHost: proxyHost,
-                                                   proxyPort: proxySettings.port,
-                                                   hosts: snapshot.hosts) else {
-                fail(L10n.t("The PAC script could not be generated from the WLOC host list."))
-                return
-            }
-            let portal = WLocPortalContent(
-                pac: Data(pac.utf8),
-                mobileConfig: material.mobileConfig,
-                certificate: material.rootCertificateDER,
-                fingerprint: material.fingerprint,
-                port: proxySettings.port)
-            activeProxyConfiguration = WLocProxyConfiguration(
-                hosts: snapshot.hosts,
-                tlsCertificates: tlsChain,
-                location: snapshot.lockedLocation(),
-                portal: portal)
-            portalBaseURL = "http://\(proxyEndpoint)"
-            fingerprint = material.fingerprint
-            listeningAddress = address
-            isRunning = true
-            isWorking = false
-            status = L10n.t("The WLOC portal is served by the virtual PAC proxy.")
-            AppLog.write("The WLOC portal is served on \(proxyEndpoint) [\(material.fingerprint)]")
-        } catch let error as WLocCertificateError {
-            fail(L10n.f("The certificates could not be prepared: %@", error.message))
-        } catch {
-            fail(L10n.f("The certificates could not be prepared: %@", error.localizedDescription))
+        listeningAddress = address
+        let relay = "\(address):\(snapshot.relocPort)"
+        portalBaseURL = "http://\(address):\(snapshot.port)"
+        relayAddress = relay
+        portalContentStorage = WLocPortalContent(pac: Data(pac.utf8),
+                                                 portalPort: snapshot.port,
+                                                 relayAddress: relay)
+        let key = RelayKey(lanIP: address, relayPort: snapshot.relocPort)
+        if activeRelayKey != key || !engineIsActive {
+            activeRelayKey = key
+            hasAppliedTarget = false
+            appliedTarget = nil
+            targetApplyGeneration += 1
+            isRunning = false
+            isWorking = true
+            status = L10n.t("Starting the Reloc2 WLOC relay…")
+            engine.start(lanIP: address, proxyPort: snapshot.relocPort)
+        } else {
+            applyCurrentTarget()
         }
     }
 
     func stop() {
-        activeProxyConfiguration = nil
-        listeningAddress = nil
-        isRunning = false
-        isWorking = false
-        portalBaseURL = ""
-        fingerprint = ""
-        status = L10n.t("The WLOC portal is stopped.")
+        stopAll(status: L10n.t("The WLOC portal is stopped."))
         AppLog.write("The WLOC portal stopped")
     }
 
@@ -196,30 +168,115 @@ final class WLocController: ObservableObject {
         fail(message)
     }
 
-    private func fail(_ message: String) {
-        activeProxyConfiguration = nil
+    // MARK: - the relay
+
+    private var engineIsActive: Bool {
+        switch engine.state {
+        case .starting, .running:
+            return true
+        case .stopped, .failed:
+            return false
+        }
+    }
+
+    private func relayStateChanged(_ state: WLocRelocState) {
+        switch state {
+        case .stopped:
+            hasAppliedTarget = false
+            appliedTarget = nil
+            isRunning = false
+            isWorking = false
+            if isEnabled, proxyReady {
+                status = L10n.t("The Reloc2 WLOC relay is stopped.")
+            }
+        case .starting:
+            hasAppliedTarget = false
+            appliedTarget = nil
+            isRunning = false
+            isWorking = true
+            status = L10n.t("Starting the Reloc2 WLOC relay…")
+        case .running:
+            hasAppliedTarget = false
+            appliedTarget = nil
+            isWorking = false
+            isRunning = true
+            status = runningStatusText()
+            applyCurrentTarget()
+        case .failed(let message):
+            hasAppliedTarget = false
+            appliedTarget = nil
+            isWorking = false
+            isRunning = false
+            status = L10n.f("The Reloc2 WLOC relay could not start: %@", message)
+            AppLog.write("The Reloc2 WLOC relay could not start: \(message)", level: "ERROR")
+        }
+    }
+
+    private func runningStatusText() -> String {
+        return L10n.f("The Reloc2 WLOC relay listens on %@.", relayAddress)
+    }
+
+    private func applyCurrentTarget() {
+        guard engine.state == .running else { return }
+        let target = settings.normalized().relocTarget()
+        if hasAppliedTarget, appliedTarget == target { return }
+        hasAppliedTarget = true
+        appliedTarget = target
+        targetApplyGeneration += 1
+        let generation = targetApplyGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.engine.apply(target)
+            guard self.targetApplyGeneration == generation else { return }
+            if ok {
+                if self.isRunning {
+                    self.status = self.runningStatusText()
+                }
+            } else {
+                self.hasAppliedTarget = false
+                self.appliedTarget = nil
+                self.status = L10n.t("The WLOC coordinates could not be applied to Reloc2.")
+                AppLog.write("The WLOC coordinates could not be applied to Reloc2", level: "ERROR")
+            }
+        }
+    }
+
+    private func stopAll(status newStatus: String) {
+        targetApplyGeneration += 1
+        hasAppliedTarget = false
+        appliedTarget = nil
+        engine.stop()
+        activeRelayKey = nil
+        portalContentStorage = nil
+        portalBaseURL = ""
+        relayAddress = ""
         listeningAddress = nil
         isRunning = false
         isWorking = false
-        portalBaseURL = ""
-        fingerprint = ""
-        status = message
-        AppLog.write("The WLOC portal did not start: \(message)", level: "ERROR")
+        status = newStatus
     }
 
-    private func resolvedProxyHost(lanAddress: String) -> String? {
-        let listen = proxySettings.listenAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        if listen.isEmpty || listen == "::" || listen == "0.0.0.0" {
-            return lanAddress
-        }
-        if listen == "127.0.0.1" || listen == "::1" {
-            return nil
-        }
-        guard let entry = LocalAddresses.all().first(where: { $0.address == listen }),
-              WLocNetwork.isEligible(entry) else {
-            return nil
-        }
-        return listen
+    private func fail(_ message: String) {
+        targetApplyGeneration += 1
+        hasAppliedTarget = false
+        appliedTarget = nil
+        engine.stop()
+        activeRelayKey = nil
+        portalContentStorage = nil
+        portalBaseURL = ""
+        relayAddress = ""
+        isRunning = false
+        isWorking = false
+        status = message
+        AppLog.write(message, level: "ERROR")
+    }
+
+    private func chooseLANAddress() -> String? {
+        let preferred = UserDefaults.standard
+            .string(forKey: GatewayController.interfaceStorageKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return WLocNetwork.chooseLANAddress(entries: LocalAddresses.all(),
+                                            preferredInterface: preferred)
     }
 
     private static func message(for problem: WLocSettingsProblem) -> String {
@@ -229,7 +286,11 @@ final class WLocController: ObservableObject {
         case .location:
             return L10n.t("The latitude and longitude must be between -90/90 and -180/180, and the accuracy values must be zero or more.")
         case .port:
-            return L10n.t("The PAC proxy port must be between 1 and 65535.")
+            return L10n.t("The PAC portal port and the Reloc2 proxy port must be between 1 and 65535.")
+        case .portConflict:
+            return L10n.t("The PAC portal port and the Reloc2 proxy port must be different.")
+        case .radius:
+            return L10n.t("The random radius must be zero or more.")
         }
     }
 }

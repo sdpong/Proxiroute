@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import Foundation
 
-// The settings card of the WLOC local portal.
+// The settings card of the WLOC portal and the Reloc2 relay.
 struct WLocSettingsCard: View {
     @ObservedObject private var loc = LocalizationManager.shared
     @ObservedObject var wloc: WLocController
@@ -56,7 +56,7 @@ struct WLocSettingsCard: View {
                 Text(L10n.t("State"))
                 Spacer()
                 Text(stateText)
-                    .foregroundColor(wloc.isRunning ? .green : .secondary)
+                    .foregroundColor(wloc.isRunning ? .green : (wloc.isWorking ? .orange : .secondary))
             }
 
             if !wloc.status.isEmpty {
@@ -66,30 +66,37 @@ struct WLocSettingsCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if !wloc.fingerprint.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.t("Root CA SHA-256"))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text(wloc.fingerprint)
+            if !wloc.relayAddress.isEmpty {
+                HStack {
+                    Text(L10n.t("Reloc2 Proxy"))
+                    Spacer()
+                    Text(wloc.relayAddress)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(.secondary)
                 }
             }
         } header: {
             Text(L10n.t("Local Portal"))
         } footer: {
-            Text(L10n.t("The virtual PAC proxy listens on its own port on this Mac and serves only the PAC, the root CA and its configuration profile. It works in every running mode and does not use the proxy server."))
+            Text(L10n.t("The Reloc2 relay runs on this Mac and intercepts the WLOC requests. The virtual PAC proxy serves only the PAC file and works in every running mode."))
         }
     }
 
     private var pacSection: some View {
         Section {
             HStack {
-                Text(L10n.t("PAC Proxy Port"))
+                Text(L10n.t("PAC Portal Port"))
                 Spacer()
                 TextField("", value: $draft.port, format: .number)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 130)
+            }
+
+            HStack {
+                Text(L10n.t("Reloc2 Proxy Port"))
+                Spacer()
+                TextField("", value: $draft.relocPort, format: .number)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 130)
             }
@@ -101,7 +108,7 @@ struct WLocSettingsCard: View {
                     .font(.body.monospaced())
                     .overlay(alignment: .leading) {
                         if hostsText.isEmpty {
-                            Text("gs-loc.apple.com, gs-loc-cn.apple.com, gsp-ssl.ls.apple.com")
+                            Text("gs-loc.apple.com, gs-loc-cn.apple.com, gsp-ssl.ls.apple.com, bluedot.is.autonavi.com, bluedot.is.autonavi.com.gds.alibabadns.com")
                                 .font(.body.monospaced())
                                 .foregroundColor(.secondary)
                                 .padding(.leading, 6)
@@ -110,14 +117,14 @@ struct WLocSettingsCard: View {
                     }
             }
 
-            Text(L10n.t("The PAC sends the WLOC hosts to the virtual PAC proxy, with DIRECT as fallback. The virtual PAC proxy speaks HTTP without authentication so the phone can use the PAC automatically."))
+            Text(L10n.t("The PAC sends the WLOC hosts to the Reloc2 relay, with DIRECT as fallback. No root CA profile is needed on the iPhone."))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } header: {
             Text(L10n.t("PAC and Proxy"))
         } footer: {
-            Text(L10n.t("The phone downloads the PAC from the virtual PAC proxy port; the PAC uses the LAN IPv4 address of this Mac and the port above. Host names are separated by commas, semicolons or spaces."))
+            Text(L10n.t("The phone downloads the PAC from the PAC portal port; the PAC points at the Reloc2 proxy port above. Host names are separated by commas, semicolons or spaces."))
         }
     }
 
@@ -142,14 +149,6 @@ struct WLocSettingsCard: View {
             }
 
             HStack {
-                Text(L10n.t("Altitude (m)"))
-                Spacer()
-                TextField("", value: $draft.altitude, format: .number)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 130)
-            }
-
-            HStack {
                 Text(L10n.t("Horizontal Accuracy (m)"))
                 Spacer()
                 TextField("", value: $draft.horizontalAccuracy, format: .number)
@@ -158,16 +157,19 @@ struct WLocSettingsCard: View {
             }
 
             HStack {
-                Text(L10n.t("Vertical Accuracy (m)"))
+                Text(L10n.t("Random Radius (m)"))
                 Spacer()
-                TextField("", value: $draft.verticalAccuracy, format: .number)
+                TextField("", value: $draft.randomRadius, format: .number)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 130)
             }
         } header: {
             Text(L10n.t("Location Rewrite"))
         } footer: {
-            Text(L10n.t("When the phone asks the WLOC service through the proxy, the WiFi locations in the reply are replaced with these coordinates. Leave this off to forward the request unchanged."))
+            Text(L10n.t("When the phone asks the WLOC service through the Reloc2 relay, the WiFi and cell locations in the reply are replaced with these coordinates. Leave this off to forward the request unchanged."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -175,15 +177,13 @@ struct WLocSettingsCard: View {
         Section {
             if let baseURL = portalBaseURL {
                 urlRow(label: L10n.t("PAC URL"), url: baseURL + WLocProtocol.pacPath)
-                urlRow(label: L10n.t("Profile URL"), url: baseURL + WLocProtocol.mobileConfigPath)
-                urlRow(label: L10n.t("Certificate URL"), url: baseURL + WLocProtocol.caCertificatePath)
 
-                Text(L10n.t("On the iPhone: install the profile, then trust the root certificate in Settings > General > About > Certificate Trust Settings. In the Wi-Fi settings of the network, set HTTP Proxy to Automatic and enter the PAC URL above."))
+                Text(L10n.t("On the iPhone: keep the Wi-Fi HTTP proxy on Automatic and enter the PAC URL above. No root CA profile is needed; remove any old ProxiRoute WLOC root CA profile."))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text(L10n.t("Turn the portal on to get the PAC, profile and certificate links."))
+                Text(L10n.t("Turn the portal on to get the PAC URL."))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -195,7 +195,7 @@ struct WLocSettingsCard: View {
 
     private var noticeSection: some View {
         Section {
-            Text(L10n.t("Use only with authorized test devices and networks. This does not change the carrier's E911 information or the real GPS position of the phone; do not rely on it for emergency calls. Newer iOS versions may reject locally installed root certificates or restrict WLOC."))
+            Text(L10n.t("Use only with authorized test devices and networks. Requires an iOS version before the CVE-2026-114015 fix (18.7.13 / 27.3.1 / 17.7.12); a fixed system rejects the relay's certificate chain. This does not change the carrier's E911 information or the real GPS position of the phone; do not rely on it for emergency calls."))
                 .font(.caption)
                 .foregroundColor(.orange)
                 .fixedSize(horizontal: false, vertical: true)
@@ -212,7 +212,7 @@ struct WLocSettingsCard: View {
     }
 
     private var portalBaseURL: String? {
-        guard wloc.isRunning, !wloc.portalBaseURL.isEmpty else { return nil }
+        guard !wloc.portalBaseURL.isEmpty else { return nil }
         return wloc.portalBaseURL
     }
 

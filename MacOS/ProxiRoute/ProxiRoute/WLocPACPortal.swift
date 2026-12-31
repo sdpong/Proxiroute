@@ -59,21 +59,19 @@ enum WLocPortalHTTP {
     }
 }
 
-// The content that the proxy server serves for the WLOC portal.
+// The content that the portal serves for the WLOC PAC.
 //
-// The portal shares the listening socket of the local proxy server, so there
-// is no second port. It only serves the PAC file, the root CA and the
-// configuration profile.
+// The portal shares the listening socket of the virtual PAC server, so there
+// is no second port. It serves only the PAC file and a short status page; the
+// location interception is done by the Reloc2 relay.
 struct WLocPortalContent {
 
     let pac: Data
-    let mobileConfig: Data
-    let certificate: Data
-    let fingerprint: String
-    let port: Int
+    let portalPort: Int
+    let relayAddress: String
 
     var statusPage: Data {
-        let shownFingerprint = WLocPortalHTTP.escapeHTML(fingerprint)
+        let shownRelay = WLocPortalHTTP.escapeHTML(relayAddress)
         let html = """
         <!doctype html>
         <html lang="en">
@@ -89,19 +87,20 @@ struct WLocPortalContent {
         </head>
         <body>
         <h1>ProxiRoute WLOC Portal</h1>
-        <p>Install the root CA first, then trust it on the phone in
-        Settings &gt; General &gt; About &gt; Certificate Trust Settings.</p>
+        <p>This Mac runs the Reloc2 WLOC relay. On the iPhone, keep the Wi-Fi
+        HTTP proxy on Automatic and use the PAC URL below. No root CA profile
+        is needed; remove any old ProxiRoute WLOC root CA profile from the
+        iPhone.</p>
         <ul>
-        <li><a href="\(WLocProtocol.mobileConfigPath)">Download root CA configuration profile</a></li>
-        <li><a href="\(WLocProtocol.caCertificatePath)">Download root CA certificate (.cer)</a></li>
         <li><a href="\(WLocProtocol.pacPath)">Download PAC file</a></li>
         </ul>
-        <p>Portal and proxy port: <code>\(port)</code>. The PAC uses this
-        proxy server and only the WLOC requests are intercepted.</p>
-        <p>Root CA SHA-256: <code>\(shownFingerprint)</code></p>
-        <p>Use only with authorized test devices and networks. This does
-        not change the carrier's E911 information or the real GPS position
-        of the phone; do not rely on it for emergency calls.</p>
+        <p>PAC portal port: <code>\(portalPort)</code>. WLOC relay:
+        <code>\(shownRelay)</code>.</p>
+        <p>Requires an iOS version before the CVE-2026-114015 fix
+        (18.7.13 / 27.3.1 / 17.7.12). Use only with authorized test devices
+        and networks. This does not change the carrier's E911 information or
+        the real GPS position of the phone; do not rely on it for emergency
+        calls.</p>
         </body>
         </html>
         """
@@ -131,20 +130,6 @@ struct WLocPortalContent {
                 contentType: "application/x-ns-proxy-autoconfig",
                 body: pac,
                 headers: ["Content-Disposition": "inline; filename=\"\(WLocProtocol.pacFileName)\""],
-                headOnly: headOnly)
-        case .mobileConfig:
-            return WLocPortalHTTP.response(
-                status: "200 OK",
-                contentType: "application/x-apple-aspen-config",
-                body: mobileConfig,
-                headers: ["Content-Disposition": "attachment; filename=\"\(WLocProtocol.mobileConfigFileName)\""],
-                headOnly: headOnly)
-        case .caCertificate:
-            return WLocPortalHTTP.response(
-                status: "200 OK",
-                contentType: "application/x-x509-ca-cert",
-                body: certificate,
-                headers: ["Content-Disposition": "attachment; filename=\"\(WLocProtocol.caCertificateFileName)\""],
                 headOnly: headOnly)
         case .notFound:
             return WLocPortalHTTP.response(

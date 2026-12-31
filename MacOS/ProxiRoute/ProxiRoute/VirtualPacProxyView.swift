@@ -3,9 +3,9 @@ import SwiftUI
 // The virtual PAC proxy of the app.
 //
 // It is the card of the iPhone: the automatic HTTP proxy of the phone points
-// at the PAC of this listener, and the WLOC requests of the phone are carried
-// by its HTTPS proxy. It has its own listener and its own switch, so it works
-// in every running mode and does not depend on the proxy server.
+// at the PAC of this listener, and the PAC sends the WLOC requests to the
+// Reloc2 relay of this Mac. It has its own listener and its own switch, so it
+// works in every running mode and does not depend on the proxy server.
 struct VirtualPacProxyView: View {
     @ObservedObject private var loc = LocalizationManager.shared
     @ObservedObject var viewModel: ProxiRouteViewModel
@@ -28,7 +28,7 @@ struct VirtualPacProxyView: View {
         SettingsCard(icon: "wifi", title: L10n.t("Virtual PAC Proxy")) {
             Form {
                 Section {
-                    Text(L10n.t("Currently only for iPhone terminals. On the iPhone, set the Wi-Fi HTTP proxy to Automatic and enter the PAC URL below, then install and trust the root CA profile. Other terminals are not supported yet."))
+                    Text(L10n.t("Currently only for iPhone terminals. On the iPhone, keep the Wi-Fi HTTP proxy on Automatic and enter the PAC URL below. No root CA profile is needed; remove any old ProxiRoute WLOC root CA profile. Other terminals are not supported yet."))
                         .font(.callout)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

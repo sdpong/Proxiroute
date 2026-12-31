@@ -86,38 +86,26 @@ final class LocalProxyServer {
     // through, in order
     var chains: [String: [String]] = [:]
 
-    // The WLOC interception, when the WLOC portal is on in the proxy server
-    // mode. The proxy server is the proxy named by the PAC file.
+    // The WLOC PAC portal, when the virtual PAC server is on. The portal
+    // serves only the PAC file and the status page; the location interception
+    // is done by the Reloc2 relay.
     private let wlocLock = NSLock()
-    private var wlocConfiguration: WLocProxyConfiguration?
+    private var wlocPortal: WLocPortalContent?
 
-    func setWLocConfiguration(_ configuration: WLocProxyConfiguration?) {
-        // The forwarded WLOC requests take the same way out as the other
-        // traffic of the phone: the upstream proxy of the server settings.
-        var prepared = configuration
-        if prepared != nil {
-            prepared?.upstreamProxy = { [weak self] host in
-                guard let self else { return nil }
-                let target = FlowTarget(host: host, port: 443, transport: .tcp)
-                switch self.upstreamChoice(for: target, peer: "") {
-                case .proxy(let endpoint):
-                    return WLocUpstreamProxy(type: endpoint.type,
-                                             host: endpoint.host,
-                                             port: endpoint.port)
-                case .direct, .blocked, .chain:
-                    return nil
-                }
-            }
-        }
+    // Whether this server only serves the WLOC PAC portal. The virtual PAC
+    // server speaks HTTP for the portal and does not proxy other traffic.
+    var servesPortalOnly = false
+
+    func setWLocPortal(_ portal: WLocPortalContent?) {
         wlocLock.lock()
-        wlocConfiguration = prepared
+        wlocPortal = portal
         wlocLock.unlock()
     }
 
-    private func currentWLocConfiguration() -> WLocProxyConfiguration? {
+    private func currentWLocPortal() -> WLocPortalContent? {
         wlocLock.lock()
         defer { wlocLock.unlock() }
-        return wlocConfiguration
+        return wlocPortal
     }
 
     // MARK: - the life of the server
@@ -306,6 +294,7 @@ final class LocalProxyServer {
             return
         }
         if byte == 0x05 {
+            if servesPortalOnly { return }
             handleSOCKS5(fd: fd, peer: peer)
         } else {
             handleHTTP(fd: fd, first: byte, peer: peer)
@@ -434,14 +423,17 @@ final class LocalProxyServer {
         guard let requestLine = lines.first else { return }
 
         // The WLOC portal shares this listener: a direct origin-form request
-        // for the PAC, the profile or the root CA is answered before the
-        // proxy authentication check, because a browser cannot answer 407.
-        if let wloc = currentWLocConfiguration(),
-           let portalRequest = WLocPortalHTTP.parseRequest(request),
-           WLocProtocol.route(forPath: portalRequest.path) != .notFound {
-            _ = LocalProxySocket.sendAll(fd, wloc.portal.response(for: portalRequest))
-            return
+        // for the PAC or the status page is answered before the proxy
+        // authentication check, because a browser cannot answer 407.
+        if let portal = currentWLocPortal(),
+           let portalRequest = WLocPortalHTTP.parseRequest(request) {
+            let route = WLocProtocol.route(forPath: portalRequest.path)
+            if servesPortalOnly || route != .notFound {
+                _ = LocalProxySocket.sendAll(fd, portal.response(for: portalRequest))
+                return
+            }
         }
+        if servesPortalOnly { return }
 
         // HTTP proxy authentication is answered before anything else, with a
         // 407 that names Basic, and the connection is closed.
@@ -462,15 +454,6 @@ final class LocalProxyServer {
         if method == "CONNECT" {
             guard let target = FlowTarget.parse(hostPort: url) else {
                 _ = LocalProxySocket.sendAll(fd, Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
-                return
-            }
-            if target.port == 443,
-               let wloc = currentWLocConfiguration(),
-               WLocProtocol.hostMatches(target.proxyHost, hosts: wloc.hosts) {
-                if LocalProxySocket.sendAll(fd,
-                                            Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) {
-                    WLocProxyTunnel(configuration: wloc).handle(clientFD: fd, host: target.proxyHost)
-                }
                 return
             }
             connect(fd: fd, target: target, http: true, peer: peer)

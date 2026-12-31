@@ -74,6 +74,21 @@ if [ ! -f "$BUNDLED_DAEMON" ]; then
     chmod 644 "$BUNDLED_DAEMON"
 fi
 
+# The Reloc2 relay of the WLOC feature. It is a plain user program that lives
+# in Contents/Helpers of the app bundle and is started by the app; the
+# ad-hoc signing script signs every program in that folder.
+RELOC_NAME="reloc-revived"
+BUNDLED_RELOC="$APP_PATH/Contents/Helpers/$RELOC_NAME"
+if [ -x "$BUNDLED_RELOC" ]; then
+    echo "Using the Reloc2 relay that is already inside the app bundle."
+else
+    echo "Building the Reloc2 relay..."
+    bash "$SCRIPT_DIR/scripts/build-reloc.sh" "$SCRIPT_DIR/output/$RELOC_NAME"
+    mkdir -p "$APP_PATH/Contents/Helpers"
+    cp -f "$SCRIPT_DIR/output/$RELOC_NAME" "$BUNDLED_RELOC"
+    chmod 755 "$BUNDLED_RELOC"
+fi
+
 # The script that takes old system extension records out of the system travels
 # with the app: a person who has to type a long command with the right team id
 # is a person who does not do it. It is a resource of the app target in the
@@ -84,7 +99,9 @@ fi
 # An ad-hoc signature carries them. A build signed with a real Developer ID is left
 # alone. The script says what it did, so the log says where the entitlements came from.
 echo "Signing the app for installation..."
-bash "$SCRIPT_DIR/scripts/adhoc-sign.sh" "$APP_PATH"
+# --force re-signs an ad-hoc app after the helper or the Reloc2 relay was
+# added to the bundle; a Developer ID signed app is still left untouched.
+bash "$SCRIPT_DIR/scripts/adhoc-sign.sh" "$APP_PATH" --force
 
 # The signature is the thing that decides whether the app can install its system
 # extension, and it breaks quietly: anything that writes into the bundle after
@@ -110,6 +127,11 @@ EXT_BIN="$APP_PATH/Contents/Library/SystemExtensions/com.sdpong.proxiroute.exten
 if [ -f "$EXT_BIN" ]; then
     verify_universal "$EXT_BIN"
 fi
+if [ ! -x "$APP_PATH/Contents/Helpers/$RELOC_NAME" ]; then
+    echo "Error: the Reloc2 relay is missing from the app bundle"
+    exit 1
+fi
+verify_universal "$APP_PATH/Contents/Helpers/$RELOC_NAME"
 
 # start from a clean staging directory: the script wipes it at the end, and a payload
 # left over from an earlier run would be copied into itself

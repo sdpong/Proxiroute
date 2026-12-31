@@ -1276,16 +1276,14 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             wloc.stop()
         }
         virtualPacServer.stop()
-        virtualPacServer.setWLocConfiguration(nil)
-        localProxyServer.setWLocConfiguration(nil)
+        virtualPacServer.setWLocPortal(nil)
         virtualPacRunning = false
         virtualPacStarting = false
         virtualPacActiveSettings = nil
         virtualPacRunningPublished = false
     }
 
-    // The proxies of the app as the engine and the Wi-Fi Calling controller
-    // read them.
+    // The proxies of the app as the local proxy server reads them.
     private func proxyEndpoints() -> [ProxyEndpoint] {
         return proxyConfigs.map { config in
             ProxyEndpoint(id: config.id, name: config.name, type: config.type,
@@ -1295,16 +1293,15 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         }
     }
 
-    // The listener settings of the virtual PAC proxy. The port belongs to
-    // the WLOC settings; the upstream follows the way out of the app, the
-    // same as the proxy server, and the PAC listener always speaks HTTP
-    // without authentication because the automatic proxy of the phone
-    // cannot answer a challenge.
+    // The listener settings of the virtual PAC portal. The port belongs to
+    // the WLOC settings, and the listener always speaks HTTP without
+    // authentication because the automatic proxy of the phone cannot answer
+    // a challenge.
     private func virtualPacSettings(_ snapshot: WLocSettings) -> LocalProxySettings {
         var pac = localProxySettings
         pac.enabled = true
         pac.protocolMode = .http
-        pac.listenAddress = ""
+        pac.listenAddress = "0.0.0.0"
         pac.listenInterface = ""
         pac.port = snapshot.port
         pac.udpEnabled = false
@@ -1312,12 +1309,10 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         return pac
     }
 
-    // The proxies and the rules the forwarded WLOC requests use. They are the
-    // same tables as the proxy server and the gateway mode read.
+    // The virtual PAC server only serves the PAC portal and the status page;
+    // the WLOC interception is done by the Reloc2 relay.
     private func configureVirtualPacServer() {
-        virtualPacServer.proxyConfigs = proxyEndpoints()
-        virtualPacServer.rules = localProxyRules()
-        virtualPacServer.chains = localProxyChains()
+        virtualPacServer.servesPortalOnly = true
         virtualPacServer.logHandler = { [weak self] message, level in
             self?.addLog(level, message)
             AppLog.write(message, level: level)
@@ -1327,7 +1322,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // Stops the listener of the virtual PAC proxy and forgets its state.
     private func stopVirtualPacListener() {
         virtualPacServer.stop()
-        virtualPacServer.setWLocConfiguration(nil)
+        virtualPacServer.setWLocPortal(nil)
         virtualPacRunning = false
         virtualPacStarting = false
         virtualPacActiveSettings = nil
@@ -1347,21 +1342,34 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             return
         }
         // The proxy server mode has its own port and is the plain proxy. If
-        // both name the same port, the proxy server keeps it and the card of
-        // the virtual PAC proxy says why it waits.
-        if runtimeMode == .server && localProxySettings.port == pacSettings.port {
+        // it uses the PAC portal port or the Reloc2 relay port, the proxy
+        // server keeps it and the card of the virtual PAC proxy says why it
+        // waits.
+        if runtimeMode == .server && (localProxySettings.port == pacSettings.port
+                                      || localProxySettings.port == snapshot.relocPort) {
             stopVirtualPacListener()
             wloc.updateProxy(settings: pacSettings, running: false)
-            wloc.reportServerFailure(L10n.f("The port %@ is in use by the proxy server. Choose another port for the virtual PAC proxy.", "\(pacSettings.port)"))
+            if localProxySettings.port == pacSettings.port {
+                wloc.reportServerFailure(L10n.f("The port %@ is in use by the proxy server. Choose another port for the virtual PAC proxy.", "\(pacSettings.port)"))
+            } else {
+                wloc.reportServerFailure(L10n.f("The Reloc2 proxy port %@ is in use by the proxy server. Choose another port for the Reloc2 proxy.", "\(snapshot.relocPort)"))
+            }
             return
         }
         if virtualPacRunning, virtualPacActiveSettings == pacSettings {
             wloc.updateProxy(settings: pacSettings, running: true)
-            virtualPacServer.setWLocConfiguration(wloc.proxyConfiguration())
+            virtualPacServer.setWLocPortal(wloc.portalContent())
+            return
+        }
+        // A start already on its way for the same settings needs no second
+        // listener; the interface watch reports the network several times
+        // while the app comes up.
+        if virtualPacStarting, virtualPacActiveSettings == pacSettings {
             return
         }
         stopVirtualPacListener()
         virtualPacStarting = true
+        virtualPacActiveSettings = pacSettings
         virtualPacServer.start(settings: pacSettings) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1372,7 +1380,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
                     self.virtualPacRunningPublished = true
                     self.virtualPacActiveSettings = pacSettings
                     self.wloc.updateProxy(settings: pacSettings, running: true)
-                    self.virtualPacServer.setWLocConfiguration(self.wloc.proxyConfiguration())
+                    self.virtualPacServer.setWLocPortal(self.wloc.portalContent())
                 case .failed(let reason):
                     self.virtualPacRunning = false
                     self.virtualPacRunningPublished = false
@@ -1463,20 +1471,17 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
 
     func startLocalProxyServer() {
         ensureReferencedProxyCredentials()
-        // The proxy server mode owns its port. The virtual PAC proxy steps
-        // aside when both name the same port; syncVirtualPac brings it back
-        // when the port is free or another port is chosen.
+        // The proxy server mode owns its port. The virtual PAC portal and
+        // the Reloc2 relay step aside when both name the same port;
+        // syncVirtualPac brings them back when the port is free or another
+        // port is chosen.
         if (virtualPacRunning || virtualPacStarting),
            wloc.isEnabled,
-           localProxySettings.port == wloc.settings.port {
+           localProxySettings.port == wloc.settings.port
+            || localProxySettings.port == wloc.settings.relocPort {
             stopVirtualPacListener()
         }
-        localProxyServer.proxyConfigs = proxyConfigs.map { config in
-            ProxyEndpoint(id: config.id, name: config.name, type: config.type,
-                          host: config.host, port: config.port,
-                          username: config.username, password: config.password,
-                          tls: config.tls, auth: config.auth, authLabel: config.authLabel)
-        }
+        localProxyServer.proxyConfigs = proxyEndpoints()
         localProxyServer.rules = localProxyRules()
         localProxyServer.chains = localProxyChains()
         localProxyServer.logHandler = { [weak self] message, level in
