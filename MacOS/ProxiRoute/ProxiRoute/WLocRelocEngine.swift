@@ -10,61 +10,35 @@ struct WLocRelocTarget: Equatable {
     let randomRadius: Double
 }
 
-// The command line and the small HTTP API of the Reloc2 relay.
+// The command line and the state file of the Reloc2 relay.
+//
+// Reloc2 runs with its UI/control listener disabled (-ui ""); the target is
+// handed over through its -state file and the relay reloads it when the
+// process is started.
 enum WLocRelocProtocol {
 
     nonisolated static func arguments(lanIP: String,
                                       proxyPort: Int,
-                                      controlPort: Int,
                                       statePath: String) -> [String] {
         return [
             "-addr", "\(lanIP):\(proxyPort)",
-            "-ui", "127.0.0.1:\(controlPort)",
+            "-ui", "",
             "-state", statePath,
             "-lan-ip", lanIP
         ]
     }
 
-    nonisolated static func healthURL(controlPort: Int) -> URL? {
-        guard (1...65535).contains(controlPort) else { return nil }
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = controlPort
-        components.path = "/healthz"
-        return components.url
-    }
-
-    nonisolated static func settingsURL(controlPort: Int, target: WLocRelocTarget?) -> URL? {
-        guard (1...65535).contains(controlPort) else { return nil }
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = controlPort
-        components.path = "/reloc-settings/save"
+    // The JSON body of the Reloc2 state file. An empty object is the
+    // passthrough mode of the relay.
+    nonisolated static func stateData(for target: WLocRelocTarget?) -> Data? {
+        var object: [String: Any] = [:]
         if let target {
-            let posix = Locale(identifier: "en_US_POSIX")
-            components.queryItems = [
-                URLQueryItem(name: "lat",
-                             value: String(format: "%.7f", locale: posix, target.latitude)),
-                URLQueryItem(name: "lon",
-                             value: String(format: "%.7f", locale: posix, target.longitude)),
-                URLQueryItem(name: "acc", value: "\(target.accuracy)"),
-                URLQueryItem(name: "randomRadius",
-                             value: String(format: "%.3f", locale: posix, target.randomRadius))
-            ]
-        } else {
-            components.queryItems = [URLQueryItem(name: "action", value: "clear")]
+            object["longitude"] = target.longitude
+            object["latitude"] = target.latitude
+            object["accuracy"] = target.accuracy
+            object["randomRadius"] = target.randomRadius
         }
-        return components.url
-    }
-
-    nonisolated static func isSuccessResponse(_ data: Data) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let success = object["success"] as? Bool else {
-            return false
-        }
-        return success
+        return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 }
 
@@ -78,8 +52,8 @@ enum WLocRelocState: Equatable {
 // The Reloc2 relay that runs as a child process of the app.
 //
 // It is a plain user program and does not need the helper. The proxy port is
-// given by the WLOC settings, the control port is chosen on the loopback, and
-// the state file lives in the application support directory of the app.
+// given by the WLOC settings, no control listener is opened, and the state
+// file lives in the application support directory of the app.
 @MainActor
 final class WLocRelocEngine {
 
@@ -88,21 +62,22 @@ final class WLocRelocEngine {
 
     private(set) var state: WLocRelocState = .stopped
     private(set) var proxyAddress = ""
-    private(set) var controlPort = 0
 
     private var process: Process?
     private var outputPipe: Pipe?
     private var logFileHandle: FileHandle?
-    private var healthTask: Task<Void, Never>?
+    private var readyTask: Task<Void, Never>?
     private var generation = 0
     private var shouldRun = false
     private var restartCount = 0
     private var lastLanIP = ""
     private var lastProxyPort = 0
+    private var currentTarget: WLocRelocTarget?
+    private var hasCurrentTarget = false
     private static let maxRestarts = 3
 
     deinit {
-        healthTask?.cancel()
+        readyTask?.cancel()
         if let process, process.isRunning {
             process.terminate()
         }
@@ -121,6 +96,10 @@ final class WLocRelocEngine {
                                          attributes: [.posixPermissions: 0o700])
         try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         return directory
+    }
+
+    nonisolated static func statePath() -> String {
+        return applicationSupportDirectory().appendingPathComponent("reloc-state.json").path
     }
 
     // The places where the relay program is looked for, in order.
@@ -146,33 +125,20 @@ final class WLocRelocEngine {
         return nil
     }
 
-    // Chooses a free loopback port for the Reloc2 settings API.
-    nonisolated static func chooseControlPort(start: Int = 8464, count: Int = 40) -> Int {
-        for port in start..<(start + count) {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { continue }
-            var address = sockaddr_in()
-            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            address.sin_family = sa_family_t(AF_INET)
-            address.sin_port = in_port_t(UInt16(port).bigEndian)
-            address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-            let bound = withUnsafePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
-                    bind(fd, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            Darwin.close(fd)
-            if bound == 0 { return port }
-        }
-        return start
-    }
-
-    func start(lanIP: String, proxyPort: Int) {
+    func start(lanIP: String, proxyPort: Int, target: WLocRelocTarget?) {
         cleanupCurrentProcess(removePID: true)
         shouldRun = true
         restartCount = 0
         lastLanIP = lanIP
         lastProxyPort = proxyPort
+        guard writeState(target) else {
+            shouldRun = false
+            logHandler?("The Reloc2 state file could not be written", "ERROR")
+            setState(.failed("The Reloc2 state file could not be written."))
+            return
+        }
+        currentTarget = target
+        hasCurrentTarget = true
         launch(lanIP: lanIP, proxyPort: proxyPort)
     }
 
@@ -183,32 +149,41 @@ final class WLocRelocEngine {
         setState(.stopped)
     }
 
-    // Sends the target to the running relay, or clears it when target is nil.
-    func apply(_ target: WLocRelocTarget?) async -> Bool {
-        guard state == .running, controlPort > 0,
-              let url = WLocRelocProtocol.settingsURL(controlPort: controlPort, target: target) else {
+    // Writes the target file. When the relay is running or starting, it is
+    // restarted so Reloc2 reads the new state at startup.
+    @discardableResult
+    func updateTarget(_ target: WLocRelocTarget?) -> Bool {
+        if hasCurrentTarget, currentTarget == target { return true }
+        guard writeState(target) else {
+            logHandler?("The Reloc2 state file could not be written", "ERROR")
             return false
         }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 3
-        configuration.timeoutIntervalForResource = 4
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 3
+        currentTarget = target
+        hasCurrentTarget = true
+        guard shouldRun, !lastLanIP.isEmpty else { return true }
+        let active: Bool
+        switch state {
+        case .starting, .running:
+            active = true
+        case .stopped, .failed:
+            active = false
+        }
+        if active {
+            cleanupCurrentProcess(removePID: false)
+            launch(lanIP: lastLanIP, proxyPort: lastProxyPort)
+        }
+        return true
+    }
+
+    private func writeState(_ target: WLocRelocTarget?) -> Bool {
+        guard let data = WLocRelocProtocol.stateData(for: target) else { return false }
+        let url = URL(fileURLWithPath: WLocRelocEngine.statePath())
         do {
-            let (data, response) = try await session.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let ok = code == 200 && WLocRelocProtocol.isSuccessResponse(data)
-            if !ok {
-                logHandler?("The Reloc2 settings request failed (status \(code))", "ERROR")
-            }
-            return ok
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: url.path)
+            return true
         } catch {
-            logHandler?("The Reloc2 settings request failed: \(error.localizedDescription)", "ERROR")
             return false
         }
     }
@@ -227,10 +202,8 @@ final class WLocRelocEngine {
         let statePath = directory.appendingPathComponent("reloc-state.json").path
         let pidPath = directory.appendingPathComponent("reloc-revived.pid")
         WLocRelocEngine.cleanStaleProcess(pidFile: pidPath)
-        let control = WLocRelocEngine.chooseControlPort()
         let arguments = WLocRelocProtocol.arguments(lanIP: lanIP,
                                                      proxyPort: proxyPort,
-                                                     controlPort: control,
                                                      statePath: statePath)
         let logPath = directory.appendingPathComponent("reloc-revived.log")
         if !FileManager.default.fileExists(atPath: logPath.path) {
@@ -269,12 +242,11 @@ final class WLocRelocEngine {
         outputPipe = pipe
         logFileHandle = logHandle
         proxyAddress = "\(lanIP):\(proxyPort)"
-        controlPort = control
         try? "\(child.processIdentifier)".write(to: pidPath, atomically: true, encoding: .utf8)
         installLogReader(pipe: pipe, logHandle: logHandle)
-        logHandler?("The Reloc2 relay started on \(proxyAddress) (control 127.0.0.1:\(control))", "INFO")
+        logHandler?("The Reloc2 relay process started on \(proxyAddress)", "INFO")
         setState(.starting)
-        startHealthPolling(generation: currentGeneration)
+        startReadyPolling(generation: currentGeneration)
     }
 
     private func installLogReader(pipe: Pipe, logHandle: FileHandle?) {
@@ -304,19 +276,18 @@ final class WLocRelocEngine {
         }
     }
 
-    private func startHealthPolling(generation expected: Int) {
-        healthTask?.cancel()
-        healthTask = Task { [weak self] in
+    private func startReadyPolling(generation expected: Int) {
+        readyTask?.cancel()
+        readyTask = Task { [weak self] in
             guard let self else { return }
             let deadline = Date().addingTimeInterval(6)
             while !Task.isCancelled && Date() < deadline {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if Task.isCancelled || self.generation != expected { return }
-                if await self.checkHealth() {
-                    if self.generation == expected, let child = self.process, child.isRunning {
-                        self.restartCount = 0
-                        self.setHealthRunning()
-                    }
+                if WLocRelocEngine.isListening(host: self.lastLanIP, port: self.lastProxyPort),
+                   let child = self.process, child.isRunning {
+                    self.restartCount = 0
+                    self.setHealthRunning()
                     return
                 }
             }
@@ -326,21 +297,35 @@ final class WLocRelocEngine {
         }
     }
 
-    private func checkHealth() async -> Bool {
-        guard let url = WLocRelocProtocol.healthURL(controlPort: controlPort) else { return false }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 1
-        configuration.timeoutIntervalForResource = 1
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-        do {
-            let (_, response) = try await session.data(from: url)
-            return (response as? HTTPURLResponse)?.statusCode == 200
-        } catch {
-            return false
+    // Checks whether the relay listens on its proxy port. No control port or
+    // health endpoint is opened by the relay.
+    nonisolated static func isListening(host: String, port: Int,
+                                        timeout: TimeInterval = 0.4) -> Bool {
+        guard (1...65535).contains(port) else { return false }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(UInt16(port).bigEndian)
+        guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return false }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                connect(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
         }
+        if result == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+        var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let ready = poll(&descriptor, 1, SocketTimeout.milliseconds(timeout))
+        guard ready > 0 else { return false }
+        var error: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else { return false }
+        return error == 0
     }
 
     private func setHealthRunning() {
@@ -352,8 +337,8 @@ final class WLocRelocEngine {
     private func healthTimedOut(generation expected: Int) {
         guard generation == expected else { return }
         shouldRun = false
-        healthTask?.cancel()
-        healthTask = nil
+        readyTask?.cancel()
+        readyTask = nil
         logHandler?("The Reloc2 relay did not become ready in time", "ERROR")
         cleanupCurrentProcess(removePID: true)
         setState(.failed("The Reloc2 relay did not become ready."))
@@ -386,8 +371,8 @@ final class WLocRelocEngine {
     }
 
     private func cleanupCurrentProcess(removePID: Bool) {
-        healthTask?.cancel()
-        healthTask = nil
+        readyTask?.cancel()
+        readyTask = nil
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         if let child = process {
             process = nil

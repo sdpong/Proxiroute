@@ -160,7 +160,7 @@ udprule_tests.swift 35 c508e2860a0bfcbc
 upstreamhealth_tests.swift 27 ce99761e2d7d5fe0
 upstreamwait_tests.swift 104 b7ff54d6513cabdf
 windowdrawing_tests.swift 33 ecbeb37146ad10cc
-wloc_tests.swift 132 47599f90e3e7e368
+wloc_tests.swift 127 a0d1371729286f5f
 wp00_contracts_tests.swift 120 1f8e0ba3682f146b
 wp01_broker_tests.swift 16 965057d5ca7ccb85
 wp01_credentials_tests.swift 40 934d51d47fc37d36

@@ -352,48 +352,41 @@ print("the Reloc2 relay protocol:")
 
 let arguments = WLocRelocProtocol.arguments(lanIP: "192.168.254.205",
                                              proxyPort: 8463,
-                                             controlPort: 8464,
                                              statePath: "/tmp/reloc-state.json")
 check(arguments == ["-addr", "192.168.254.205:8463",
-                    "-ui", "127.0.0.1:8464",
+                    "-ui", "",
                     "-state", "/tmp/reloc-state.json",
                     "-lan-ip", "192.168.254.205"],
-      "the relay arguments bind the proxy to the LAN address and the control API to the loopback")
-check(WLocRelocProtocol.healthURL(controlPort: 8464)?.absoluteString == "http://127.0.0.1:8464/healthz",
-      "the health URL points at the loopback control port")
-check(WLocRelocProtocol.healthURL(controlPort: 0) == nil,
-      "a zero control port gives no health URL")
-
-if let clearURL = WLocRelocProtocol.settingsURL(controlPort: 8464, target: nil) {
-    check(clearURL.absoluteString == "http://127.0.0.1:8464/reloc-settings/save?action=clear",
-          "a nil target asks the relay to clear the coordinates")
-} else {
-    check("the clear URL is built", false)
-}
+      "the relay arguments bind the proxy to the LAN address and leave the UI listener off")
+check(!arguments.joined(separator: " ").contains("8464"),
+      "no control port is passed to the relay")
 
 let target = WLocRelocTarget(latitude: 22.3193, longitude: 114.1694,
                              accuracy: 25, randomRadius: 12)
-if let targetURL = WLocRelocProtocol.settingsURL(controlPort: 8464, target: target),
-   let components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false),
-   let items = components.queryItems {
-    let values = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
-    check(components.path == "/reloc-settings/save", "the target uses the settings API path")
-    check(values["lat"] == "22.3193000" && values["lon"] == "114.1694000",
-          "the target URL carries the latitude and longitude")
-    check(values["acc"] == "25", "the target URL carries the accuracy")
-    check(values["randomRadius"] == "12.000", "the target URL carries the random radius")
+if let data = WLocRelocProtocol.stateData(for: target),
+   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    let latitude = object["latitude"] as? Double
+    let longitude = object["longitude"] as? Double
+    let accuracy = (object["accuracy"] as? NSNumber)?.intValue
+    let radius = object["randomRadius"] as? Double
+    check(latitude != nil && abs(latitude! - 22.3193) < 1e-9,
+          "the state file carries the latitude")
+    check(longitude != nil && abs(longitude! - 114.1694) < 1e-9,
+          "the state file carries the longitude")
+    check(accuracy == 25, "the state file carries the accuracy")
+    check(radius != nil && abs(radius! - 12) < 1e-9,
+          "the state file carries the random radius")
 } else {
-    check("the target URL is built", false)
+    check("the target state file is built", false)
 }
 
-check(WLocRelocProtocol.settingsURL(controlPort: 0, target: target) == nil,
-      "a zero control port gives no settings URL")
-check(WLocRelocProtocol.isSuccessResponse(Data("{\"success\":true}".utf8)),
-      "a successful relay answer is accepted")
-check(!WLocRelocProtocol.isSuccessResponse(Data("{\"success\":false}".utf8)),
-      "a refused relay answer is not accepted")
-check(!WLocRelocProtocol.isSuccessResponse(Data("not json".utf8)),
-      "a malformed relay answer is not accepted")
+if let data = WLocRelocProtocol.stateData(for: nil),
+   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    check(object["latitude"] == nil && object["longitude"] == nil,
+          "a nil target writes the passthrough state")
+} else {
+    check("the passthrough state file is built", false)
+}
 
 print(fails == 0 ? "wloc tests: ALL PASS" : "wloc tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

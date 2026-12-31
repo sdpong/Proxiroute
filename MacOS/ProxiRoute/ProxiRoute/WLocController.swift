@@ -24,9 +24,6 @@ final class WLocController: ObservableObject {
     private var listeningAddress: String?
     private var portalContentStorage: WLocPortalContent?
     private var activeRelayKey: RelayKey?
-    private var targetApplyGeneration = 0
-    private var hasAppliedTarget = false
-    private var appliedTarget: WLocRelocTarget?
 
     private struct RelayKey: Equatable {
         let lanIP: String
@@ -143,17 +140,16 @@ final class WLocController: ObservableObject {
                                                  portalPort: snapshot.port,
                                                  relayAddress: relay)
         let key = RelayKey(lanIP: address, relayPort: snapshot.relocPort)
+        let target = snapshot.relocTarget()
         if activeRelayKey != key || !engineIsActive {
             activeRelayKey = key
-            hasAppliedTarget = false
-            appliedTarget = nil
-            targetApplyGeneration += 1
             isRunning = false
             isWorking = true
             status = L10n.t("Starting the Reloc2 WLOC relay…")
-            engine.start(lanIP: address, proxyPort: snapshot.relocPort)
-        } else {
-            applyCurrentTarget()
+            engine.start(lanIP: address, proxyPort: snapshot.relocPort, target: target)
+        } else if !engine.updateTarget(target) {
+            status = L10n.t("The WLOC coordinates could not be applied to Reloc2.")
+            AppLog.write("The WLOC coordinates could not be applied to Reloc2", level: "ERROR")
         }
     }
 
@@ -182,29 +178,20 @@ final class WLocController: ObservableObject {
     private func relayStateChanged(_ state: WLocRelocState) {
         switch state {
         case .stopped:
-            hasAppliedTarget = false
-            appliedTarget = nil
             isRunning = false
             isWorking = false
             if isEnabled, proxyReady {
                 status = L10n.t("The Reloc2 WLOC relay is stopped.")
             }
         case .starting:
-            hasAppliedTarget = false
-            appliedTarget = nil
             isRunning = false
             isWorking = true
             status = L10n.t("Starting the Reloc2 WLOC relay…")
         case .running:
-            hasAppliedTarget = false
-            appliedTarget = nil
             isWorking = false
             isRunning = true
             status = runningStatusText()
-            applyCurrentTarget()
         case .failed(let message):
-            hasAppliedTarget = false
-            appliedTarget = nil
             isWorking = false
             isRunning = false
             status = L10n.f("The Reloc2 WLOC relay could not start: %@", message)
@@ -216,35 +203,7 @@ final class WLocController: ObservableObject {
         return L10n.f("The Reloc2 WLOC relay listens on %@.", relayAddress)
     }
 
-    private func applyCurrentTarget() {
-        guard engine.state == .running else { return }
-        let target = settings.normalized().relocTarget()
-        if hasAppliedTarget, appliedTarget == target { return }
-        hasAppliedTarget = true
-        appliedTarget = target
-        targetApplyGeneration += 1
-        let generation = targetApplyGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            let ok = await self.engine.apply(target)
-            guard self.targetApplyGeneration == generation else { return }
-            if ok {
-                if self.isRunning {
-                    self.status = self.runningStatusText()
-                }
-            } else {
-                self.hasAppliedTarget = false
-                self.appliedTarget = nil
-                self.status = L10n.t("The WLOC coordinates could not be applied to Reloc2.")
-                AppLog.write("The WLOC coordinates could not be applied to Reloc2", level: "ERROR")
-            }
-        }
-    }
-
     private func stopAll(status newStatus: String) {
-        targetApplyGeneration += 1
-        hasAppliedTarget = false
-        appliedTarget = nil
         engine.stop()
         activeRelayKey = nil
         portalContentStorage = nil
@@ -257,9 +216,6 @@ final class WLocController: ObservableObject {
     }
 
     private func fail(_ message: String) {
-        targetApplyGeneration += 1
-        hasAppliedTarget = false
-        appliedTarget = nil
         engine.stop()
         activeRelayKey = nil
         portalContentStorage = nil

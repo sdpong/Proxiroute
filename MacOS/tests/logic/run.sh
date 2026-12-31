@@ -597,7 +597,7 @@ run_test gateway_ipv6udp_tests.swift "$APP/GatewayProtocol.swift" "$APP/GatewayA
 run_test ipv6ra_tests.swift "$APP/GatewayProtocol.swift" "$APP/ToolRunner.swift" "$APP/GatewayRouterAdvertisementStore.swift" "$HELPER/GatewayNetwork.swift" "$HELPER/GatewayRouterAdvertisement.swift"
 run_test ipv6userforwarder_tests.swift "$HELPER/IPv6WebPacketRewriter.swift"
 run_test ipv4userforwarder_tests.swift "$SHARED/AccessControlPolicy.swift" "$HELPER/IPv4WebPacketRewriter.swift" "$HELPER/GatewayNetwork.swift" "$APP/LocalAddresses.swift"
-run_test wloc_tests.swift "$APP/WLocProtocol.swift" "$APP/WLocSettings.swift" "$APP/WLocNetwork.swift" "$APP/WLocPACPortal.swift" "$APP/WLocRelocEngine.swift" "$APP/LocalAddresses.swift"
+run_test wloc_tests.swift "$APP/WLocProtocol.swift" "$APP/WLocSettings.swift" "$APP/WLocNetwork.swift" "$APP/WLocPACPortal.swift" "$APP/WLocRelocEngine.swift" "$SHARED/SocketTimeout.swift" "$APP/LocalAddresses.swift"
 # The name in the greeting of QUIC: the Initial packet of both versions, the
 # keys from the connection id, and the name in the first packet of a client.
 run_shared_test quicinitial_tests.swift
