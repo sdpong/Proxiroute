@@ -45,6 +45,18 @@ enum TrafficDumpWire {
     static let stopMessage = "stopTrafficDump"
     static let getMessage = "getTrafficDump"
     static let clearMessage = "clearTrafficDump"
+    // Per-connection capture inside a running dump: the app sends the live
+    // flow ids of the row the person chose. The global filter stays in force
+    // for everything else.
+    static let startFlowMessage = "startTrafficDumpFlow"
+    static let stopFlowMessage = "stopTrafficDumpFlow"
+
+    // The flow ids of a start/stop flow message. A malformed list is empty,
+    // which changes nothing and never stops the dump.
+    static func decodeFlowIDs(_ value: Any?) -> [UInt64] {
+        guard let array = value as? [Any] else { return [] }
+        return array.compactMap { ($0 as? NSNumber)?.uint64Value }
+    }
 
     static let formatMeta = "meta"
     static let formatPcap = "pcap"
@@ -88,6 +100,9 @@ struct TrafficDumpContext: Equatable {
     var destinationPort: UInt16
     var transport: TrafficDumpTransport
     var ruleID: String?
+    // The live flow id of the extension, when the relay knows it. It lets a
+    // row of the active connections be captured or stopped on its own.
+    var flowID: UInt64?
 
     init(process: String? = nil,
          bundleId: String? = nil,
@@ -98,7 +113,8 @@ struct TrafficDumpContext: Equatable {
          destinationIP: String? = nil,
          destinationPort: UInt16 = 0,
          transport: TrafficDumpTransport = .tcp,
-         ruleID: String? = nil) {
+         ruleID: String? = nil,
+         flowID: UInt64? = nil) {
         self.process = process
         self.bundleId = bundleId
         self.sourceHost = sourceHost
@@ -109,6 +125,7 @@ struct TrafficDumpContext: Equatable {
         self.destinationPort = destinationPort
         self.transport = transport
         self.ruleID = ruleID
+        self.flowID = flowID
     }
 }
 
@@ -455,6 +472,8 @@ struct TrafficDumpSnapshot: Equatable {
     let active: Bool
     let startedAt: TimeInterval
     let endedAt: TimeInterval?
+    // The live flow ids the person picked in the active connections table.
+    let capturedFlows: [UInt64]
 }
 
 // MARK: - the bounded buffer
@@ -477,6 +496,11 @@ final class TrafficDumpBuffer {
     private var stopReason: TrafficDumpStopReason?
     private var active = true
     private var nextSeq: UInt64 = 1
+    // Per-connection capture chosen from the active connections table.
+    // stoppedFlows wins over capturedFlows and over the global filter; a
+    // captured flow is recorded even when the global filter would drop it.
+    private var capturedFlowIDs: Set<UInt64> = []
+    private var stoppedFlowIDs: Set<UInt64> = []
 
     init(settings: TrafficDumpSettings, startedAt: TimeInterval = Date().timeIntervalSince1970) {
         self.settings = settings.clamped()
@@ -496,8 +520,15 @@ final class TrafficDumpBuffer {
         if now - startedAt >= settings.maxDuration {
             finishLocked(.maxDuration, now: now)
         }
-        // A packet the filter does not want is not a dropped packet.
-        guard settings.filter.matches(context) else { return active }
+        // A packet the filter does not want is not a dropped packet. An
+        // explicit stop on a connection wins over everything; an explicit
+        // capture on a connection wins over the global filter.
+        if let flowID = context.flowID {
+            if stoppedFlowIDs.contains(flowID) { return active }
+            if !capturedFlowIDs.contains(flowID), !settings.filter.matches(context) { return active }
+        } else if !settings.filter.matches(context) {
+            return active
+        }
         guard active else {
             dropped += 1
             return false
@@ -556,6 +587,34 @@ final class TrafficDumpBuffer {
         if stopReason == nil { stopReason = .stopped }
     }
 
+    // Starts, or resumes, the capture of these connections. A flow that was
+    // stopped before is taken out of the stopped set.
+    func capture(flows: [UInt64]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for id in flows {
+            stoppedFlowIDs.remove(id)
+            capturedFlowIDs.insert(id)
+        }
+    }
+
+    // Stops the capture of these connections. Their packets are not recorded
+    // and are not counted as dropped, while the rest of the dump keeps going.
+    func stopCapturing(flows: [UInt64]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for id in flows {
+            capturedFlowIDs.remove(id)
+            stoppedFlowIDs.insert(id)
+        }
+    }
+
+    func capturedFlows() -> [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return capturedFlowIDs.sorted()
+    }
+
     // Empties the buffer and starts a new capture with the same settings.
     func reset(now: TimeInterval = Date().timeIntervalSince1970) {
         lock.lock()
@@ -569,6 +628,8 @@ final class TrafficDumpBuffer {
         endedAt = nil
         active = true
         nextSeq = 1
+        capturedFlowIDs.removeAll()
+        stoppedFlowIDs.removeAll()
         startedAt = now
     }
 
@@ -587,7 +648,8 @@ final class TrafficDumpBuffer {
                                    stopReason: stopReason,
                                    active: active,
                                    startedAt: startedAt,
-                                   endedAt: endedAt)
+                                   endedAt: endedAt,
+                                   capturedFlows: capturedFlowIDs.sorted())
     }
 
     private func finishLocked(_ reason: TrafficDumpStopReason, now: TimeInterval) {
@@ -956,6 +1018,7 @@ enum TrafficDumpExport {
             let defaults = TrafficDumpSettings()
             return [
                 "active": false,
+                "capturedFlows": [NSNumber](),
                 "capturePayload": defaults.capturePayload,
                 "payloadPrefixBytes": defaults.payloadPrefixBytes,
                 "redactHosts": defaults.redactHosts,
@@ -976,6 +1039,7 @@ enum TrafficDumpExport {
         }
         return [
             "active": snapshot.active,
+            "capturedFlows": snapshot.capturedFlows.map { NSNumber(value: $0) },
             "capturePayload": snapshot.settings.capturePayload,
             "payloadPrefixBytes": snapshot.settings.payloadPrefixBytes,
             "redactHosts": snapshot.settings.redactHosts,

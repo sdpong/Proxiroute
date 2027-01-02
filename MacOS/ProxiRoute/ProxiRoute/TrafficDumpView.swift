@@ -35,8 +35,8 @@ struct TrafficDumpView: View {
                             .foregroundColor(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Toggle(L10n.t("Enable traffic dump"), isOn: $settings.enabled)
-                        .disabled(!channelOpen || capturing)
+                    Toggle(L10n.t("Enable traffic dump"), isOn: enabledBinding)
+                        .disabled(!channelOpen)
                     Toggle(L10n.t("Capture payload bytes (header only when off)"), isOn: $settings.capturePayload)
                         .disabled(!channelOpen || capturing || !settings.enabled)
                     if settings.capturePayload {
@@ -102,7 +102,7 @@ struct TrafficDumpView: View {
                         Button(L10n.t("Start")) { startDump() }
                             .disabled(!channelOpen || capturing)
                         Button(L10n.t("Stop")) { stopDump() }
-                            .disabled(!channelOpen || (!capturing && status.isEmpty))
+                            .disabled(!channelOpen || !capturing)
                         Button(L10n.t("Clear")) { clearDump() }
                             .disabled(!channelOpen)
                         Button(L10n.t("Refresh Status")) { refreshStatus() }
@@ -131,14 +131,51 @@ struct TrafficDumpView: View {
             .formStyle(.grouped)
             .frame(maxWidth: .infinity)
         }
+        .onAppear {
+            // The card is rebuilt each time its page opens: put its settings
+            // back and ask the extension what the dump really holds, so a
+            // capture that was stopped or reached a limit still shows its
+            // counts and can be exported.
+            settings = viewModel.trafficDumpSettings
+            capturing = viewModel.trafficDumpActive
+            if channelOpen {
+                refreshStatus()
+            }
+        }
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             if capturing && channelOpen {
                 refreshStatus()
             }
         }
+        // Keep the view model's copy of the settings current, so the settings
+        // survive a change of page and the active connections page can read
+        // them.
+        .onChange(of: settings) { newValue in
+            viewModel.trafficDumpSettings = newValue
+        }
     }
 
     // MARK: - bindings
+
+    // The feature switch of the dump: switching it on only enables the
+    // feature, and the capture starts when Start is pressed or when a
+    // connection is chosen in the active connections table. Switching it off
+    // while a capture runs stops the capture and keeps the data for export.
+    private var enabledBinding: Binding<Bool> {
+        Binding(get: { settings.enabled }, set: { isOn in
+            settings.enabled = isOn
+            viewModel.trafficDumpSettings = settings
+            if isOn {
+                if !capturing {
+                    note = L10n.t("Traffic capture is enabled. Press Start or choose Capture Traffic in the active connections list to begin.")
+                }
+            } else if capturing {
+                stopDump()
+            } else {
+                note = ""
+            }
+        })
+    }
 
     private func optionalFilterBinding(_ keyPath: WritableKeyPath<TrafficDumpFilter, String?>) -> Binding<String> {
         Binding(
@@ -173,8 +210,18 @@ struct TrafficDumpView: View {
     }
 
     private func applyStatus(_ response: [String: Any]) {
+        let wasCapturing = capturing
         status = response
         capturing = response["active"] as? Bool ?? false
+        if capturing && !settings.enabled {
+            settings.enabled = true
+            viewModel.trafficDumpSettings = settings
+        }
+        if wasCapturing && !capturing {
+            note = packetCount > 0
+                ? L10n.t("Traffic capture stopped. The captured data can be exported below.")
+                : L10n.t("Traffic capture stopped.")
+        }
     }
 
     // MARK: - the messages
@@ -184,23 +231,39 @@ struct TrafficDumpView: View {
             note = L10n.t("The provider channel is not available.")
             return
         }
+        settings.enabled = true
+        viewModel.trafficDumpSettings = settings
         guard let settingsObject = TrafficDumpWire.encodeSettings(settings) else {
             note = L10n.t("The settings could not be encoded.")
             return
         }
+        // The switch follows the person's hand at once; the answer of the
+        // extension either confirms it or puts it back.
+        capturing = true
         let message: [String: Any] = ["action": TrafficDumpWire.startMessage, "settings": settingsObject]
         viewModel.sendTrafficDumpMessage(message) { response in
             guard let response = response, response["status"] as? String == "ok" else {
+                self.capturing = false
                 self.note = L10n.t("The dump could not be started.")
                 return
             }
-            self.note = ""
             self.applyStatus(response)
+            self.note = L10n.t("Traffic capture started.")
         }
     }
 
     private func stopDump() {
-        send(["action": TrafficDumpWire.stopMessage], fallback: L10n.t("The dump could not be stopped."))
+        guard channelOpen else {
+            note = L10n.t("The provider channel is not available.")
+            return
+        }
+        viewModel.sendTrafficDumpMessage(["action": TrafficDumpWire.stopMessage]) { response in
+            guard let response = response, response["status"] as? String == "ok" else {
+                self.note = L10n.t("The dump could not be stopped.")
+                return
+            }
+            self.applyStatus(response)
+        }
     }
 
     private func clearDump() {
@@ -219,21 +282,6 @@ struct TrafficDumpView: View {
         let message: [String: Any] = ["action": TrafficDumpWire.getMessage, "format": TrafficDumpWire.formatMeta]
         viewModel.sendTrafficDumpMessage(message) { response in
             guard let response = response, response["status"] as? String == "ok" else { return }
-            self.applyStatus(response)
-        }
-    }
-
-    private func send(_ message: [String: Any], fallback: String) {
-        guard channelOpen else {
-            note = L10n.t("The provider channel is not available.")
-            return
-        }
-        viewModel.sendTrafficDumpMessage(message) { response in
-            guard let response = response, response["status"] as? String == "ok" else {
-                self.note = fallback
-                return
-            }
-            self.note = ""
             self.applyStatus(response)
         }
     }
@@ -366,6 +414,50 @@ final class TrafficDumpExportRun {
         if failure != nil { writer.cancel() }
         DispatchQueue.main.async { [weak self] in
             self?.finish(failure)
+        }
+    }
+}
+
+// WP16: the prompt that comes up when a capture stops by a stopped
+// connection or a lost one. It offers the two export formats at once, so the
+// data of the stopped capture is not left behind.
+struct TrafficDumpExportPromptView: View {
+    @ObservedObject var viewModel: ProxiRouteViewModel
+    let prompt: ProxiRouteViewModel.TrafficDumpExportPrompt
+    @ObservedObject private var loc = LocalizationManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.t("Traffic capture stopped."))
+                .font(.headline)
+            Text(L10n.f("Captured %@ packet(s), %@ byte(s). Export the capture now?",
+                        "\(prompt.packets)", "\(prompt.bytes)"))
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button(L10n.t("Export PCAP...")) { export(format: TrafficDumpWire.formatPcap) }
+                Button(L10n.t("Export JSONL...")) { export(format: TrafficDumpWire.formatJSONL) }
+                Spacer()
+                Button(L10n.t("Later")) { viewModel.trafficDumpExportPrompt = nil }
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 420)
+    }
+
+    private func export(format: String) {
+        viewModel.trafficDumpExportPrompt = nil
+        // The sheet has to be gone before the save panel opens.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            let panel = NSSavePanel()
+            panel.title = format == TrafficDumpWire.formatPcap ? L10n.t("Export PCAP...") : L10n.t("Export JSONL...")
+            panel.nameFieldStringValue = format == TrafficDumpWire.formatPcap
+                ? "ProxiRoute-Traffic.pcap" : "ProxiRoute-Traffic.jsonl"
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            viewModel.exportTrafficDump(format: format, to: url) { failure in
+                viewModel.trafficDumpNotice = failure ?? L10n.t("The traffic dump was saved.")
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import UniformTypeIdentifiers
 
 // The tab the window shows.
@@ -52,6 +53,17 @@ struct ContentView: View {
         .frame(minWidth: 800, minHeight: 600)
         .sheet(isPresented: $showManualOverrideForm) {
             manualOverrideForm
+        }
+        .sheet(item: $viewModel.trafficDumpExportPrompt) { prompt in
+            TrafficDumpExportPromptView(viewModel: viewModel, prompt: prompt)
+        }
+        .alert(L10n.t("Traffic Dump"), isPresented: Binding(
+            get: { viewModel.trafficDumpNotice != nil },
+            set: { if !$0 { viewModel.trafficDumpNotice = nil } }
+        )) {
+            Button(L10n.t("OK")) { viewModel.trafficDumpNotice = nil }
+        } message: {
+            Text(viewModel.trafficDumpNotice ?? "")
         }
         .onReceive(NotificationCenter.default.publisher(for: .proxirouteSelectTab)) { note in
             if let tab = note.object as? Int, tab >= 0, tab < 5 {
@@ -316,6 +328,11 @@ struct ContentView: View {
                     canTerminate: viewModel.canTerminateFlows || viewModel.canTerminateGatewayFlows,
                     onKill: viewModel.killFlow,
                     onKillProcess: viewModel.killFlows,
+                    canCapture: viewModel.canCaptureTrafficFromConnections,
+                    capturedFlowIDs: viewModel.trafficDumpActive ? viewModel.trafficDumpCapturedFlows : [],
+                    onCapture: { flow in viewModel.captureTrafficDump(for: flow) },
+                    onStopCapture: { flow in viewModel.stopTrafficDumpCapture(for: flow) },
+                    onRefreshCapture: { viewModel.refreshTrafficDumpStatus() },
                     emptyTitle: emptyFlowTitle,
                     emptyHint: emptyFlowHint
                 )
@@ -1093,6 +1110,13 @@ struct LiveConnectionsView: View {
     let canTerminate: Bool
     let onKill: (UInt64) -> Void
     let onKillProcess: (String) -> Void
+    // WP16: the traffic dump of the extension. A row whose flow is being
+    // captured gets a mark, and the context menu offers capture or stop.
+    var canCapture = false
+    var capturedFlowIDs: Set<UInt64> = []
+    var onCapture: (ProxiRouteViewModel.LiveFlow) -> Void = { _ in }
+    var onStopCapture: (ProxiRouteViewModel.LiveFlow) -> Void = { _ in }
+    var onRefreshCapture: () -> Void = {}
     // what the empty table says
     var emptyTitle = L10n.t("No active connections")
     var emptyHint = L10n.t("Connections that are proxied show up here")
@@ -1121,6 +1145,12 @@ struct LiveConnectionsView: View {
                     }
                 }
             }
+        }
+        .onAppear { onRefreshCapture() }
+        // While a capture is running its status is polled here too: when the
+        // dump reaches a limit the capture item and the marks must go away.
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            if canCapture { onRefreshCapture() }
         }
     }
 
@@ -1241,12 +1271,22 @@ struct LiveConnectionsView: View {
     private func table(_ rows: [ProxiRouteViewModel.LiveFlow]) -> some View {
         Table(rows, selection: $selection) {
             TableColumn(L10n.t("Application")) { flow in
-                Text(flow.process.isEmpty ? "unknown" : flow.process)
+                let capturing = isCapturingFlow(flow)
+                HStack(spacing: 6) {
+                    if capturing {
+                        Image(systemName: "record.circle.fill")
+                            .foregroundColor(.red)
+                            .help(L10n.t("Capturing traffic"))
+                    }
+                    Text(flow.process.isEmpty ? "unknown" : flow.process)
+                        .foregroundColor(capturing ? .red : .primary)
+                }
             }
             .width(min: 110, ideal: 150)
 
             TableColumn(L10n.t("Destination")) { flow in
                 Text(flow.port > 0 ? "\(flow.destination):\(flow.port)" : flow.destination)
+                    .foregroundColor(isCapturingFlow(flow) ? .red : .primary)
             }
             .width(min: 150, ideal: 220)
 
@@ -1294,6 +1334,15 @@ struct LiveConnectionsView: View {
             .disabled(selectedFlow == nil)
 
             Divider()
+
+            if canCapture, let flow = selectedFlow, flow.origin == .machine {
+                if isCapturingFlow(flow) {
+                    Button(L10n.t("Stop Capture")) { onStopCapture(flow) }
+                } else {
+                    Button(L10n.t("Capture Traffic")) { onCapture(flow) }
+                }
+                Divider()
+            }
 
             Button(L10n.t("Terminate connection")) {
                 if let id = selection { onKill(id) }
@@ -1367,6 +1416,15 @@ struct LiveConnectionsView: View {
     private var selectedProcess: String? {
         guard let flow = selectedFlow, !flow.process.isEmpty else { return nil }
         return flow.process
+    }
+
+    // A row is being captured when one of its member flows is in the set the
+    // extension reported. Only the flows of this machine pass through the
+    // traffic dump; clients and gateway terminals never do.
+    private func isCapturingFlow(_ flow: ProxiRouteViewModel.LiveFlow) -> Bool {
+        guard flow.origin == .machine else { return false }
+        let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
+        return members.contains { capturedFlowIDs.contains($0) }
     }
 }
 

@@ -113,6 +113,39 @@ final class TrafficDumpRuntime {
         return response
     }
 
+    // The per-connection capture messages of the active connections table.
+    // The answer is the same metadata the get message returns, so the app
+    // learns the new set of captured flow ids at once. When no dump is
+    // running there is no buffer to touch and the answer only says inactive.
+    func startFlowsResponse(_ message: [String: Any], now: TimeInterval = Date().timeIntervalSince1970) -> [String: Any] {
+        let ids = TrafficDumpWire.decodeFlowIDs(message["flowIds"])
+        lock.lock()
+        buffer?.capture(flows: ids)
+        lock.unlock()
+        return flowSelectionResponse(now: now)
+    }
+
+    func stopFlowsResponse(_ message: [String: Any], now: TimeInterval = Date().timeIntervalSince1970) -> [String: Any] {
+        let ids = TrafficDumpWire.decodeFlowIDs(message["flowIds"])
+        lock.lock()
+        if let current = buffer {
+            current.stopCapturing(flows: ids)
+            // The last connection that was being captured stops the dump
+            // itself. What was captured stays in the buffer for the export.
+            if current.capturedFlows().isEmpty {
+                current.stop(now: now)
+            }
+        }
+        lock.unlock()
+        return flowSelectionResponse(now: now)
+    }
+
+    private func flowSelectionResponse(now: TimeInterval) -> [String: Any] {
+        var response = TrafficDumpExport.meta(snapshot(now: now))
+        response["status"] = "ok"
+        return response
+    }
+
     func clearResponse() -> [String: Any] {
         clear()
         var response = TrafficDumpExport.meta(nil)

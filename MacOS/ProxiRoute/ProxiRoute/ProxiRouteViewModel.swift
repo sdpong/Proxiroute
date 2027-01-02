@@ -148,6 +148,28 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // for a build that is not signed by a developer.
     @Published private(set) var canTerminateFlows = false
 
+    // WP16: the traffic dump state the active connections page reads.
+    //
+    // trafficDumpActive is what the extension answered last time: only a
+    // running dump shows the capture item in the context menu, not a card
+    // switch that has merely been turned on. trafficDumpSettings keeps the
+    // card's settings across page changes. The captured flow ids are the rows
+    // that show the capturing mark.
+    @Published private(set) var trafficDumpActive = false
+    @Published private(set) var trafficDumpCapturedFlows: Set<UInt64> = []
+    @Published var trafficDumpSettings = TrafficDumpSettings()
+
+    // WP16: the prompt that offers the export as soon as the dump stops,
+    // whether the last capture was stopped by hand or its connection went
+    // away. The notice reports the end of an export started from the prompt.
+    struct TrafficDumpExportPrompt: Identifiable, Equatable {
+        let id = UUID()
+        let packets: Int
+        let bytes: Int
+    }
+    @Published var trafficDumpExportPrompt: TrafficDumpExportPrompt?
+    @Published var trafficDumpNotice: String?
+
     // Whether a connection of a terminal of the network can be ended.
     //
     // The traffic of the terminals is carried by the gateway, and the gateway
@@ -5462,6 +5484,8 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
         // The person stopped the tunnel: it is not coming up any more, and the
         // person may ask for it to be started again.
         theTunnelThatIsComingUp.theTunnelIsNotComingUpAnyMore()
+        trafficDumpActive = false
+        trafficDumpCapturedFlows = []
         stopTheTunnel(completion: { _, _ in completion?() })
     }
 
@@ -6436,11 +6460,177 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             DispatchQueue.main.async { completion(nil) }
             return
         }
-        if providerChannelAvailable {
-            sendTrafficDumpOverProvider(message, completion: completion)
-        } else {
-            sendExtensionMessageOverBridge(message, completion: completion)
+        // Every answer of the dump carries the metadata of the buffer. The
+        // reading of the active connections page is fed from here, so the
+        // state stays right whatever view sent the message.
+        let observed: ([String: Any]?) -> Void = { [weak self] response in
+            if let response = response { self?.applyTrafficDumpStatus(response) }
+            completion(response)
         }
+        if providerChannelAvailable {
+            sendTrafficDumpOverProvider(message, completion: observed)
+        } else {
+            sendExtensionMessageOverBridge(message, completion: observed)
+        }
+    }
+
+    private func applyTrafficDumpStatus(_ response: [String: Any]) {
+        // The dump is polled while it runs, so only a real change may touch
+        // an observed object: a publish every second redraws the whole window.
+        if let active = response["active"] as? Bool {
+            if active && !trafficDumpSettings.enabled {
+                var settings = trafficDumpSettings
+                settings.enabled = true
+                trafficDumpSettings = settings
+            }
+            if active != trafficDumpActive {
+                trafficDumpActive = active
+            }
+        }
+        if let ids = response["capturedFlows"] as? [NSNumber] {
+            let flows = Set(ids.map { $0.uint64Value })
+            if flows != trafficDumpCapturedFlows { trafficDumpCapturedFlows = flows }
+        }
+        reconcileTrafficDumpCaptures()
+    }
+
+    // Whether the active connections page offers the traffic capture item:
+    // while the feature is switched on in the dump card, even before a dump
+    // is running, because choosing a connection there starts the dump too.
+    var canCaptureTrafficFromConnections: Bool {
+        return canTerminateFlows && trafficDumpSettings.enabled
+    }
+
+    // Starts capturing one row of the active connections. When the feature
+    // is on but no dump is running yet, the dump is started with the settings
+    // of the card first, and the row is captured at once.
+    func captureTrafficDump(for flow: LiveFlow) {
+        guard flow.origin == .machine, trafficDumpSettings.enabled else { return }
+        let ids = trafficDumpFlowIDs(of: flow)
+        guard !ids.isEmpty else { return }
+        let select: () -> Void = { [weak self] in
+            guard let self else { return }
+            let message: [String: Any] = [
+                "action": TrafficDumpWire.startFlowMessage,
+                "flowIds": ids.map { NSNumber(value: $0) }
+            ]
+            self.sendTrafficDumpMessage(message) { _ in }
+        }
+        if trafficDumpActive {
+            select()
+            return
+        }
+        var settings = trafficDumpSettings
+        settings.enabled = true
+        guard let encoded = TrafficDumpWire.encodeSettings(settings) else { return }
+        sendTrafficDumpMessage(["action": TrafficDumpWire.startMessage, "settings": encoded]) { [weak self] response in
+            guard response?["status"] as? String == "ok", self?.trafficDumpActive == true else { return }
+            select()
+        }
+    }
+
+    // Stops capturing one row of the active connections. When it was the
+    // last captured connection the extension stops the dump itself; when an
+    // id of a connection that already ended kept the extension from noticing,
+    // the stop is sent here, so the settings page shows the stopped dump and
+    // its data can be exported at once. Stopping the whole dump brings up the
+    // export prompt.
+    func stopTrafficDumpCapture(for flow: LiveFlow) {
+        guard flow.origin == .machine, trafficDumpActive else { return }
+        let ids = trafficDumpFlowIDs(of: flow)
+        stopTrafficDumpFlows(ids, promptWhenStopped: true)
+    }
+
+    private func isTrafficDumpCaptured(_ flow: LiveFlow) -> Bool {
+        let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
+        return members.contains { trafficDumpCapturedFlows.contains($0) }
+    }
+
+    // A connection that went away has stopped being captured on its own.
+    // Its flow id is dropped, and when no captured connection is left the
+    // dump is stopped and the export prompt comes up.
+    private func reconcileTrafficDumpCaptures() {
+        guard trafficDumpActive, !trafficDumpCapturedFlows.isEmpty else { return }
+        var liveIDs: Set<UInt64> = []
+        for flow in activity.liveFlows where flow.origin == .machine {
+            let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
+            for id in members where id != 0 { liveIDs.insert(id) }
+        }
+        let lost = trafficDumpCapturedFlows.subtracting(liveIDs).subtracting(trafficDumpLostFlowStops)
+        guard !lost.isEmpty else { return }
+        let lostIDs = Array(lost)
+        trafficDumpLostFlowStops.formUnion(lostIDs)
+        stopTrafficDumpFlows(lostIDs, promptWhenStopped: true, clearPending: lostIDs)
+    }
+
+    private func stopTrafficDumpFlows(_ ids: [UInt64], promptWhenStopped: Bool, clearPending: [UInt64] = []) {
+        guard !ids.isEmpty else { return }
+        let message: [String: Any] = [
+            "action": TrafficDumpWire.stopFlowMessage,
+            "flowIds": ids.map { NSNumber(value: $0) }
+        ]
+        sendTrafficDumpMessage(message) { [weak self] response in
+            guard let self else { return }
+            if !clearPending.isEmpty { self.trafficDumpLostFlowStops.subtract(clearPending) }
+            guard response != nil else { return }
+            if !self.trafficDumpActive {
+                if promptWhenStopped { self.presentTrafficDumpExportPrompt(response) }
+                return
+            }
+            let stillCapturing = self.activity.liveFlows.contains { live in
+                live.origin == .machine && self.isTrafficDumpCaptured(live)
+            }
+            if !stillCapturing {
+                self.sendTrafficDumpMessage(["action": TrafficDumpWire.stopMessage]) { [weak self] stopResponse in
+                    if promptWhenStopped { self?.presentTrafficDumpExportPrompt(stopResponse) }
+                }
+            }
+        }
+    }
+
+    private func presentTrafficDumpExportPrompt(_ response: [String: Any]?) {
+        guard let response else { return }
+        let packets = (response["capturedPackets"] as? NSNumber)?.intValue ?? 0
+        let bytes = (response["capturedBytes"] as? NSNumber)?.intValue ?? 0
+        guard packets > 0, trafficDumpExportPrompt == nil else { return }
+        trafficDumpExportPrompt = TrafficDumpExportPrompt(packets: packets, bytes: bytes)
+    }
+
+    // Runs one export of the stopped dump into a file the person chose.
+    // The run is kept until it finishes, because its closure is the only
+    // owner it has.
+    func exportTrafficDump(format: String, to url: URL, completion: @escaping (String?) -> Void) {
+        let writer: TrafficDumpExport.Writer
+        do {
+            writer = try TrafficDumpExport.Writer(destination: url)
+        } catch {
+            completion(error.localizedDescription)
+            return
+        }
+        let run = TrafficDumpExportRun(format: format, writer: writer,
+                                       send: { [weak self] message, finish in
+                                           self?.sendTrafficDumpMessage(message, completion: finish)
+                                       },
+                                       finish: { [weak self] failure in
+                                           self?.trafficDumpExportRun = nil
+                                           completion(failure)
+                                       })
+        trafficDumpExportRun = run
+        run.start()
+    }
+
+    // Asks the extension for the metadata of a running dump, so a dump that
+    // stopped at a limit while the connections page was shown is noticed.
+    func refreshTrafficDumpStatus() {
+        guard trafficDumpActive else { return }
+        let message: [String: Any] = ["action": TrafficDumpWire.getMessage,
+                                      "format": TrafficDumpWire.formatMeta]
+        sendTrafficDumpMessage(message) { _ in }
+    }
+
+    private func trafficDumpFlowIDs(of flow: LiveFlow) -> [UInt64] {
+        let members = flow.originIds.isEmpty ? [flow.originId] : flow.originIds
+        return members.filter { $0 != 0 }
     }
 
     private func sendTrafficDumpOverProvider(_ message: [String: Any], completion: @escaping ([String: Any]?) -> Void) {
@@ -6468,6 +6658,9 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
     // the extension connected back to the loopback server of the app during
     // the tunnel start, and the request travels over that connection.
     private let trafficDumpBridge = TrafficDumpBridgeServer()
+    private var trafficDumpExportRun: TrafficDumpExportRun?
+    // Flow ids whose stop was sent because their connection went away.
+    private var trafficDumpLostFlowStops: Set<UInt64> = []
 
     private func sendExtensionMessageOverBridge(_ message: [String: Any],
                                                 completion: @escaping ([String: Any]?) -> Void) {
@@ -7109,6 +7302,7 @@ class ProxiRouteViewModel: NSObject, ObservableObject {
             if same { return }
         }
         activity.liveFlows = flows
+        reconcileTrafficDumpCaptures()
     }
 
     // The flows that the unified log told about. It is the way out when the

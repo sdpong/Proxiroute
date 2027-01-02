@@ -24,11 +24,12 @@ func ctx(process: String? = "curl",
          sourceHost: String? = nil,
          sourceIP: String? = nil,
          sourcePort: UInt16 = 0,
-         ruleID: String? = "r1") -> TrafficDumpContext {
+         ruleID: String? = "r1",
+         flowID: UInt64? = nil) -> TrafficDumpContext {
     return TrafficDumpContext(process: process, bundleId: bundle,
                               sourceHost: sourceHost, sourceIP: sourceIP, sourcePort: sourcePort,
                               destinationHost: host, destinationIP: ip, destinationPort: port,
-                              transport: transport, ruleID: ruleID)
+                              transport: transport, ruleID: ruleID, flowID: flowID)
 }
 
 func source(_ path: String) -> String {
@@ -437,6 +438,84 @@ t("runtime clear answer frees the capture", clearAnswer["status"] as? String == 
 let emptyPcap = freshRuntime.getResponse(["format": TrafficDumpWire.formatPcap])
 t("runtime export with no dump is empty and done", emptyPcap["done"] as? Bool == true && (emptyPcap["totalBytes"] as? NSNumber)?.intValue == 0)
 
+// ---------------------------------------------------------------- per-connection capture
+
+t("start flow message name", TrafficDumpWire.startFlowMessage == "startTrafficDumpFlow")
+t("stop flow message name", TrafficDumpWire.stopFlowMessage == "stopTrafficDumpFlow")
+t("flow ids decode from numbers", TrafficDumpWire.decodeFlowIDs([NSNumber(value: 3), NSNumber(value: 9)]) == [3, 9])
+t("malformed flow ids decode empty", TrafficDumpWire.decodeFlowIDs("nope").isEmpty && TrafficDumpWire.decodeFlowIDs(nil).isEmpty)
+t("a context keeps its flow id", ctx(flowID: 7).flowID == 7 && ctx().flowID == nil)
+
+// The global filter excludes curl, but an explicitly captured flow is
+// recorded through it and an explicitly stopped flow is excluded even when
+// the filter would match it.
+let flowBuffer = TrafficDumpBuffer(settings: TrafficDumpSettings(enabled: true,
+                                                                  filter: TrafficDumpFilter(process: "wget")),
+                                   startedAt: 1000)
+t("a flow excluded by the filter is not recorded",
+  flowBuffer.record(ctx(process: "curl", flowID: 7), direction: .outbound, payload: Data("a".utf8), now: 1001)
+    && flowBuffer.snapshot(now: 1001).packets.isEmpty)
+flowBuffer.capture(flows: [7])
+t("an explicitly captured flow is recorded through the filter",
+  flowBuffer.record(ctx(process: "curl", flowID: 7), direction: .outbound, payload: Data("b".utf8), now: 1002)
+    && flowBuffer.snapshot(now: 1002).packets.count == 1)
+t("the snapshot lists the captured flows", flowBuffer.snapshot(now: 1002).capturedFlows == [7])
+flowBuffer.stopCapturing(flows: [7])
+t("stopping a flow clears it from the captured list", flowBuffer.snapshot(now: 1003).capturedFlows.isEmpty)
+t("a stopped flow is not recorded",
+  flowBuffer.record(ctx(process: "curl", flowID: 7), direction: .outbound, payload: Data("c".utf8), now: 1003)
+    && flowBuffer.snapshot(now: 1003).packets.count == 1)
+t("a stopped flow is not counted as dropped", flowBuffer.snapshot(now: 1003).droppedPackets == 0)
+t("the global filter keeps recording other flows while a flow is stopped",
+  flowBuffer.record(ctx(process: "wget", flowID: 8), direction: .outbound, payload: Data("d".utf8), now: 1004)
+    && flowBuffer.snapshot(now: 1004).packets.count == 2)
+flowBuffer.capture(flows: [7])
+t("capturing a stopped flow again resumes it",
+  flowBuffer.record(ctx(process: "curl", flowID: 7), direction: .outbound, payload: Data("e".utf8), now: 1005)
+    && flowBuffer.snapshot(now: 1005).packets.count == 3
+    && flowBuffer.snapshot(now: 1005).capturedFlows == [7])
+
+let flowRuntime = TrafficDumpRuntime()
+_ = flowRuntime.start(TrafficDumpSettings(enabled: true, maxPackets: 10,
+                                          filter: TrafficDumpFilter(process: "wget")))
+let flowStartAnswer = flowRuntime.startFlowsResponse(["flowIds": [NSNumber(value: 11)]])
+t("runtime start flow answer says ok and active",
+  flowStartAnswer["status"] as? String == "ok" && flowStartAnswer["active"] as? Bool == true)
+t("runtime start flow answer lists the captured flow",
+  (flowStartAnswer["capturedFlows"] as? [NSNumber])?.map { $0.uint64Value } == [11])
+flowRuntime.record(ctx(process: "curl", flowID: 11), direction: .outbound, payload: Data("xyz".utf8))
+t("runtime records an explicitly captured flow despite the filter", flowRuntime.snapshot()?.packets.count == 1)
+let flowMeta = flowRuntime.getResponse(["format": TrafficDumpWire.formatMeta])
+t("runtime metadata lists the captured flows",
+  (flowMeta["capturedFlows"] as? [NSNumber])?.map { $0.uint64Value } == [11])
+let flowStopAnswer = flowRuntime.stopFlowsResponse(["flowIds": [NSNumber(value: 11)]])
+t("runtime stop flow answer clears the captured flow",
+  flowStopAnswer["status"] as? String == "ok"
+    && ((flowStopAnswer["capturedFlows"] as? [NSNumber])?.isEmpty ?? false))
+flowRuntime.record(ctx(process: "curl", flowID: 11), direction: .outbound, payload: Data("abc".utf8))
+t("runtime stops recording a stopped flow", flowRuntime.snapshot()?.packets.count == 1)
+let flowBad = flowRuntime.startFlowsResponse(["flowIds": "bad"])
+t("malformed flow ids are harmless",
+  flowBad["status"] as? String == "ok" && ((flowBad["capturedFlows"] as? [NSNumber])?.isEmpty ?? false))
+t("the empty metadata lists no captured flow",
+  ((freshRuntime.getResponse(["format": TrafficDumpWire.formatMeta])["capturedFlows"] as? [NSNumber])?.isEmpty ?? false))
+
+let lastRuntime = TrafficDumpRuntime()
+_ = lastRuntime.start(TrafficDumpSettings(enabled: true, maxPackets: 10,
+                                          filter: TrafficDumpFilter(process: "wget")))
+_ = lastRuntime.startFlowsResponse(["flowIds": [NSNumber(value: 21), NSNumber(value: 22)]])
+_ = lastRuntime.record(ctx(process: "curl", flowID: 21), direction: .outbound, payload: Data("aa".utf8))
+let stopOne = lastRuntime.stopFlowsResponse(["flowIds": [NSNumber(value: 21)]])
+t("stopping one of two captured flows keeps the dump running",
+  stopOne["active"] as? Bool == true
+    && (stopOne["capturedFlows"] as? [NSNumber])?.map { $0.uint64Value } == [22])
+let stopLast = lastRuntime.stopFlowsResponse(["flowIds": [NSNumber(value: 22)]])
+t("stopping the last captured flow stops the dump",
+  stopLast["active"] as? Bool == false
+    && ((stopLast["capturedFlows"] as? [NSNumber])?.isEmpty ?? false))
+t("the stopped dump keeps its captured data for export",
+  lastRuntime.snapshot()?.packets.count == 1 && lastRuntime.snapshot()?.stopReason == .stopped)
+
 // ---------------------------------------------------------------- the pcap bytes
 
 let pcapSettings = TrafficDumpSettings(enabled: true, capturePayload: false,
@@ -701,6 +780,7 @@ let providerSource = source(env("PROXIRoute_EXTENSION") + "/AppProxyProvider.swi
 let viewSource = source(env("PROXIRoute_APP") + "/TrafficDumpView.swift")
 let viewModelSource = source(env("PROXIRoute_APP") + "/ProxiRouteViewModel.swift")
 let optionsSource = source(env("PROXIRoute_APP") + "/OptionsTabView.swift")
+let contentSource = source(env("PROXIRoute_APP") + "/ContentView.swift")
 let l10nSource = source(env("PROXIRoute_APP") + "/L10n.swift")
 
 t("the dump sources are present", !sharedSource.isEmpty && !runtimeSource.isEmpty && !providerSource.isEmpty
@@ -772,6 +852,90 @@ t("the view model helper guards the provider channel", viewModelSource.contains(
 t("the options page shows the dump card", optionsSource.contains("TrafficDumpView(viewModel: viewModel)"))
 t("the l10n table has the dump texts", l10nSource.contains("\"Traffic Dump\":") && l10nSource.contains("\"Enable traffic dump\":")
     && l10nSource.contains("\"Export PCAP...\":") && l10nSource.contains("\"Export JSONL...\":"))
+
+// Per-connection capture: the messages reach the extension, the dump
+// contexts carry the live flow id, and the active connections table offers
+// the item under Copy Details with the capturing mark.
+t("the provider handles the start flow message", providerSource.contains("TrafficDumpWire.startFlowMessage"))
+t("the provider handles the stop flow message", providerSource.contains("TrafficDumpWire.stopFlowMessage"))
+t("the TCP context gets the live flow id when the relay starts",
+  providerSource.contains("setTrafficDumpFlowID(id, for: proxyConnection)")
+    && providerSource.contains("context.flowID = id"))
+t("the UDP contexts carry the live flow id",
+  providerSource.contains("flowID: self.udpTrafficDumpFlowID(for: client)"))
+t("the view model keeps the dump state and captured flows",
+  viewModelSource.contains("trafficDumpCapturedFlows") && viewModelSource.contains("trafficDumpActive")
+    && viewModelSource.contains("TrafficDumpWire.startFlowMessage")
+    && viewModelSource.contains("TrafficDumpWire.stopFlowMessage")
+    && viewModelSource.contains("canCaptureTrafficFromConnections"))
+t("the view model reads the captured flows from the answer",
+  viewModelSource.contains("[\"capturedFlows\"] as? [NSNumber]"))
+t("the dump view syncs its settings with the view model", viewSource.contains("viewModel.trafficDumpSettings = newValue"))
+t("the connections view marks captured rows",
+  contentSource.contains("record.circle.fill") && contentSource.contains("isCapturingFlow(flow)")
+    && contentSource.contains("capturedFlowIDs"))
+t("the connections menu offers capture or stop below Copy Details",
+  contentSource.contains("Button(L10n.t(\"Copy Details\"))")
+    && contentSource.contains("Button(L10n.t(\"Capture Traffic\"))")
+    && contentSource.contains("Button(L10n.t(\"Stop Capture\"))"))
+t("the capture item is shown only for machine flows and when enabled",
+  contentSource.contains("if canCapture, let flow = selectedFlow, flow.origin == .machine"))
+t("the l10n table has the capture items", l10nSource.contains("\"Capture Traffic\":")
+    && l10nSource.contains("\"Stop Capture\":"))
+t("the capture item follows the feature switch of the dump card",
+  viewModelSource.contains("return canTerminateFlows && trafficDumpSettings.enabled")
+    && viewModelSource.contains("guard flow.origin == .machine, trafficDumpSettings.enabled else { return }"))
+t("capturing a connection starts a stopped dump when the feature is enabled",
+  viewModelSource.contains("TrafficDumpWire.startMessage, \"settings\": encoded")
+    && viewModelSource.contains("TrafficDumpWire.startFlowMessage"))
+t("the dump card has a feature switch that only enables the feature",
+  viewSource.contains("Toggle(L10n.t(\"Enable traffic dump\"), isOn: enabledBinding)")
+    && viewSource.contains("Binding(get: { settings.enabled }"))
+t("the feature switch never starts the dump by itself and stops a running one",
+  viewSource.contains("private var enabledBinding: Binding<Bool>"))
+if let start = viewSource.range(of: "private var enabledBinding: Binding<Bool>"),
+   let end = viewSource.range(of: "private func optionalFilterBinding", range: start.upperBound..<viewSource.endIndex) {
+    let block = String(viewSource[start.lowerBound..<end.lowerBound])
+    t("the feature switch does not call startDump", !block.contains("startDump()"))
+    t("the feature switch stops a running dump when turned off", block.contains("stopDump()"))
+} else {
+    t("the feature switch does not call startDump", false)
+    t("the feature switch stops a running dump when turned off", false)
+}
+t("the dump card restores its settings and status when its page opens",
+  viewSource.contains("settings = viewModel.trafficDumpSettings")
+    && viewSource.contains("capturing = viewModel.trafficDumpActive")
+    && viewSource.contains("if channelOpen {\n                refreshStatus()\n            }"))
+t("the dump card reports the start and the stop",
+  viewSource.contains("Traffic capture started.") && viewSource.contains("Traffic capture stopped."))
+t("the dump card reports the stopped capture can still be exported",
+  viewSource.contains("Traffic capture stopped. The captured data can be exported below."))
+t("the connections page polls the dump status while capturing",
+  contentSource.contains("if canCapture { onRefreshCapture() }"))
+t("the last stopped flow stops the dump in the extension",
+  runtimeSource.contains("if current.capturedFlows().isEmpty {")
+    && runtimeSource.contains("current.stop(now: now)"))
+t("the app stops an orphaned dump when no live flow is captured",
+  viewModelSource.contains("TrafficDumpWire.stopMessage")
+    && viewModelSource.contains("self.isTrafficDumpCaptured(live)"))
+t("the app prompts to export when a stopped capture has data",
+  viewModelSource.contains("presentTrafficDumpExportPrompt")
+    && viewModelSource.contains("trafficDumpExportPrompt")
+    && viewModelSource.contains("func exportTrafficDump(format:"))
+t("a lost connection is reconciled as a stopped capture",
+  viewModelSource.contains("func reconcileTrafficDumpCaptures()")
+    && viewModelSource.contains("activity.liveFlows = flows\n        reconcileTrafficDumpCaptures()"))
+t("the window shows the export prompt and the export notice",
+  contentSource.contains(".sheet(item: $viewModel.trafficDumpExportPrompt)")
+    && contentSource.contains("TrafficDumpExportPromptView(viewModel: viewModel, prompt: prompt)")
+    && contentSource.contains("viewModel.trafficDumpNotice"))
+t("the export prompt offers PCAP and JSONL with a way to say later",
+  viewSource.contains("struct TrafficDumpExportPromptView")
+    && viewSource.contains("exportTrafficDump(format: format, to: url)")
+    && viewSource.contains("Button(L10n.t(\"Later\"))"))
+t("the l10n table has the export prompt texts",
+  l10nSource.contains("\"Captured %@ packet(s), %@ byte(s). Export the capture now?\":")
+    && l10nSource.contains("\"Later\":"))
 
 print(fails == 0 ? "wp12 traffic dump tests: ALL PASS" : "wp12 traffic dump tests: \(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

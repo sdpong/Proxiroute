@@ -1132,6 +1132,25 @@ class AppProxyProvider: NETransparentProxyProvider {
         return trafficDumpContexts.removeValue(forKey: ObjectIdentifier(connection))
     }
 
+    // The live flow id is handed out when the relay starts, after the dump
+    // context was written. It is put into the context here so a packet of
+    // this connection can be attributed to the row of the table.
+    private func setTrafficDumpFlowID(_ id: UInt64, for connection: UpstreamConnection) {
+        liveMapLock.lock()
+        if var context = trafficDumpContexts[ObjectIdentifier(connection)] {
+            context.flowID = id
+            trafficDumpContexts[ObjectIdentifier(connection)] = context
+        }
+        liveMapLock.unlock()
+    }
+
+    // The live flow id of the udp row a socket rides on, when the row exists.
+    private func udpTrafficDumpFlowID(for client: UDPClient) -> UInt64? {
+        udpLock.lock()
+        defer { udpLock.unlock() }
+        return udpGroups[client.programKey]?.liveFlowId
+    }
+
     private func trafficDumpContext(for connection: UpstreamConnection) -> TrafficDumpContext? {
         liveMapLock.lock(); defer { liveMapLock.unlock() }
         return trafficDumpContexts[ObjectIdentifier(connection)]
@@ -1172,6 +1191,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             self?.closeRelay(clientFlow, proxyConnection, error: FlowFailure.terminated)
         }
         setTCPFlowId(id, for: proxyConnection)
+        setTrafficDumpFlowID(id, for: proxyConnection)
         if let flow = liveFlows.snapshot(id: id) { reportFlowOpen(flow) }
     }
 
@@ -2114,6 +2134,10 @@ class AppProxyProvider: NETransparentProxyProvider {
             return trafficDump.clearResponse()
         case TrafficDumpWire.getMessage:
             return trafficDump.getResponse(message)
+        case TrafficDumpWire.startFlowMessage:
+            return trafficDump.startFlowsResponse(message)
+        case TrafficDumpWire.stopFlowMessage:
+            return trafficDump.stopFlowsResponse(message)
         case "killFlow":
             var killed = false
             if let id = (message["id"] as? NSNumber)?.uint64Value {
@@ -2169,6 +2193,14 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
         if action == TrafficDumpWire.getMessage {
             completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.getResponse(message)))
+            return
+        }
+        if action == TrafficDumpWire.startFlowMessage {
+            completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.startFlowsResponse(message)))
+            return
+        }
+        if action == TrafficDumpWire.stopFlowMessage {
+            completionHandler?(try? JSONSerialization.data(withJSONObject: trafficDump.stopFlowsResponse(message)))
             return
         }
 
@@ -3576,7 +3608,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                                                      bundleId: client.programKey,
                                                      destinationHost: key.host,
                                                      destinationPort: key.port,
-                                                     transport: .udp)
+                                                     transport: .udp,
+                                                     flowID: self.udpTrafficDumpFlowID(for: client))
                 self.trafficDump.record(dumpContext, direction: .inbound, payload: data)
             }
             // The names of a dns answer that went out directly are remembered
@@ -3668,7 +3701,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                                                          bundleId: client.programKey,
                                                          destinationHost: destHost,
                                                          destinationPort: destPort,
-                                                         transport: .udp)
+                                                         transport: .udp,
+                                                         flowID: self.udpTrafficDumpFlowID(for: client))
                     self.trafficDump.record(dumpContext, direction: .outbound, payload: datagrams[i])
                 }
 
@@ -3823,7 +3857,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                                                              bundleId: client.programKey,
                                                              destinationHost: destHost,
                                                              destinationPort: destPort,
-                                                             transport: .udp)
+                                                             transport: .udp,
+                                                             flowID: self.udpTrafficDumpFlowID(for: client))
                         self.trafficDump.record(dumpContext, direction: .inbound, payload: payload)
                     }
 
